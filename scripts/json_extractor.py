@@ -5,6 +5,11 @@ import httpx
 import json
 import asyncio
 import ast
+
+# 从.env文件中加载环境变量
+from dotenv import load_dotenv
+load_dotenv(verbose=True)
+
 from pathlib import Path
 from typing import List, Optional, Type, TypeVar
 from pydantic import BaseModel, Field
@@ -15,7 +20,7 @@ from json_repair import repair_json
 class Config:
     # API配置
     OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
-    OPENROUTER_API_KEY = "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"
+    OPENROUTER_API_KEY = "<your openrouter api key>"
     DEFAULT_MODEL = "google/gemini-3-flash-preview"  # 或 "google/gemini-3-pro-preview"
 
     # 处理参数
