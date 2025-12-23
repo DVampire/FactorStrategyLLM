@@ -1,0 +1,6 @@
+[submodule "data/data/SFT"]
+	path = data/data/SFT
+	url = https://huggingface.co/datasets/PAIPrivate/SFT
+[submodule "SFT"]
+	path = SFT
+	url = https://huggingface.co/datasets/PAIPrivate/SFT
