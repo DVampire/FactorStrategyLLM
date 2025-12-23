@@ -3,7 +3,7 @@ PandaAI
 ```
 conda create -n pai python=3.11
 conda activate pai
-pip install requirements.txt
+pip install -r requirements.txt
 
 .env文件内容
 OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
