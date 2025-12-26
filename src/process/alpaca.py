@@ -6,10 +6,13 @@ from datetime import datetime
 from markdownify import markdownify
 
 from src.process.base import AbstractProcessor
-from src.registry import PROCESSOR, INDICATOR
+from src.registry import PROCESSOR
 from src.model import model_manager
 from src.message import HumanMessage
 from src.logger import logger
+from src.factor import factor_manager
+from src.config import config
+from src.utils import gather_with_concurrency
 
 class AlpacaPriceProcessor(AbstractProcessor):
     def __init__(self,
@@ -21,7 +24,6 @@ class AlpacaPriceProcessor(AbstractProcessor):
                  max_concurrent: Optional[int] = None,
                  symbol_info: Optional[Any] = None,
                  workdir: Optional[str] = None,
-                 feature_type: Optional[str] = "Alpha158",
                  ):
         super().__init__()
 
@@ -93,7 +95,6 @@ class AlpacaFeatureProcessor(AbstractProcessor):
                  max_concurrent: Optional[int] = None,
                  symbol_info: Optional[Any] = None,
                  workdir: Optional[str] = None,
-                 feature_type: Optional[str] = "Alpha158",
                  ):
         super().__init__()
 
@@ -108,13 +109,6 @@ class AlpacaFeatureProcessor(AbstractProcessor):
         self.symbol = symbol_info["symbol"] if symbol_info else None
 
         self.workdir = workdir
-
-        self.factor_method = INDICATOR.build(
-            dict(
-                type=feature_type,
-                windows=[5, 10, 20, 30, 60],
-                level=self.level,
-            ))
 
     async def run(self):
         info = {
@@ -153,8 +147,11 @@ class AlpacaFeatureProcessor(AbstractProcessor):
         df = df.reset_index(drop=True)
         df["timestamp"] = df["timestamp"].apply(lambda x: x.strftime("%Y-%m-%d %H:%M:%S"))
 
-        res = await self.factor_method(df)
-        factors_df = res
+        factors_df = await gather_with_concurrency(
+            [factor_manager(factor_name, df) for factor_name in config.factors],
+            max_concurrency=self.max_concurrent,
+        )
+        factors_df = pd.concat(factors_df, axis=1)
 
         info["names"] = list(sorted(factors_df.columns))
         info["start_date"] = df["timestamp"].min()
@@ -175,7 +172,6 @@ class AlpacaNewsProcessor(AbstractProcessor):
                  max_concurrent: Optional[int] = None,
                  symbol_info: Optional[Any] = None,
                  workdir: Optional[str] = None,
-                 feature_type: Optional[str] = None,
                  ):
         super().__init__()
 
@@ -188,7 +184,6 @@ class AlpacaNewsProcessor(AbstractProcessor):
         self.symbol_info = symbol_info
         self.symbol = symbol_info["symbol"] if symbol_info else None
         self.workdir = workdir
-        self.feature_type = feature_type
         
     async def _summary(self, df: pd.DataFrame):
         """

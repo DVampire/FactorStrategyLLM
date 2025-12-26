@@ -4,7 +4,10 @@ from typing import Optional, Any
 from datetime import datetime
 
 from src.process.base import AbstractProcessor
-from src.registry import PROCESSOR, INDICATOR
+from src.registry import PROCESSOR
+from src.factor import factor_manager
+from src.config import config
+from src.utils import gather_with_concurrency
 
 class TuSharePriceProcessor(AbstractProcessor):
     def __init__(self,
@@ -16,7 +19,6 @@ class TuSharePriceProcessor(AbstractProcessor):
                  max_concurrent: Optional[int] = None,
                  symbol_info: Optional[Any] = None,
                  workdir: Optional[str] = None,
-                 feature_type: Optional[str] = "Alpha158",
                  ):
         super().__init__()
 
@@ -29,7 +31,6 @@ class TuSharePriceProcessor(AbstractProcessor):
 
         self.symbol_info = symbol_info
         self.symbol = symbol_info["symbol"] if symbol_info else None
-        self.feature_type = feature_type
 
         self.workdir = workdir
 
@@ -89,7 +90,6 @@ class TuShareFeatureProcessor(AbstractProcessor):
                  max_concurrent: Optional[int] = None,
                  symbol_info: Optional[Any] = None,
                  workdir: Optional[str] = None,
-                 feature_type: Optional[str] = "Alpha158",
                  ):
         super().__init__()
 
@@ -104,13 +104,6 @@ class TuShareFeatureProcessor(AbstractProcessor):
         self.symbol = symbol_info["symbol"] if symbol_info else None
 
         self.workdir = workdir
-
-        self.factor_method = INDICATOR.build(
-            dict(
-                type=feature_type,
-                windows=[5, 10, 20, 30, 60],
-                level=self.level,
-            ))
 
     async def run(self):
 
@@ -150,9 +143,11 @@ class TuShareFeatureProcessor(AbstractProcessor):
         df = df.reset_index(drop=True)
         df["timestamp"] = df["timestamp"].apply(lambda x: x.strftime("%Y-%m-%d %H:%M:%S"))
 
-        res = await self.factor_method(df)
-
-        factors_df = res
+        factors_df = await gather_with_concurrency(
+            [factor_manager(factor_name, df) for factor_name in config.factors],
+            max_concurrency=self.max_concurrent,
+        )
+        factors_df = pd.concat(factors_df, axis=1)
 
         info["names"] = list(sorted(factors_df.columns))
         info["start_date"] = df["timestamp"].min()
@@ -172,7 +167,6 @@ class TuShareNewsProcessor(AbstractProcessor):
                  max_concurrent: Optional[int] = None,
                  symbol_info: Optional[Any] = None,
                  workdir: Optional[str] = None,
-                 feature_type: Optional[str] = None,
                  ):
         super().__init__()
 
@@ -185,7 +179,6 @@ class TuShareNewsProcessor(AbstractProcessor):
         self.symbol_info = symbol_info
         self.symbol = symbol_info["symbol"] if symbol_info else None
         self.workdir = workdir
-        self.feature_type = feature_type
 
     async def run(self):
         raise NotImplementedError("TuShareNewsProcessor is not implemented yet.")

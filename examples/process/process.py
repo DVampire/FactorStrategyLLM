@@ -1,15 +1,21 @@
-import argparse
 import os
 import sys
+import json
+from dotenv import load_dotenv
+load_dotenv(verbose=True)
+
 from pathlib import Path
+import argparse
 from mmengine import DictAction
 import asyncio
 
-root = str(Path(__file__).resolve().parents[2])
+root = str(Path(__file__).resolve().parents[0])
 sys.path.append(root)
 
-from src.logger import logger
 from src.config import config
+from src.logger import logger
+from src.version import version_manager
+from src.factor import factor_manager
 from src.registry import PROCESSOR
 
 def parse_args():
@@ -30,13 +36,21 @@ def parse_args():
     return args
 
 async def main():
-    # Parse command line arguments
     args = parse_args()
-
-    # Initialize configuration and logger
+    
     config.initialize(config_path = args.config, args = args)
     logger.initialize(config = config)
     logger.info(f"| Config: {config.pretty_text}")
+    
+    # Initialize factor manager
+    logger.info("| 🧠 Initializing factor manager...")
+    await factor_manager.initialize(factor_names = config.factors)
+    logger.info(f"| ✅ Factor manager initialized: {await factor_manager.list()}")
+    
+    # Initialize version manager
+    logger.info("| 🧠 Initializing version manager...")
+    await version_manager.initialize()
+    logger.info(f"| ✅ Version manager initialized: {await version_manager.list()}")
 
     processor = PROCESSOR.build(config.processor)
 

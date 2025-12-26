@@ -43,7 +43,6 @@ class Processor(AbstractProcessor):
                  level: Optional[str] = None,
                  format: Optional[str] = None,
                  max_concurrent: Optional[int] = None,
-                 feature_type: Optional[str] = None,
                  **kwargs
                  ):
         super().__init__()
@@ -62,7 +61,6 @@ class Processor(AbstractProcessor):
 
         assert len(self.symbols) > 0, "No symbols to download"
         self.max_concurrent = max_concurrent
-        self.feature_type = feature_type
 
         self.workdir = config.workdir
         os.makedirs(self.workdir, exist_ok=True)
@@ -149,7 +147,6 @@ class Processor(AbstractProcessor):
                 max_concurrent=self.max_concurrent,
                 symbol_info=symbol_info,
                 workdir=save_dir,
-                feature_type=self.feature_type
             )
             tasks.append(processor)
 
@@ -257,7 +254,6 @@ class AggProcessor(AbstractProcessor):
                 "level": proc_config.get("level", None),
                 "format": proc_config.get("format", None),
                 "max_concurrent": self.max_concurrent,
-                "feature_type": proc_config.get("feature_type", None),
             }
 
             processor = PROCESSOR.build(configs)

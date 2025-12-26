@@ -5,7 +5,20 @@ data_type = None
 level = None
 tag = f"{assets_name}"
 workdir = f"{workdir}/{tag}"
-log_path = "agentworld.log"
+log_path = "process.log"
+
+factors = [
+    'atr',
+    'bb',
+    'cci'
+    'ema',
+    'kdj',
+    'macd',
+    'mfi',
+    'obv',
+    'rsi',
+    'sma',
+]
 
 processor = dict(
     type = "AggProcessor",
@@ -21,7 +34,6 @@ processor = dict(
             end_date = "2025-12-22",
             level="1day",
             format="%Y-%m-%d",
-            feature_type = "Crypto",
             max_concurrent = 6,
         ),
         dict(
@@ -35,7 +47,6 @@ processor = dict(
             end_date = "2025-12-22",
             level="1day",
             format="%Y-%m-%d",
-            feature_type = "Crypto",
             max_concurrent = 6,
         ),
         dict(
@@ -49,7 +60,6 @@ processor = dict(
             end_date = "2025-12-22",
             level="1min",
             format="%Y-%m-%d %H:%M:%S",
-            feature_type = "Crypto",
             max_concurrent = 6,
         ),
         dict(
@@ -63,7 +73,6 @@ processor = dict(
             end_date = "2025-12-22",
             level="1min",
             format="%Y-%m-%d %H:%M:%S",
-            feature_type = "Crypto",
             max_concurrent = 6,
         )
     ],
