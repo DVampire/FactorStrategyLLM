@@ -7,9 +7,15 @@ conda create -n fs python=3.11
 conda activate fs
 pip install -r requirements.txt
 
-.env文件内容
-OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
-OPENROUTER_API_KEY = "<your key>"
+.env文件内容如下：
+
+OPENROUTER_API_BASE=https://openrouter.ai/api/v1
+OPENROUTER_API_KEY=<your-operouter-api-key>
+
+# huggingface
+HF_API_KEY=<huggingface-token>
+HF_ENDPOINT=https://huggingface.co
+HF_REPO_NAME = <huggingface-username>
 ```
 
 
