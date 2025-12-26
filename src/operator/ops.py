@@ -67,32 +67,60 @@ def log(x: pd.Series) -> pd.Series:
     return np.log(x)
 
 
-def max(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series:
+def max(x: Union[pd.Series, float], y: Union[pd.Series, float], *args: Union[pd.Series, float]) -> pd.Series:
     """
-    Maximum value of all inputs. At least 2 inputs are required.
+    Element-wise maximum of 2 or more inputs.
     
     Args:
-        x (pd.Series): The first input series
+        x (Union[pd.Series, float]): The first input
         y (Union[pd.Series, float]): The second input
+        *args: Union[pd.Series, float]: Additional inputs
 
     Returns:
-        pd.Series: The element-wise maximum
+        pd.Series: The element-wise maximum of the inputs
     """
-    return np.maximum(x, y)
+    base = x if isinstance(x, pd.Series) else y
+    idx = base.index
+
+    arrs = [
+        x.values if isinstance(x, pd.Series) else np.full(len(idx), x),
+        y.values if isinstance(y, pd.Series) else np.full(len(idx), y),
+    ]
+
+    for a in args:
+        arrs.append(
+            a.values if isinstance(a, pd.Series) else np.full(len(idx), a)
+        )
+
+    return pd.Series(np.maximum.reduce(arrs), index=idx)
 
 
-def min(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series:
+def min(x: Union[pd.Series, float], y: Union[pd.Series, float], *args: Union[pd.Series, float]) -> pd.Series:
     """
-    Minimum value of all inputs. At least 2 inputs are required.
+    Element-wise minimum of 2 or more inputs.
     
     Args:
-        x (pd.Series): The first input series
+        x (Union[pd.Series, float]): The first input
         y (Union[pd.Series, float]): The second input
+        *args: Union[pd.Series, float]: Additional inputs
 
     Returns:
-        pd.Series: The element-wise minimum
+        pd.Series: The element-wise minimum of the inputs
     """
-    return np.minimum(x, y)
+    base = x if isinstance(x, pd.Series) else y
+    idx = base.index
+
+    arrs = [
+        x.values if isinstance(x, pd.Series) else np.full(len(idx), x),
+        y.values if isinstance(y, pd.Series) else np.full(len(idx), y),
+    ]
+
+    for a in args:
+        arrs.append(
+            a.values if isinstance(a, pd.Series) else np.full(len(idx), a)
+        )
+
+    return pd.Series(np.minimum.reduce(arrs), index=idx)
 
 
 def multiply(x: pd.Series, y: Union[pd.Series, float], filter: bool = False) -> pd.Series:

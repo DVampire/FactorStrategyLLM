@@ -9,7 +9,7 @@ log_path = "main.log"
 factors = [
     'atr',
     'bb',
-    'cci'
+    'cci',
     'ema',
     'kdj',
     'macd',

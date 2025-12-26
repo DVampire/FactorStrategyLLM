@@ -9,7 +9,7 @@ import argparse
 from mmengine import DictAction
 import asyncio
 
-root = str(Path(__file__).resolve().parents[0])
+root = str(Path(__file__).resolve().parents[2])
 sys.path.append(root)
 
 from src.config import config

@@ -16,6 +16,9 @@ psutil>=7.2.0
 TA-lib>=0.6.8
 inflection>=0.5.1
 tenacity>=9.1.2
+datasets>=4.4.2
+mathruler>=0.1.0
+pylatexenc>=2.10
 
 # Search engines
 baidusearch>=1.0.3
