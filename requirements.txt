@@ -1,0 +1,16 @@
+mmengine>=0.10.7
+pandas>=2.3.3
+python-dotenv>=1.2.1
+markdownify>=1.2.2
+pandas_market_calendars>=5.2.2
+akshare>=1.18.3
+alpaca-py>=0.43.2
+binance>=0.3.95
+playwright>=1.57.0
+tushare>=1.4.24
+dirtyjson>=1.0.8
+IPython>=9.8.0
+tiktoken>=0.12.0
+psutil>=7.2.0
+markitdown>=0.1.4
+crawl4ai>=0.7.8

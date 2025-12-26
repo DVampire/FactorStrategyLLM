@@ -1,8 +1,8 @@
 PandaAI
 
 ```
-conda create -n pai python=3.11
-conda activate pai
+conda create -n fs python=3.11
+conda activate fs
 pip install -r requirements.txt
 
 .env文件内容
