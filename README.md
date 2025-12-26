@@ -1,5 +1,7 @@
-PandaAI
+FactorStrategyLLM
 
+
+# 环境配置
 ```
 conda create -n fs python=3.11
 conda activate fs
@@ -11,14 +13,15 @@ OPENROUTER_API_KEY = "<your key>"
 ```
 
 
+# 数据处理指引
 ```
 配置过程
 
 1. 首先下载github库
-git clone git@github.com:DVampire/PandaAI.git
+git clone git@github.com:DVampire/FactorStrategyLLM.git
 
 2. 从huggingface同步数据
-git submodule add https://huggingface.co/datasets/PAIPrivate/SFT data/SFT
+git submodule add https://huggingface.co/datasets/FactorStrategyLLM/SFT data/SFT
 
 3. 运行脚本处理数据，数据一定要写入data/SFT下
 python scripts/main.py
@@ -28,4 +31,14 @@ cd data/SFT
 git add .
 git commit -m "upload"
 git lfs push
+```
+
+
+# 下载和处理股票数据
+
+```
+1. 下载加密货币数据
+sh examples/run_download.sh
+2. 处理加密货币数据
+sh examples/run_process.sh
 ```
