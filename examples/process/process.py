@@ -44,7 +44,7 @@ async def main():
     
     # Initialize factor manager
     logger.info("| 🧠 Initializing factor manager...")
-    await factor_manager.initialize(factor_names = config.factors)
+    await factor_manager.initialize(factor_names = config.factors if "factors" in config else None)
     logger.info(f"| ✅ Factor manager initialized: {await factor_manager.list()}")
     
     # Initialize version manager

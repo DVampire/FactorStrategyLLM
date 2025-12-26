@@ -10,8 +10,6 @@ sys.path.append(root)
 
 from src.logger import logger
 from src.config import config
-from src.factor import factor_manager
-from src.version import version_manager
 from src.registry import DOWNLOADER
 
 def parse_args():
@@ -37,16 +35,6 @@ async def main():
     config.initialize(config_path = args.config, args = args)
     logger.initialize(config = config)
     logger.info(f"| Config: {config.pretty_text}")
-    
-    # Initialize factor manager
-    logger.info("| 🧠 Initializing factor manager...")
-    await factor_manager.initialize(factor_names = config.factors if "factors" in config else None)
-    logger.info(f"| ✅ Factor manager initialized: {await factor_manager.list()}")
-    
-    # Initialize version manager
-    logger.info("| 🧠 Initializing version manager...")
-    await version_manager.initialize()
-    logger.info(f"| ✅ Version manager initialized: {await version_manager.list()}")
 
     downloader = DOWNLOADER.build(config.downloader)
 
