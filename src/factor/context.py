@@ -99,6 +99,11 @@ class FactorContextManager(BaseModel):
                     factor_configs[factor_name] = code_config
                 else:
                     logger.info(f"| 📌 Keeping factor {factor_name} from module (v{module_config.version}), code version (v{code_config.version}) is not greater")
+                    # If versions are equal, update the history with module config (which has real class, not dynamic)
+                    if version_manager.compare_versions(code_config.version, module_config.version) == 0:
+                        # Replace the code config in history with module config to preserve real class reference
+                        if factor_name in self._factor_history_versions:
+                            self._factor_history_versions[factor_name][module_config.version] = module_config
             else:
                 # New factor from code, add it
                 factor_configs[factor_name] = code_config

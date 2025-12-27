@@ -19,6 +19,10 @@ factors = [
     'sma',
 ]
 
+strategies = [
+    'ema',
+]
+
 tools = [
     'bash',
     'todo',

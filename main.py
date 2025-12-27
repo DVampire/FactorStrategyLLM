@@ -17,6 +17,7 @@ from src.logger import logger
 from src.model import model_manager
 from src.version import version_manager
 from src.factor import factor_manager
+from src.strategy import strategy_manager
 from src.tool import tool_manager
 
 def parse_args():
@@ -57,6 +58,11 @@ async def main():
     logger.info("| 🧠 Initializing tool manager...")
     await tool_manager.initialize(tool_names = config.tools)
     logger.info(f"| ✅ Tool manager initialized: {await tool_manager.list()}")
+    
+    # Initialize strategy manager
+    logger.info("| 🧠 Initializing strategy manager...")
+    await strategy_manager.initialize(strategy_names = config.strategies)
+    logger.info(f"| ✅ Strategy manager initialized: {await strategy_manager.list()}")
     
     # Initialize version manager
     logger.info("| 🧠 Initializing version manager...")
