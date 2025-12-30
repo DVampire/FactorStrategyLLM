@@ -6,3 +6,6 @@ DOWNLOADER = Registry("downloader", locations=["src.download"])
 PROCESSOR = Registry("processor", locations=["src.process"])
 
 TOOL = Registry("tool", locations=["src.tool"])
+ENVIRONMENT = Registry("environment", locations=["src.environment"])
+METRIC = Registry("metric", locations=["src.metric"])
+BACKTEST = Registry("backtest", locations=["src.backtest"])

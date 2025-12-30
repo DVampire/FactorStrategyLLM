@@ -56,4 +56,7 @@ __all__ = [
     "get_jsonparsed_data",
     "generate_intervals",
     "push_to_hub_folder",
+    "Record",
+    "TradingRecords",
+    "PortfolioRecords",
 ]

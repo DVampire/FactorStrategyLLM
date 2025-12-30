@@ -1,6 +1,7 @@
 from pandas_market_calendars import get_calendar
 import akshare as ak
 import pandas as pd
+from typing import Union
 
 from src.utils import TimeLevel
 
@@ -18,6 +19,12 @@ class CodeMapper():
         "Shanghai Stock Exchange": "XSHG",
         "Shenzhen": "XSHE",
         "Shenzhen Stock Exchange": "XSHE",
+    }
+
+    CRYPTO_CODE_MAPS = {
+        "Binance": "BINANCE",
+        "binance": "BINANCE",
+        "BINANCE": "BINANCE",
     }
 
     @classmethod
@@ -58,38 +65,49 @@ class CodeMapper():
         else:
             raise ValueError(f"Unknown exchange: {exchange}")
 
-    def get_num_periods(self, exchange: str, level: str) -> int:
+    def get_num_periods(self, exchange: str, level: Union[str, TimeLevel]) -> int:
         """
         Get the number of periods for a given time level.
         :param exchange: Name of the stock exchange.
-        :param level: Time level as a string (e.g., '1day', '1hour').
+        :param level: Time level as a string (e.g., '1day', '1hour') or TimeLevel enum.
         :return: Number of periods as an integer.
         """
-        level = TimeLevel.from_string(level)
+        # If level is already a TimeLevel enum, use it directly
+        if isinstance(level, TimeLevel):
+            level_enum = level
+        else:
+            level_enum = TimeLevel.from_string(level)
 
-        if level == TimeLevel.DAY:
+        if level_enum == TimeLevel.DAY:
             if exchange in self.US_CODE_MAPS:
                 return 252
             elif exchange in self.CHINA_CODE_MAPS:
                 return 240
-        elif level == TimeLevel.HOUR:
+            elif exchange in self.CRYPTO_CODE_MAPS:
+                return 365  # Crypto exchanges trade 24/7
+        elif level_enum == TimeLevel.HOUR:
             if exchange in self.US_CODE_MAPS:
                 return 252 * 6.5  # 6.5 hours per day
             elif exchange in self.CHINA_CODE_MAPS:
                 return 240 * 4  # 4 hours per day
-
-        elif level == TimeLevel.MINUTE:
+            elif exchange in self.CRYPTO_CODE_MAPS:
+                return 365 * 24  # 24 hours per day, 365 days per year
+        elif level_enum == TimeLevel.MINUTE:
             if exchange in self.US_CODE_MAPS:
                 return 252 * 390  # 390 minutes per day
             elif exchange in self.CHINA_CODE_MAPS:
                 return 240 * 240  # 240 minutes per day
-        elif level == TimeLevel.SECOND:
+            elif exchange in self.CRYPTO_CODE_MAPS:
+                return 365 * 24 * 60  # 60 minutes per hour, 24 hours per day, 365 days per year
+        elif level_enum == TimeLevel.SECOND:
             if exchange in self.US_CODE_MAPS:
                 return 252 * 390 * 60 # 60 seconds per minute
             elif exchange in self.CHINA_CODE_MAPS:
                 return 240 * 240 * 60
+            elif exchange in self.CRYPTO_CODE_MAPS:
+                return 365 * 24 * 60 * 60  # 60 seconds per minute, 60 minutes per hour, 24 hours per day, 365 days per year
         else:
-            raise ValueError(f"Unknown time level: {level} with exchange {exchange}")
+            raise ValueError(f"Unknown time level: {level_enum} with exchange {exchange}")
 
     def convert_timezone(self, exchange: str, dataframe: pd.DataFrame) -> pd.DataFrame:
         """

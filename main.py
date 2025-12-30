@@ -20,6 +20,9 @@ from src.factor import factor_manager
 from src.strategy import strategy_manager
 from src.tool import tool_manager
 from src.registry import DATASET
+from src.registry import ENVIRONMENT
+from src.registry import METRIC
+from src.registry import BACKTEST
 
 def parse_args():
     parser = argparse.ArgumentParser(description='main')
@@ -74,6 +77,48 @@ async def main():
     logger.info("| 🧠 Initializing dataset...")
     dataset = DATASET.build(config.dataset)
     logger.info(f"| ✅ Dataset initialized: {dataset}")
+    
+    # Initialize environment
+    config.environment["dataset"] = dataset
+    logger.info("| 🧠 Initializing environment...")
+    environment = ENVIRONMENT.build(config.environment)
+    logger.info(f"| ✅ Environment initialized: {environment}")
+    
+    # Build metrics
+    metric_configs = config.metric
+    metrics = {}
+    for metric_name, metric_config in metric_configs.items():
+        metric_config.update(
+            {
+                "level": environment.level,
+                "symbol_info": environment.symbol_info,
+            }
+        )
+        metrics[metric_name] = METRIC.build(metric_config)
+    logger.info(f"| ✅ Metrics initialized: \n{metrics}")
+    
+    # Initialize backtest
+    logger.info("| 🧠 Initializing backtest...")
+    config.backtest.update(
+        {
+            "environment": environment,
+            "strategy": await strategy_manager.get("buy_and_hold"),
+            "metric_functions": metrics
+        }
+    )
+    backtest = BACKTEST.build(config.backtest)
+    logger.info(f"| ✅ Backtest initialized: {backtest}")
+    
+    # Run backtest
+    logger.info("| 🧠 Running backtest...")
+    result = await backtest.run()
+    logger.info(f"| ✅ Backtest result: {result}")
+    
+    # Get backtest summary
+    logger.info("| 🧠 Getting backtest summary...")
+    summary = await backtest.get_summary(result)
+    logger.info(f"| ✅ Backtest summary: {summary}")
+    
     
 if __name__ == "__main__":
     asyncio.run(main())
