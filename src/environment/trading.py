@@ -6,7 +6,6 @@ from pandas import DataFrame
 warnings.filterwarnings('ignore')
 
 from typing import Any, Dict
-import random
 
 import gym
 import numpy as np
@@ -25,7 +24,6 @@ class Trading(gym.Env):
     def __init__(
         self,
         *args,
-        mode: str = "train",
         dataset: Any = None,
         initial_amount: float = 1e3,
         transaction_cost_pct: float = 1e-3,
@@ -39,7 +37,6 @@ class Trading(gym.Env):
         Initialize the Trading environment.
         
         Args:
-            mode: Mode of operation ('train' or 'test')
             dataset: SingleAssetDataset instance containing price and feature data
             initial_amount: Initial cash amount
             transaction_cost_pct: Transaction cost percentage (e.g., 0.001 for 0.1%)
@@ -50,7 +47,6 @@ class Trading(gym.Env):
         """
         super(Trading, self).__init__()
 
-        self.mode = mode
         self.dataset = dataset
         self.symbol = self.dataset.symbol
         self.symbol_info = self.dataset.symbol_info
@@ -136,12 +132,7 @@ class Trading(gym.Env):
         return df_copy[(df_copy.index >= start_timestamp) & (df_copy.index <= end_timestamp)]
 
     def _init_timestamp_index(self):
-        if self.mode == "train":
-            timestamp_index = random.randint(self.timestamp_min_index,
-                                             self.timestamp_min_index + 3 * (self.num_timestamps // 4))
-        else:
-            timestamp_index = self.timestamp_min_index
-        return timestamp_index
+        return self.timestamp_min_index
 
     def get_timestamp_string(self, timestamp_index: int):
         end_timestamp = self.timestamp_info[timestamp_index]["end_timestamp"]

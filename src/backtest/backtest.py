@@ -324,7 +324,7 @@ class Backtest(BaseModel):
             return metrics_dict
         
         # Convert to numpy array
-        rets = np.array(rets, dtype=float)
+        rets = np.array(rets, dtype=float)[:-1] # The last return is not used for calculation
         
         # Use provided metric_functions or initialize default ones
         if self.metric_functions is None:
