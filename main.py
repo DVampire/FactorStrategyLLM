@@ -19,6 +19,7 @@ from src.version import version_manager
 from src.factor import factor_manager
 from src.strategy import strategy_manager
 from src.tool import tool_manager
+from src.registry import DATASET
 
 def parse_args():
     parser = argparse.ArgumentParser(description='main')
@@ -69,6 +70,10 @@ async def main():
     await version_manager.initialize()
     logger.info(f"| ✅ Version manager initialized: {await version_manager.list()}")
     
+    # Initialize dataset
+    logger.info("| 🧠 Initializing dataset...")
+    dataset = DATASET.build(config.dataset)
+    logger.info(f"| ✅ Dataset initialized: {dataset}")
     
 if __name__ == "__main__":
     asyncio.run(main())

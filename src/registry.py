@@ -1,5 +1,7 @@
 from mmengine.registry import Registry
 
+SCALER = Registry("scaler", locations=["src.dataset"])
+DATASET= Registry("dataset", locations=["src.dataset"])
 DOWNLOADER = Registry("downloader", locations=["src.download"])
 PROCESSOR = Registry("processor", locations=["src.process"])
 

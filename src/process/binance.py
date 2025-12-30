@@ -144,17 +144,29 @@ class BinanceFeatureProcessor(AbstractProcessor):
         df = df.reset_index(drop=True)
         df["timestamp"] = df["timestamp"].apply(lambda x: x.strftime("%Y-%m-%d %H:%M:%S"))
 
+        # Save timestamp column before computing factors
+        timestamp_col = df["timestamp"].copy()
+
         factors_df = await gather_with_concurrency(
             [factor_manager(factor_name, df) for factor_name in config.factors],
             max_concurrency=self.max_concurrent,
         )
         factors_df = pd.concat(factors_df, axis=1)
+        
+        # Add timestamp column to factors_df and place it as the first column
+        factors_df["timestamp"] = timestamp_col.values
+        columns = factors_df.columns.tolist()
+        # Move timestamp to the first position
+        columns.remove("timestamp")
+        columns.insert(0, "timestamp")
+        factors_df = factors_df[columns]
 
         info["names"] = list(sorted(factors_df.columns))
         info["start_date"] = df["timestamp"].min()
         info["end_date"] = df["timestamp"].max()
 
-        factors_df.to_json(os.path.join(self.workdir, "{}.jsonl".format(self.symbol)), orient="records", lines=True)
+        # Save with timestamp as a column (not index) when using orient="records"
+        factors_df.to_json(os.path.join(self.workdir, "{}.jsonl".format(self.symbol)), orient="records", lines=True, index=False)
 
         return info
 
