@@ -172,10 +172,19 @@ class Backtest(BaseModel):
         await self._prepare_strategy()
         
         # Reset environment
-        state, info = self.environment.reset()
+        state, step_info = self.environment.reset()
         
         # Initialize trading records
-        trading_records = TradingRecords()
+        records = TradingRecords()
+        records.add(
+            dict(
+                timestamp=step_info["timestamp"],
+                price=step_info["price"],
+                cash=step_info["cash"],
+                position=step_info["position"],
+                value=step_info["value"],
+            ),
+        )
         
         # Initialize tracking variables
         initial_value = self.environment.initial_amount
@@ -186,7 +195,7 @@ class Backtest(BaseModel):
         hold_count = 0
         
         # Run backtest loop (first iteration will execute strategy immediately after reset)
-        while not self.environment.done:
+        while True:
             # Get current state data
             current_data = state.get("data")  # DataFrame from environment state
             
@@ -217,42 +226,36 @@ class Backtest(BaseModel):
                 hold_count += 1
             
             # Record step information using TradingRecords
-            record_info = {
-                "timestamp": step_info.get("timestamp"),
-                "price": step_info.get("price"),
-                "cash": step_info.get("cash"),
-                "position": step_info.get("position"),
-                "value": step_info.get("value"),
-                "action": action_label,
-                "action_label": action_label,
-                "ret": step_info.get("ret", 0.0),
-                "total_profit": step_info.get("total_profit", 0.0),
-            }
-            
-            # Get price data from current state
-            if current_data is not None and isinstance(current_data, pd.DataFrame) and len(current_data) > 0:
-                last_row = current_data.iloc[-1]
-                record_info.update({
-                    "close": float(last_row.get("close", step_info.get("price", 0.0))),
-                    "high": float(last_row.get("high", step_info.get("price", 0.0))),
-                    "low": float(last_row.get("low", step_info.get("price", 0.0))),
-                    "open": float(last_row.get("open", step_info.get("price", 0.0))),
-                    "volume": float(last_row.get("volume", 0.0)),
-                })
-            else:
-                price = step_info.get("price", 0.0)
-                record_info.update({
-                    "close": price,
-                    "high": price,
-                    "low": price,
-                    "open": price,
-                    "volume": 0.0,
-                })
-            
-            trading_records.add(record_info)
+            records.add(
+                dict(
+                action=step_info["action"],
+                    action_label=step_info["action_label"],
+                    ret=step_info["ret"],
+                    total_profit=step_info["total_profit"],
+                    timestamp=step_info["timestamp"],  # next timestamp
+                    price=step_info["price"],  # next price
+                    cash=step_info["cash"],  # next cash
+                    position=step_info["position"],  # next position
+                    value=step_info["value"],  # next value
+                ),
+            )
             
             # Update state
             state = next_state
+            
+            if done or truncated:
+                break
+            
+        
+        # Add final record
+        records.add(
+            dict(
+                action=step_info["action"],
+                action_label=step_info["action_label"],
+                ret=step_info["ret"],
+                total_profit=step_info["total_profit"],
+            ),
+        )
         
         # Get final metrics from last step info
         final_value = step_info.get("value", initial_value)
@@ -271,7 +274,7 @@ class Backtest(BaseModel):
                 logger.warning(f"| ⚠️ Failed to clean up temporary strategy: {e}")
         
         # Convert trading records to DataFrame and then to list of dictionaries
-        records_df = trading_records.to_dataframe()
+        records_df = records.to_dataframe()
         records_list = records_df.to_dict('records') if not records_df.empty else []
         
         # Calculate metrics from returns
