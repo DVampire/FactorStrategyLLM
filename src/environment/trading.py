@@ -396,7 +396,7 @@ class Trading(gym.Env):
         
         Args:
             action: Action to take. Can be:
-                - int: 0 (SELL), 1 (HOLD), 2 (BUY)
+                - int: -1 (SELL), 0 (HOLD), 1 (BUY)
                 - np.ndarray: Array containing action index
             position_ratio: Ratio of position to use (0.0 to 1.0), default 1.0 for full position
         
@@ -409,9 +409,7 @@ class Trading(gym.Env):
             action = int(action)
         else:
             # If action is not recognized, default to HOLD
-            action = 1
-
-        action = action - 1  # modify the action to -1, 0, 1
+            action = 0
         
         logger.info(f"| 📊 Environment.step: action={action}, position_ratio={position_ratio}, cash={self.cash}, price={self.price}, current_position={self.position}")
 

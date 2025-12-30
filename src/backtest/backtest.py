@@ -201,11 +201,7 @@ class Backtest(BaseModel):
                 signal = 0  # Default to hold on error
                 position = 1.0
             
-            # Convert signal to action: signal (-1, 0, 1) -> action (0, 1, 2)
-            # signal: -1 (sell) -> action: 0 (SELL)
-            # signal: 0 (hold) -> action: 1 (HOLD)
-            # signal: 1 (buy) -> action: 2 (BUY)
-            action = signal + 1
+            action = signal
             logger.info(f"| 📊 Backtest: signal={signal} -> action={action}, position_ratio={position}")
             
             # Step environment with position ratio from strategy

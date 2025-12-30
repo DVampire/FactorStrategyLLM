@@ -3,7 +3,7 @@ import numpy as np
 from pydantic import Field
 from typing import List
 
-from src.operator import ts_mean, delta, abs as abs_op, divide, add
+from src.operator import ts_mean, delta, abs, divide, add
 from src.factor.types import Factor
 
 class RSI(Factor):
@@ -39,7 +39,7 @@ class RSI(Factor):
             loss = delta_price.copy()
             gain[gain < 0] = 0
             loss[loss > 0] = 0
-            loss = abs_op(loss)
+            loss = abs(loss)
             
             # Calculate average gain and loss
             avg_gain = ts_mean(gain, period)
