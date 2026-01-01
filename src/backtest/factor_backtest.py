@@ -161,11 +161,11 @@ class FactorBacktest(BaseModel):
             
             # Merge factor values with original DataFrame
             # Use index alignment to ensure proper matching
-            factor_df = pd.DataFrame(index=df.index)
-            for col in factor_columns:
-                factor_df[col] = factor_result[col]
+            # Reindex factor_result to match df.index (handles index mismatch)
+            factor_df = factor_result.reindex(df.index)
             
             logger.info(f"| ✅ Factor values calculated: {factor_columns}")
+            logger.info(f"| 📊 Factor DataFrame shape: {factor_df.shape}, Return columns: {[f'ret{p}' for p in self.return_periods]}")
             
         except Exception as e:
             logger.error(f"| ❌ Factor calculation error: {e}")
@@ -231,50 +231,68 @@ class FactorBacktest(BaseModel):
             from src.metric import IC, RANKIC, RANKICIR
             
             metric_functions = {
-                'IC': IC(),
-                'RankIC': RANKIC(),
-                'RankICIR': RANKICIR(),
+                'ic': IC(),
+                'rankic': RANKIC(),
+                'rankicir': RANKICIR(),
             }
         else:
-            metric_functions = self.metric_functions
+            # Normalize keys to lowercase for consistent lookup
+            metric_functions = {k.lower(): v for k, v in self.metric_functions.items()}
         
         # Calculate metrics for each factor column
         rankic_time_series = {}  # Store RankIC time series for RankICIR calculation
         
         for factor_col in factor_df.columns:
-            factor_values = factor_df[factor_col].values
-            return_values = returns.values
+            # Use pandas Series to ensure index alignment
+            factor_series = factor_df[factor_col]
+            return_series = returns
             
-            # Align indices and remove NaN
-            valid_mask = ~(np.isnan(factor_values) | np.isnan(return_values) | 
-                          np.isinf(factor_values) | np.isinf(return_values))
+            # Align indices using pandas (handles index mismatch automatically)
+            aligned = pd.DataFrame({
+                'factor': factor_series,
+                'return': return_series
+            })
+            
+            # Remove NaN and inf values
+            valid_mask = ~(aligned['factor'].isna() | aligned['return'].isna() | 
+                          np.isinf(aligned['factor']) | np.isinf(aligned['return']))
             
             if valid_mask.sum() < 2:
-                logger.warning(f"| ⚠️ Not enough valid data for {factor_col} vs ret{period}")
+                logger.warning(f"| ⚠️ Not enough valid data for {factor_col} vs ret{period}: {valid_mask.sum()} valid points")
                 continue
             
-            factor_clean = factor_values[valid_mask]
-            return_clean = return_values[valid_mask]
+            factor_clean = aligned.loc[valid_mask, 'factor'].values
+            return_clean = aligned.loc[valid_mask, 'return'].values
+            
+            logger.info(f"| 📊 Calculating metrics for {factor_col} vs ret{period}: {len(factor_clean)} valid points")
             
             # Calculate IC (Pearson correlation) - overall IC
-            if 'IC' in metric_functions and metric_functions['IC'] is not None:
+            ic_func = metric_functions.get('ic')
+            if ic_func is not None:
                 try:
-                    ic = metric_functions['IC'](return_clean, factor_clean)
+                    ic = ic_func(return_clean, factor_clean)
                     if not np.isnan(ic) and not np.isinf(ic):
-                        metrics_dict[f'{factor_col}_IC'] = float(ic)
+                        metrics_dict[f'{factor_col}_ic'] = float(ic)
+                        logger.info(f"| ✅ IC for {factor_col} vs ret{period}: {ic:.4f}")
                 except Exception as e:
                     logger.warning(f"| ⚠️ Failed to calculate IC for {factor_col}: {e}")
             
             # Calculate RankIC - overall RankIC
-            if 'RankIC' in metric_functions and metric_functions['RankIC'] is not None:
-                try:
-                    rankic = metric_functions['RankIC'](return_clean, factor_clean)
-                    if not np.isnan(rankic) and not np.isinf(rankic):
-                        metrics_dict[f'{factor_col}_RankIC'] = float(rankic)
-                except Exception as e:
-                    logger.warning(f"| ⚠️ Failed to calculate RankIC for {factor_col}: {e}")
+            rankic_func = metric_functions.get('rankic')
+            if rankic_func is None:
+                # Fallback to default if not provided
+                from src.metric import RANKIC
+                rankic_func = RANKIC()
             
-            # Calculate RankIC time series for RankICIR
+            try:
+                rankic = rankic_func(return_clean, factor_clean)
+                if not np.isnan(rankic) and not np.isinf(rankic):
+                    metrics_dict[f'{factor_col}_rankic'] = float(rankic)
+                    logger.info(f"| ✅ RankIC for {factor_col} vs ret{period}: {rankic:.4f}")
+            except Exception as e:
+                logger.warning(f"| ⚠️ Failed to calculate RankIC for {factor_col}: {e}")
+            
+            # Calculate RankIC time series for RankICIR (use the same rankic_func)
             # RankICIR = mean(RankIC) / std(RankIC), requires a time series of RankIC values
             # 
             # For single-asset time series, we use a rolling window approach:
@@ -285,7 +303,8 @@ class FactorBacktest(BaseModel):
             # Note: In multi-asset scenarios, RankIC would be calculated cross-sectionally
             # at each time point, which is more meaningful. For single asset, rolling window
             # provides a proxy measure of factor stability.
-            if 'RankICIR' in metric_functions and metric_functions['RankICIR'] is not None:
+            rankicir_func = metric_functions.get('rankicir')
+            if rankicir_func is not None:
                 try:
                     # Use adaptive window size: at least 20 periods or 1/4 of available data
                     # This ensures we have enough data points for meaningful RankIC calculation
@@ -293,8 +312,7 @@ class FactorBacktest(BaseModel):
                     
                     if len(factor_clean) >= window_size * 2:  # Need at least 2 windows
                         rankic_ts = []
-                        from src.metric import RANKIC
-                        rankic_func = metric_functions.get('RankIC', RANKIC())
+                        # Use the rankic_func from above (already defined)
                         
                         # Calculate RankIC for each rolling window
                         # This creates a time series showing how RankIC evolves over time
@@ -323,13 +341,15 @@ class FactorBacktest(BaseModel):
                     logger.warning(f"| ⚠️ Failed to calculate RankIC time series for {factor_col}: {e}")
         
         # Calculate RankICIR for each factor column (using time series of RankIC)
-        if 'RankICIR' in metric_functions and metric_functions['RankICIR'] is not None:
+        rankicir_func_final = metric_functions.get('rankicir')
+        if rankicir_func_final is not None:
             for factor_col, rankic_ts in rankic_time_series.items():
                 if len(rankic_ts) > 0:
                     try:
-                        rankicir = metric_functions['RankICIR'](rankic_ts)
+                        rankicir = rankicir_func_final(rankic_ts)
                         if not np.isnan(rankicir) and not np.isinf(rankicir):
-                            metrics_dict[f'{factor_col}_RankICIR'] = float(rankicir)
+                            metrics_dict[f'{factor_col}_rankicir'] = float(rankicir)
+                            logger.info(f"| ✅ RankICIR for {factor_col} vs ret{period}: {rankicir:.4f}")
                     except Exception as e:
                         logger.warning(f"| ⚠️ Failed to calculate RankICIR for {factor_col}: {e}")
         

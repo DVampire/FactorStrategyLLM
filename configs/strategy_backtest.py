@@ -3,9 +3,9 @@ with read_base():
     from .base import window_size, max_tokens
 
 symbol = "BTCUSDT"
-tag = "main"
+tag = "strategy_backtest"
 workdir = f"workdir/{tag}"
-log_path = "main.log"
+log_path = "strategy_backtest.log"
 level = "1day"
 start_timestamp = "2025-11-22"
 end_timestamp = "2025-12-22"
