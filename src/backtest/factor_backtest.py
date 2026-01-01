@@ -30,7 +30,7 @@ class FactorBacktestResult(BaseModel):
     # Metrics for each return period
     metrics: Dict[str, Dict[str, float]] = Field(
         default_factory=dict,
-        description="Dictionary of metrics for each return period (e.g., {'ret1': {'IC': 0.1, 'RankIC': 0.15}})"
+        description="Dictionary of metrics for each return period (e.g., {'ret_1': {'IC': 0.1, 'RankIC': 0.15}})"
     )
     
     # Summary statistics
@@ -165,7 +165,7 @@ class FactorBacktest(BaseModel):
             factor_df = factor_result.reindex(df.index)
             
             logger.info(f"| ✅ Factor values calculated: {factor_columns}")
-            logger.info(f"| 📊 Factor DataFrame shape: {factor_df.shape}, Return columns: {[f'ret{p}' for p in self.return_periods]}")
+            logger.info(f"| 📊 Factor DataFrame shape: {factor_df.shape}, Return columns: {[f'ret_{p}' for p in self.return_periods]}")
             
         except Exception as e:
             logger.error(f"| ❌ Factor calculation error: {e}")
@@ -175,7 +175,7 @@ class FactorBacktest(BaseModel):
         metrics_dict = {}
         
         for period in self.return_periods:
-            ret_col = f'ret{period}'
+            ret_col = f'ret_{period}'
             if ret_col not in df.columns:
                 logger.warning(f"| ⚠️ Return column {ret_col} not found, skipping")
                 continue
@@ -217,7 +217,7 @@ class FactorBacktest(BaseModel):
         
         Args:
             factor_df: DataFrame containing factor values
-            returns: Series containing returns (ret1, ret5, ret10, etc.)
+            returns: Series containing returns (ret_1, ret_5, ret_10, etc.)
             period: Return period (for logging)
             
         Returns:

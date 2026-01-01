@@ -39,7 +39,7 @@ class FactorEnvironment(gym.Env):
             start_timestamp: Start timestamp for filtering data (optional)
             end_timestamp: End timestamp for filtering data (optional)
             return_periods: List of periods for calculating forward returns (e.g., [1, 5, 10] 
-                           will calculate ret1, ret5, ret10)
+                           will calculate ret_1, ret_5, ret_10)
         """
         super(FactorEnvironment, self).__init__()
         
@@ -66,7 +66,7 @@ class FactorEnvironment(gym.Env):
         1. Extracts OHLCV columns from the dataset
         2. Filters data by time range if specified
         3. Calculates forward returns for each period in return_periods
-           (e.g., ret1, ret5, ret10 for periods [1, 5, 10])
+           (e.g., ret_1, ret_5, ret_10 for periods [1, 5, 10])
         """
         # Get DataFrame from dataset
         full_df = self.dataset.data["df"]
@@ -104,11 +104,11 @@ class FactorEnvironment(gym.Env):
                 # Calculate forward return: (close_future - close_current) / close_current
                 future_close = close.shift(-period)
                 ret = (future_close - close) / close
-                self.df[f'ret{period}'] = ret
+                self.df[f'ret_{period}'] = ret
         
         # Store column names for reference
         self.price_columns = price_columns
-        self.return_columns = [f'ret{period}' for period in self.return_periods]
+        self.return_columns = [f'ret_{period}' for period in self.return_periods]
     
     def reset(self, **kwargs) -> Dict[str, Any]:
         """

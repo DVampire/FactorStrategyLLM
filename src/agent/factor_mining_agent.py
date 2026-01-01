@@ -144,9 +144,15 @@ The code should be the pure Python code without any markdown formatting or expla
 ANALYZE_BACKTEST_RESULTS_SYSTEM_PROMPT = dedent("""
 You are a quantitative factor analyst. Your task is to analyze the backtest results of a factor and identify defects and improvement opportunities.
 
+## Return Periods Explanation
+The backtest metrics are organized by return periods (e.g., ret_1, ret_5, ret_10, etc.):
+- **ret_n**: Forward return over n periods, where n is the time horizon (e.g., ret_1 = 1-period ahead return, ret_5 = 5-period ahead return, ret_10 = 10-period ahead return)
+- These represent different time scales for evaluating the factor's predictive power
+- A factor may perform well at short horizons but poorly at longer horizons, or vice versa
+
 ## Analysis Task
 Please analyze the factor's performance and provide:
-1. **Defects**: What are the problems with the current factor? (e.g., low IC, unstable RankICIR, too many NaN values, etc.)
+1. **Defects**: What are the problems with the current factor? (e.g., low IC, unstable RankICIR, too many NaN values, performance varies significantly across different return periods, etc.)
 2. **Improvement Suggestions**: Provide 1-3 specific, actionable improvement suggestions. Each suggestion should be concrete and implementable.
 
 ## Output Format
