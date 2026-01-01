@@ -12,7 +12,7 @@ class RSI(Factor):
     type: str = Field(default="rsi", description="The type of the factor")
     expression: str = Field(default="rsi = 100 - 100 / (1 + rs), rs = ts_mean(gain, period) / ts_mean(loss, period)", description="The expression of the factor")
     description: str = Field(default="Relative Strength Index (RSI) indicator", description="The description of the factor")
-    names: List[str] = Field(default=["rsi"], description="The returned names of the factors")
+    names: List[str] = Field(default=["rsi_14"], description="The returned names of the factors")
     
     def __init__(self, periods: List[int] = [14], **kwargs):
         super().__init__(**kwargs)

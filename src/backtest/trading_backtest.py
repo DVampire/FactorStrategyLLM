@@ -362,7 +362,6 @@ class TradingBacktest(BaseModel):
             Performance Metrics:
             Initial Value: ${result.initial_value:,.2f}
             Final Value: ${result.final_value:,.2f}
-            Total Return: {result.total_return:.4f}
             Total Profit: {result.total_profit_pct:.2f}%
 
             Trading Statistics:

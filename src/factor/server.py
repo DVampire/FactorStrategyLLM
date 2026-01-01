@@ -130,24 +130,45 @@ class FactorManager(BaseModel):
         Raises:
             ValueError: If class name cannot be extracted or class cannot be loaded
         """
-        # Extract class name from code (same as FactorConfig.model_validate)
-        class_name = dynamic_manager.extract_class_name_from_code(code)
-        if not class_name:
-            raise ValueError("Could not extract class name from factor code")
-        
-        # Load the class using dynamic_manager (same as FactorConfig.model_validate)
+        # Handle escaped characters (e.g., \\n -> \n)
+        # This can happen when code is serialized/deserialized through JSON
+        import codecs
         try:
-            factor_cls = dynamic_manager.load_class(
-                code,
-                class_name=class_name,
-                base_class=Factor,
-                context="factor"
-            )
+            # Try to decode escaped strings (e.g., \\n -> \n)
+            decoded_code = codecs.decode(code, 'unicode_escape')
+            # Only use decoded code if it's different and valid
+            if decoded_code != code and len(decoded_code) > 0:
+                code = decoded_code
+        except Exception:
+            # If decoding fails, use original code
+            pass
+        
+        # Try to extract class name first
+        class_name = dynamic_manager.extract_class_name_from_code(code)
+        
+        # Load the class using dynamic_manager
+        # If class_name extraction failed, load_class will try to find it automatically using base_class
+        try:
+            if class_name:
+                factor_cls = dynamic_manager.load_class(
+                    code,
+                    class_name=class_name,
+                    base_class=Factor,
+                    context="factor"
+                )
+            else:
+                # Fallback: let load_class find the class automatically using base_class
+                factor_cls = dynamic_manager.load_class(
+                    code,
+                    class_name=None,
+                    base_class=Factor,
+                    context="factor"
+                )
         except Exception as e:
-            raise ValueError(f"Failed to load factor class '{class_name}' from code: {e}")
+            raise ValueError(f"Failed to load factor class from code: {e}")
         
         if factor_cls is None:
-            raise ValueError(f"Failed to load factor class '{class_name}' from code")
+            raise ValueError(f"Failed to load factor class from code")
         
         return factor_cls
     

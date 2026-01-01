@@ -7,7 +7,6 @@ from pathlib import Path
 import argparse
 from mmengine import DictAction
 import asyncio
-import json
 
 root = str(Path(__file__).resolve().parents[1])
 sys.path.append(root)
