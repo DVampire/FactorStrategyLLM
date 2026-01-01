@@ -104,7 +104,7 @@ async def main():
     task = "Please generate a risk management factor."
     logger.info("| 🧠 Running agent...")
     result = await agent.run(task=task)
-    logger.info(f"| ✅ Agent result: {json.dumps(result, indent=4, ensure_ascii=False)}")
+    logger.info(f"| ✅ Agent result: {result}")
     
     
 if __name__ == "__main__":
