@@ -82,22 +82,35 @@ class StrategyManager(BaseModel):
             # Use empty config if not provided
             if config is None:
                 config = {}
+            # Pass the code string to context manager
+            strategy_config = await self.strategy_context_manager.register(
+                strategy_cls, 
+                strategy_config_dict=config, 
+                override=override,
+                version=version,
+                code=strategy  # Pass the original code string
+            )
         # Handle Strategy instance
         elif isinstance(strategy, Strategy):
             strategy_cls = type(strategy)
             # Use instance's config if config not provided
             if config is None:
                 config = {}
+            strategy_config = await self.strategy_context_manager.register(
+                strategy_cls, 
+                strategy_config_dict=config, 
+                override=override,
+                version=version
+            )
         # Handle Strategy class
         else:
             strategy_cls = strategy
-        
-        strategy_config = await self.strategy_context_manager.register(
-            strategy_cls, 
-            strategy_config_dict=config, 
-            override=override,
-            version=version
-        )
+            strategy_config = await self.strategy_context_manager.register(
+                strategy_cls, 
+                strategy_config_dict=config, 
+                override=override,
+                version=version
+            )
         self._registered_configs[strategy_config.name] = strategy_config
         logger.info(f"| ✅ Strategy registered: {strategy_config.name}")
         return strategy_config
@@ -201,19 +214,35 @@ class StrategyManager(BaseModel):
             # Use empty config if not provided
             if config is None:
                 config = {}
+            # Pass the code string to context manager
+            strategy_config = await self.strategy_context_manager.update(
+                strategy_cls, 
+                strategy_config_dict=config, 
+                new_version=new_version, 
+                description=description,
+                code=strategy  # Pass the original code string
+            )
         # Handle Strategy instance
         elif isinstance(strategy, Strategy):
             strategy_cls = type(strategy)
             # Use instance's config if config not provided
             if config is None:
                 config = {}
+            strategy_config = await self.strategy_context_manager.update(
+                strategy_cls, 
+                strategy_config_dict=config, 
+                new_version=new_version, 
+                description=description
+            )
         # Handle Strategy class
         else:
             strategy_cls = strategy
-        
-        strategy_config = await self.strategy_context_manager.update(
-            strategy_cls, strategy_config_dict=config, new_version=new_version, description=description
-        )
+            strategy_config = await self.strategy_context_manager.update(
+                strategy_cls, 
+                strategy_config_dict=config, 
+                new_version=new_version, 
+                description=description
+            )
         self._registered_configs[strategy_config.name] = strategy_config
         logger.info(f"| ✅ Strategy updated: {strategy_config.name}")
         return strategy_config

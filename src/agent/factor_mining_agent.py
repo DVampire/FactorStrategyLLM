@@ -5,7 +5,7 @@ This module provides an agent for automatically mining and optimizing factors
 using LLM to generate, analyze, and improve factor code iteratively.
 """
 
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from pydantic import BaseModel, Field, ConfigDict
 from jinja2 import Template
 
@@ -196,21 +196,26 @@ class FactorMiningAgent(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="allow")
     
     # Core components
-    backtest: FactorBacktest = Field(description="Factor backtest instance")
+    backtest: Optional[FactorBacktest] = Field(default=None, description="Factor backtest instance")
     model_name: str = Field(default="openrouter/gemini-3-flash-preview", description="LLM model name to use")
     
     # Configuration
     max_iterations: int = Field(default=5, description="Maximum number of optimization iterations")
     
     def __init__(self, 
-                 backtest: FactorBacktest, 
+                 backtest: Optional[FactorBacktest] = None,
                  model_name: str = "openrouter/gemini-3-flash-preview",
                  max_iterations: int = 5,
                  **kwargs):
-        super().__init__(**kwargs)
-        self.backtest = backtest
-        self.model_name = model_name
-        self.max_iterations = max_iterations
+        # Extract backtest from kwargs if not provided as positional argument
+        if backtest is None and "backtest" in kwargs:
+            backtest = kwargs.pop("backtest")
+        
+        super().__init__(backtest=backtest, model_name=model_name, max_iterations=max_iterations, **kwargs)
+        
+        # Validate that backtest is provided
+        if self.backtest is None:
+            raise ValueError("backtest is required but not provided")
     
     async def generate_factor_code(self, task: str) -> FactorCodeResult:
         """

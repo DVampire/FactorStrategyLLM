@@ -416,7 +416,8 @@ class FactorContextManager(BaseModel):
                        factor_cls: Type[Factor],
                        factor_config_dict: Optional[Dict[str, Any]] = None,
                        override: bool = False,
-                       version: Optional[str] = None) -> FactorConfig:
+                       version: Optional[str] = None,
+                       code: Optional[str] = None) -> FactorConfig:
         """Register a factor class or instance.
         
         This will:
@@ -452,9 +453,15 @@ class FactorContextManager(BaseModel):
                 factor_version = version
                 
             # Get factor code
-            factor_code = dynamic_manager.get_source_code(factor_cls)
-            if not factor_code:
-                logger.warning(f"| ⚠️ Factor {factor_type} is dynamic but source code cannot be extracted")
+            if code is not None:
+                # Use provided code string (e.g., when registering from code string)
+                factor_code = code
+            else:
+                # Try to extract code from the class
+                factor_code = dynamic_manager.get_source_code(factor_cls)
+                if not factor_code:
+                    logger.warning(f"| ⚠️ Factor {factor_type} is dynamic but source code cannot be extracted")
+                    factor_code = ""  # Ensure it's a string, not None
             
             # --- Build FactorConfig ---
             factor_config = FactorConfig(
@@ -466,7 +473,7 @@ class FactorContextManager(BaseModel):
                 cls=factor_cls,
                 config=factor_config_dict or {},
                 instance=factor_instance,
-                code=factor_code,
+                code=factor_code or "",  # Ensure code is always a string
             )
             
             # --- Persist current config and history ---

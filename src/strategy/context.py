@@ -425,7 +425,8 @@ class StrategyContextManager(BaseModel):
                        strategy_cls: Type[Strategy],
                        strategy_config_dict: Optional[Dict[str, Any]] = None,
                        override: bool = False,
-                       version: Optional[str] = None) -> StrategyConfig:
+                       version: Optional[str] = None,
+                       code: Optional[str] = None) -> StrategyConfig:
         """Register a strategy class or instance.
         
         This will:
@@ -460,9 +461,15 @@ class StrategyContextManager(BaseModel):
                 strategy_version = version
                 
             # Get strategy code
-            strategy_code = dynamic_manager.get_source_code(strategy_cls)
-            if not strategy_code:
-                logger.warning(f"| ⚠️ Strategy {strategy_name} is dynamic but source code cannot be extracted")
+            if code is not None:
+                # Use provided code string (e.g., when registering from code string)
+                strategy_code = code
+            else:
+                # Try to extract code from the class
+                strategy_code = dynamic_manager.get_source_code(strategy_cls)
+                if not strategy_code:
+                    logger.warning(f"| ⚠️ Strategy {strategy_name} is dynamic but source code cannot be extracted")
+                    strategy_code = ""  # Ensure it's a string, not None
             
             # --- Build StrategyConfig ---
             strategy_config = StrategyConfig(
@@ -473,7 +480,7 @@ class StrategyContextManager(BaseModel):
                 cls=strategy_cls,
                 config=strategy_config_dict or {},
                 instance=strategy_instance,
-                code=strategy_code,
+                code=strategy_code or "",  # Ensure code is always a string
             )
             
             # --- Persist current config and history ---
@@ -537,7 +544,8 @@ class StrategyContextManager(BaseModel):
                      strategy_cls: Type[Strategy],
                      strategy_config_dict: Optional[Dict[str, Any]] = None,
                      new_version: Optional[str] = None, 
-                     description: Optional[str] = None) -> StrategyConfig:
+                     description: Optional[str] = None,
+                     code: Optional[str] = None) -> StrategyConfig:
         """Update an existing strategy with new configuration and create a new version
         
         Args:
@@ -579,9 +587,15 @@ class StrategyContextManager(BaseModel):
                 new_version = await version_manager.generate_next_version("strategy", strategy_name, "patch")
             
             # Get strategy code
-            strategy_code = dynamic_manager.get_source_code(strategy_cls)
-            if not strategy_code:
-                logger.warning(f"| ⚠️ Strategy {strategy_name} is dynamic but source code cannot be extracted")
+            if code is not None:
+                # Use provided code string (e.g., when updating from code string)
+                strategy_code = code
+            else:
+                # Try to extract code from the class
+                strategy_code = dynamic_manager.get_source_code(strategy_cls)
+                if not strategy_code:
+                    logger.warning(f"| ⚠️ Strategy {strategy_name} is dynamic but source code cannot be extracted")
+                    strategy_code = ""  # Ensure it's a string, not None
             
             # --- Build StrategyConfig ---
             updated_config = StrategyConfig(
@@ -592,7 +606,7 @@ class StrategyContextManager(BaseModel):
                 cls=strategy_cls,
                 config=strategy_config_dict or {},
                 instance=strategy_instance,
-                code=strategy_code,
+                code=strategy_code or "",  # Ensure code is always a string
             )
             
             # Update the strategy config (replaces current version)
@@ -680,10 +694,14 @@ class StrategyContextManager(BaseModel):
                     # If copying with different name, get or generate version for new name
                     new_version = await version_manager.get_version("strategy", new_name)
             
-            # Get strategy code
-            strategy_code = dynamic_manager.get_source_code(original_config.cls)
+            # Get strategy code - use original config's code if available
+            strategy_code = original_config.code if original_config.code else ""
             if not strategy_code:
-                logger.warning(f"| ⚠️ Strategy {new_name} is dynamic but source code cannot be extracted")
+                # Fallback: try to extract code from the class
+                strategy_code = dynamic_manager.get_source_code(original_config.cls)
+                if not strategy_code:
+                    logger.warning(f"| ⚠️ Strategy {new_name} is dynamic but source code cannot be extracted")
+                    strategy_code = ""  # Ensure it's a string, not None
             
             # --- Build StrategyConfig ---
             new_config = StrategyConfig(
@@ -694,7 +712,7 @@ class StrategyContextManager(BaseModel):
                 cls=original_config.cls,
                 config=strategy_config_dict,
                 instance=strategy_instance,
-                code=strategy_code,
+                code=strategy_code or "",  # Ensure code is always a string
             )
             
             # Register new strategy

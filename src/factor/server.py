@@ -82,22 +82,35 @@ class FactorManager(BaseModel):
             # Use empty config if not provided
             if config is None:
                 config = {}
+            # Pass the code string to context manager
+            factor_config = await self.factor_context_manager.register(
+                factor_cls, 
+                factor_config_dict=config, 
+                override=override,
+                version=version,
+                code=factor  # Pass the original code string
+            )
         # Handle Factor instance
         elif isinstance(factor, Factor):
             factor_cls = type(factor)
             # Use instance's config if config not provided
             if config is None:
                 config = {}
+            factor_config = await self.factor_context_manager.register(
+                factor_cls, 
+                factor_config_dict=config, 
+                override=override,
+                version=version
+            )
         # Handle Factor class
         else:
             factor_cls = factor
-        
-        factor_config = await self.factor_context_manager.register(
-            factor_cls, 
-            factor_config_dict=config, 
-            override=override,
-            version=version
-        )
+            factor_config = await self.factor_context_manager.register(
+                factor_cls, 
+                factor_config_dict=config, 
+                override=override,
+                version=version
+            )
         self._registered_configs[factor_config.type] = factor_config
         logger.info(f"| ✅ Factor registered: {factor_config.type}")
         return factor_config
