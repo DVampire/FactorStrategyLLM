@@ -49,6 +49,15 @@ class OptimizedFactorCodeResult(BaseModel):
     code: str = Field(description="The optimized factor code")
     reason: str = Field(description="Explanation of the optimizations made")
 
+
+class FactorEvaluationResult(BaseModel):
+    """Result of factor evaluation for early stopping."""
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="allow")
+    
+    should_stop: bool = Field(description="Whether optimization should stop (True if factor meets quality criteria)")
+    reason: str = Field(description="Reason for the stop/continue decision")
+    quality_score: float = Field(description="Overall quality score of the factor (0-1, higher is better)", default=0.0)
+
 FACTOR_CODE_EXAMPLE = """
 import pandas as pd
 from pydantic import Field
@@ -185,6 +194,36 @@ You MUST return a structured response with:
 The code should be the pure Python code without any markdown formatting or explanations.
 """)
 
+EVALUATE_FACTOR_SYSTEM_PROMPT = dedent("""
+You are a quantitative factor evaluator. Your task is to evaluate whether a factor has reached sufficient quality and optimization should stop early.
+
+## Evaluation Criteria
+Consider the following factors when evaluating:
+1. **IC (Information Coefficient)**: Should be consistently positive (> 0.05) across multiple return periods
+2. **RankIC**: Should be consistently positive (> 0.05) and stable across return periods
+3. **RankICIR**: Should be positive (> 0.5) indicating good risk-adjusted predictive power
+4. **Data Quality**: Low NaN ratio (< 20%), sufficient valid samples (> 100)
+5. **Stability**: Metrics should be consistent across different return periods (ret_1, ret_5, ret_10)
+6. **Improvement Potential**: If recent improvements are minimal or no significant defects remain, it may be time to stop
+
+## Return Periods Explanation
+The backtest metrics are organized by return periods (e.g., ret_1, ret_5, ret_10, etc.):
+- **ret_n**: Forward return over n periods, where n is the time horizon (e.g., ret_1 = 1-period ahead return, ret_5 = 5-period ahead return, ret_10 = 10-period ahead return)
+- These represent different time scales for evaluating the factor's predictive power
+
+## Decision Guidelines
+- **Stop (should_stop = True)**: Factor shows good performance (IC > 0.05, RankICIR > 0.5) with stable metrics across periods, low NaN ratio, and no critical defects
+- **Continue (should_stop = False)**: Factor has low IC, unstable metrics, high NaN ratio, or significant defects that need addressing
+
+## Output Format
+You MUST return a structured response with:
+- should_stop: Boolean indicating whether optimization should stop (True if factor meets quality criteria)
+- reason: Detailed explanation of why you recommend stopping or continuing
+- quality_score: Overall quality score from 0.0 to 1.0 (higher is better), considering IC, RankICIR, data quality, and stability
+
+Be conservative: only recommend stopping if the factor truly meets quality standards.
+""")
+
 
 @AGENT.register_module(force=True)
 class FactorMiningAgent(BaseModel):
@@ -312,6 +351,57 @@ class FactorMiningAgent(BaseModel):
             return analysis_result
         else:
             raise ValueError(f"Failed to analyze backtest results: {response.message}")
+    
+    async def evaluate_factor(self, result: FactorBacktestResult, iteration: int) -> FactorEvaluationResult:
+        """
+        Evaluate whether the factor has reached sufficient quality and optimization should stop.
+        
+        Args:
+            result: FactorBacktestResult from backtest
+            iteration: Current iteration number
+            
+        Returns:
+            FactorEvaluationResult containing evaluation decision and reason
+        """
+        # Format metrics for display
+        metrics_str = ""
+        for ret_col, period_metrics in result.metrics.items():
+            metrics_str += f"\n{ret_col}:\n"
+            for metric_name, value in period_metrics.items():
+                metrics_str += f"  {metric_name}: {value:.4f}\n"
+        
+        # System prompt
+        system_prompt = EVALUATE_FACTOR_SYSTEM_PROMPT
+        
+        # User prompt with factor information and metrics
+        user_prompt = dedent(f"""## Factor Information
+            - Factor Name: {result.factor_name}
+            - Factor Description: {result.factor_description}
+            - Valid Samples: {result.num_samples}
+            - NaN Values: {result.num_nan}
+            - NaN Ratio: {result.num_nan / (result.num_samples + result.num_nan) * 100:.2f}%
+            - Current Iteration: {iteration}
+            
+            ## Backtest Metrics
+            {metrics_str}
+            
+            Please evaluate whether this factor has reached sufficient quality and optimization should stop early. Consider IC, RankIC, RankICIR, data quality, and stability across different return periods.""")
+        
+        messages = [
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=user_prompt)
+        ]
+        
+        logger.info(f"| 🔍 Evaluating factor quality (iteration {iteration})")
+        response = await model_manager(self.model_name, messages=messages, response_format=FactorEvaluationResult)
+        
+        if response.success:
+            evaluation_result = response.extra.parsed_model
+            logger.info(f"| ✅ Evaluation complete: should_stop={evaluation_result.should_stop}, quality_score={evaluation_result.quality_score:.3f}")
+            logger.info(f"| 💡 Reason: {evaluation_result.reason}")
+            return evaluation_result
+        else:
+            raise ValueError(f"Failed to evaluate factor: {response.message}")
     
     async def optimize_factor_code(self, current_code: str, analysis: FactorAnalysisResult, iteration: int) -> OptimizedFactorCodeResult:
         """
@@ -445,12 +535,37 @@ class FactorMiningAgent(BaseModel):
                 })
                 break
             
-            # Store iteration history
+            # Step 3.5: Evaluate factor quality for early stopping
+            evaluation = None
+            try:
+                evaluation = await self.evaluate_factor(result, iteration)
+                if evaluation.should_stop:
+                    logger.info(f"| 🎯 Factor quality evaluation: STOP (quality_score={evaluation.quality_score:.3f})")
+                    logger.info(f"| 💡 Reason: {evaluation.reason}")
+                    
+                    # Store iteration history with evaluation and break
+                    history.append({
+                        "iteration": iteration,
+                        "code": current_code,
+                        "result": result,
+                        "analysis": analysis,
+                        "evaluation": evaluation
+                    })
+                    break
+                else:
+                    logger.info(f"| 🔄 Factor quality evaluation: CONTINUE (quality_score={evaluation.quality_score:.3f})")
+                    logger.info(f"| 💡 Reason: {evaluation.reason}")
+            except Exception as e:
+                logger.warning(f"| ⚠️ Evaluation failed: {e}, continuing optimization")
+                # Continue even if evaluation fails
+            
+            # Store iteration history (only if we're continuing)
             history.append({
                 "iteration": iteration,
                 "code": current_code,
                 "result": result,
-                "analysis": analysis
+                "analysis": analysis,
+                "evaluation": evaluation
             })
             
             # Check if we should continue (e.g., if IC is good enough or no improvements suggested)

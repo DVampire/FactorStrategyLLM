@@ -258,13 +258,13 @@ class FactorBacktest(BaseModel):
                           np.isinf(aligned['factor']) | np.isinf(aligned['return']))
             
             if valid_mask.sum() < 2:
-                logger.warning(f"| ⚠️ Not enough valid data for {factor_col} vs ret{period}: {valid_mask.sum()} valid points")
+                logger.warning(f"| ⚠️ Not enough valid data for {factor_col} vs ret_{period}: {valid_mask.sum()} valid points")
                 continue
             
             factor_clean = aligned.loc[valid_mask, 'factor'].values
             return_clean = aligned.loc[valid_mask, 'return'].values
             
-            logger.info(f"| 📊 Calculating metrics for {factor_col} vs ret{period}: {len(factor_clean)} valid points")
+            logger.info(f"| 📊 Calculating metrics for {factor_col} vs ret_{period}: {len(factor_clean)} valid points")
             
             # Calculate IC (Pearson correlation) - overall IC
             ic_func = metric_functions.get('ic')
@@ -273,7 +273,7 @@ class FactorBacktest(BaseModel):
                     ic = ic_func(return_clean, factor_clean)
                     if not np.isnan(ic) and not np.isinf(ic):
                         metrics_dict[f'{factor_col}_ic'] = float(ic)
-                        logger.info(f"| ✅ IC for {factor_col} vs ret{period}: {ic:.4f}")
+                        logger.info(f"| ✅ IC for {factor_col} vs ret_{period}: {ic:.4f}")
                 except Exception as e:
                     logger.warning(f"| ⚠️ Failed to calculate IC for {factor_col}: {e}")
             
@@ -288,7 +288,7 @@ class FactorBacktest(BaseModel):
                 rankic = rankic_func(return_clean, factor_clean)
                 if not np.isnan(rankic) and not np.isinf(rankic):
                     metrics_dict[f'{factor_col}_rankic'] = float(rankic)
-                    logger.info(f"| ✅ RankIC for {factor_col} vs ret{period}: {rankic:.4f}")
+                    logger.info(f"| ✅ RankIC for {factor_col} vs ret_{period}: {rankic:.4f}")
             except Exception as e:
                 logger.warning(f"| ⚠️ Failed to calculate RankIC for {factor_col}: {e}")
             
@@ -349,7 +349,7 @@ class FactorBacktest(BaseModel):
                         rankicir = rankicir_func_final(rankic_ts)
                         if not np.isnan(rankicir) and not np.isinf(rankicir):
                             metrics_dict[f'{factor_col}_rankicir'] = float(rankicir)
-                            logger.info(f"| ✅ RankICIR for {factor_col} vs ret{period}: {rankicir:.4f}")
+                            logger.info(f"| ✅ RankICIR for {factor_col} vs ret_{period}: {rankicir:.4f}")
                     except Exception as e:
                         logger.warning(f"| ⚠️ Failed to calculate RankICIR for {factor_col}: {e}")
         
