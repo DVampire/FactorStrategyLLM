@@ -1,6 +1,5 @@
 import os
 import sys
-import json
 from dotenv import load_dotenv
 load_dotenv(verbose=True)
 
@@ -17,7 +16,6 @@ from src.logger import logger
 from src.model import model_manager
 from src.version import version_manager
 from src.factor import factor_manager
-from src.strategy import strategy_manager
 from src.tool import tool_manager
 from src.registry import DATASET
 from src.registry import ENVIRONMENT
@@ -88,13 +86,9 @@ async def main():
     
     # Initialize backtest
     logger.info("| 🧠 Initializing backtest...")
-    config.backtest.update(
-        {
-            "environment": environment,
-            "metric_functions": metrics
-        }
-    )
-    backtest = BACKTEST.build(config.backtest)
+    backtest_config = config.backtest
+    backtest_config.update(dict(environment=environment, metric_functions=metrics))
+    backtest = BACKTEST.build(backtest_config)
     logger.info(f"| ✅ Backtest initialized: {backtest}")
     
     # Run backtest with strategy name

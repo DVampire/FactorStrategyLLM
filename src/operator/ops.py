@@ -1,8 +1,68 @@
 import numpy as np
 import pandas as pd
-from typing import Union, Optional
+from typing import Union
 
 EPS = 1e-10
+
+OPERATORS_DESCRIPTION = """
+There are 53 basic operators in total.
+
+## Arithmetic Operators
+- abs(x): Absolute value of x.
+- add(x, y, filter=False): Add all inputs (at least 2 inputs required). If filter = true, filter all input NaN to 0 before adding.
+- divide(x, y): x / y
+- log(x): Natural logarithm of x.
+- max(x, y, *args): Element-wise maximum of 2 or more inputs.
+- min(x, y, *args): Element-wise minimum of 2 or more inputs.
+- multiply(x, y, filter=False): Multiply all inputs. At least 2 inputs are required. Filter sets the NaN values to 1.
+- power(x, y): x raised to the power of y
+- reverse(x): -x
+- sign(x): if input > 0, return 1; if input < 0, return -1; if input = 0, return 0; if input = NaN, return NaN.
+- signed_power(x, y): x raised to the power of y such that final result preserves sign of x.
+- sqrt(x): Square root of x.
+
+## Logical Operators
+- and_op(x, y): Logical AND operator, returns true if both operands are true and returns false otherwise.
+- if_else(x, y, z): If x is true then return y else return z.
+- lt(x, y): If x < y return true, else return false.
+- le(x, y): Returns true if x <= y, return false otherwise.
+- eq(x, y): Returns true if both inputs are same and returns false otherwise.
+- gt(x, y): Logic comparison operators to compares two inputs.
+- ge(x, y): Returns true if x >= y, return false otherwise.
+- ne(x, y): Returns true if both inputs are NOT the same and returns false otherwise.
+- is_nan(x): If (x == NaN) return 1 else return 0.
+
+## Time Series Operators
+- delay(x, period): Shift the series backward by the specified number of periods.
+- ts_delay(x, period): Time series delay: shift the series backward by the specified number of periods.
+- delta(x, period=1): Difference between current value and value n periods ago.
+- ts_delta(x, period): Time series delta: difference between current value and value n periods ago.
+- ts_rank(x, period): Time series rank: rank of current value within the rolling window.
+- ts_sum(x, period): Rolling sum over the specified number of periods.
+- ts_mean(x, period): Rolling mean over the specified number of periods.
+- ts_max(x, period): Rolling maximum over the specified number of periods.
+- ts_min(x, period): Rolling minimum over the specified number of periods.
+- ts_stddev(x, period): Rolling standard deviation over the specified number of periods.
+- ts_std_dev(x, period): Rolling standard deviation over the specified number of periods.
+- ts_corr(x, y, period): Returns correlation of x and y for the past d days.
+- ts_covariance(x, y, period): Rolling covariance between two series over the specified number of periods.
+- ts_argmax(x, period): Returns the relative index of the max value in the time series for the past d days.
+- ts_arg_min(x, period): Returns the relative index of the min value in the time series for the past d days.
+- ts_product(x, period): Rolling product over the specified number of periods.
+- ts_zscore(x, period): Time series z-score: (x - ts_mean(x, d)) / ts_std_dev(x, d).
+- ts_av_diff(x, period): Returns x - ts_mean(x, d), but deals with NaNs carefully. That is NaNs are ignored during mean computation.
+- days_from_last_change(x): Amount of days since last change of x.
+- hump(x, hump=0.01): Limits amount and magnitude of changes in input (thus reducing turnover).
+- kth_element(x, d, k): Returns K-th valid value of input by looking through lookback days. This operator can be used to backfill missing data if k=1.
+- last_diff_value(x, d): Returns last x value not equal to current x value from last d days.
+
+## Vector Operators
+- rank(x): Cross-sectional rank of the input series (percentile rank).
+- zscore(x): Z-score normalization: (x - mean(x)) / std(x).
+- quantile(x, percentage): Quantile of the input series.
+- normalize(x): Normalize the series to [0, 1] range.
+"""
+
 
 # ============ Arithmetic Operators ============
 
@@ -211,130 +271,130 @@ def sqrt(x: pd.Series) -> pd.Series:
 
 # ============ Logical Operators ============
 
-def and_op(input1: pd.Series, input2: Union[pd.Series, float]) -> pd.Series:
+def and_op(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series:
     """
     Logical AND operator, returns true if both operands are true and returns false otherwise.
     
     Args:
-        input1 (pd.Series): The first input series
-        input2 (Union[pd.Series, float]): The second input
+        x (pd.Series): The first input series
+        y (Union[pd.Series, float]): The second input
 
     Returns:
         pd.Series: Logical AND result
     """
-    return (input1 != 0) & (input2 != 0)
+    return (x != 0) & (y != 0)
 
 
-def if_else(input1: pd.Series, input2: pd.Series, input3: Union[pd.Series, float]) -> pd.Series:
+def if_else(x: pd.Series, y: pd.Series, z: Union[pd.Series, float]) -> pd.Series:
     """
-    If input1 is true then return input2 else return input3.
+    If x is true then return y else return z.
     
     Args:
-        input1 (pd.Series): Boolean condition series
-        input2 (pd.Series): Values to return when condition is True
-        input3 (Union[pd.Series, float]): Values to return when condition is False
+        x (pd.Series): Boolean condition series
+        y (pd.Series): Values to return when condition is True
+        z (Union[pd.Series, float]): Values to return when condition is False
 
     Returns:
         pd.Series: The conditional result
     """
-    return np.where(input1 != 0, input2, input3)
+    return np.where(x != 0, y, z)
 
 
-def lt(input1: pd.Series, input2: Union[pd.Series, float]) -> pd.Series:
+def lt(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series:
     """
-    If input1 < input2 return true, else return false.
+    If x < y return true, else return false.
     
     Args:
-        input1 (pd.Series): The first input series
-        input2 (Union[pd.Series, float]): The second input
+        x (pd.Series): The first input series
+        y (Union[pd.Series, float]): The second input
 
     Returns:
-        pd.Series: Boolean series (True where input1 < input2)
+        pd.Series: Boolean series (True where x < y)
     """
-    return input1 < input2
+    return x < y
 
 
-def le(input1: pd.Series, input2: Union[pd.Series, float]) -> pd.Series:
+def le(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series:
     """
-    Returns true if input1 <= input2, return false otherwise.
+    Returns true if x <= y, return false otherwise.
     
     Args:
-        input1 (pd.Series): The first input series
-        input2 (Union[pd.Series, float]): The second input
+        x (pd.Series): The first input series
+        y (Union[pd.Series, float]): The second input
 
     Returns:
-        pd.Series: Boolean series (True where input1 <= input2)
+        pd.Series: Boolean series (True where x <= y)
     """
-    return input1 <= input2
+    return x <= y
 
 
-def eq(input1: pd.Series, input2: Union[pd.Series, float]) -> pd.Series:
+def eq(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series:
     """
     Returns true if both inputs are same and returns false otherwise.
     
     Args:
-        input1 (pd.Series): The first input series
-        input2 (Union[pd.Series, float]): The second input
+        x (pd.Series): The first input series
+        y (Union[pd.Series, float]): The second input
 
     Returns:
-        pd.Series: Boolean series (True where input1 == input2)
+        pd.Series: Boolean series (True where x == y)
     """
-    return input1 == input2
+    return x == y
 
 
-def gt(input1: pd.Series, input2: Union[pd.Series, float]) -> pd.Series:
+def gt(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series:
     """
     Logic comparison operators to compares two inputs.
     
     Args:
-        input1 (pd.Series): The first input series
-        input2 (Union[pd.Series, float]): The second input
+        x (pd.Series): The first input series
+        y (Union[pd.Series, float]): The second input
 
     Returns:
-        pd.Series: Boolean series (True where input1 > input2)
+        pd.Series: Boolean series (True where x > y)
     """
-    return input1 > input2
+    return x > y
 
 
-def ge(input1: pd.Series, input2: Union[pd.Series, float]) -> pd.Series:
+def ge(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series:
     """
-    Returns true if input1 >= input2, return false otherwise.
+    Returns true if x >= y, return false otherwise.
     
     Args:
-        input1 (pd.Series): The first input series
-        input2 (Union[pd.Series, float]): The second input
+        x (pd.Series): The first input series
+        y (Union[pd.Series, float]): The second input
 
     Returns:
-        pd.Series: Boolean series (True where input1 >= input2)
+        pd.Series: Boolean series (True where x >= y)
     """
-    return input1 >= input2
+    return x >= y
 
 
-def ne(input1: pd.Series, input2: Union[pd.Series, float]) -> pd.Series:
+def ne(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series:
     """
     Returns true if both inputs are NOT the same and returns false otherwise.
     
     Args:
-        input1 (pd.Series): The first input series
-        input2 (Union[pd.Series, float]): The second input
+        x (pd.Series): The first input series
+        y (Union[pd.Series, float]): The second input
 
     Returns:
-        pd.Series: Boolean series (True where input1 != input2)
+        pd.Series: Boolean series (True where x != y)
     """
-    return input1 != input2
+    return x != y
 
 
-def is_nan(input: pd.Series) -> pd.Series:
+def is_nan(x: pd.Series) -> pd.Series:
     """
-    If (input == NaN) return 1 else return 0.
+    If (x == NaN) return 1 else return 0.
     
     Args:
-        input (pd.Series): The input series
+        x (pd.Series): The input series
 
     Returns:
         pd.Series: 1 where NaN, 0 otherwise
     """
-    return input.isna().astype(float)
+    return x.isna().astype(float)
 
 
 # ============ Time Series Operators ============
