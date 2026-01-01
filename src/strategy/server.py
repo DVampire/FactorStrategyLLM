@@ -13,6 +13,7 @@ from src.config import config
 from src.strategy.context import StrategyContextManager
 from src.strategy.types import Strategy, StrategyConfig
 from src.utils import assemble_project_path
+from src.dynamic import dynamic_manager
 
 class StrategyManager(BaseModel):
     """Strategy Manager for managing strategy registration and execution with lazy loading."""
@@ -56,27 +57,38 @@ class StrategyManager(BaseModel):
         return await self.strategy_context_manager.load_contract()
     
     async def register(self, 
-                       strategy: Union[Strategy, Type[Strategy]],
+                       strategy: Union[str, Strategy, Type[Strategy]],
                        config: Optional[Dict[str, Any]] = None,
                        override: bool = False,
                        version: Optional[str] = None) -> StrategyConfig:
-        """Register a strategy class or instance asynchronously.
+        """Register a strategy from code string, class, or instance asynchronously.
         
         Args:
-            strategy: Strategy class or instance to register
-            config: Configuration dict for strategy initialization (required when strategy is a class)
+            strategy: Strategy code string, Strategy class, or Strategy instance to register
+            config: Configuration dict for strategy initialization (required when strategy is a class or code)
             override: Whether to override existing registration
             version: Optional version string
             
         Returns:
             StrategyConfig: Strategy configuration
+            
+        Raises:
+            ValueError: If strategy code cannot be loaded or strategy type is invalid
         """
-        # Extract class from instance if needed
-        if isinstance(strategy, Strategy):
+        # Handle code string - load strategy class dynamically
+        if isinstance(strategy, str):
+            logger.info(f"| 📝 Loading strategy from code...")
+            strategy_cls = await self._load_strategy_from_code(strategy)
+            # Use empty config if not provided
+            if config is None:
+                config = {}
+        # Handle Strategy instance
+        elif isinstance(strategy, Strategy):
             strategy_cls = type(strategy)
             # Use instance's config if config not provided
             if config is None:
                 config = {}
+        # Handle Strategy class
         else:
             strategy_cls = strategy
         
@@ -87,7 +99,44 @@ class StrategyManager(BaseModel):
             version=version
         )
         self._registered_configs[strategy_config.name] = strategy_config
+        logger.info(f"| ✅ Strategy registered: {strategy_config.name}")
         return strategy_config
+    
+    async def _load_strategy_from_code(self, code: str) -> Type[Strategy]:
+        """
+        Load strategy class from code string using dynamic_manager.
+        
+        This follows the same pattern as StrategyConfig.model_validate.
+        
+        Args:
+            code: Strategy code string
+            
+        Returns:
+            Strategy class
+            
+        Raises:
+            ValueError: If class name cannot be extracted or class cannot be loaded
+        """
+        # Extract class name from code (same as StrategyConfig.model_validate)
+        class_name = dynamic_manager.extract_class_name_from_code(code)
+        if not class_name:
+            raise ValueError("Could not extract class name from strategy code")
+        
+        # Load the class using dynamic_manager (same as StrategyConfig.model_validate)
+        try:
+            strategy_cls = dynamic_manager.load_class(
+                code,
+                class_name=class_name,
+                base_class=Strategy,
+                context="strategy"
+            )
+        except Exception as e:
+            raise ValueError(f"Failed to load strategy class '{class_name}' from code: {e}")
+        
+        if strategy_cls is None:
+            raise ValueError(f"Failed to load strategy class '{class_name}' from code")
+        
+        return strategy_cls
     
     async def list(self) -> List[str]:
         """List all registered strategies
@@ -127,27 +176,38 @@ class StrategyManager(BaseModel):
         self._registered_configs.clear()
     
     async def update(self, 
-                     strategy: Union[Strategy, Type[Strategy]], 
+                     strategy: Union[str, Strategy, Type[Strategy]], 
                      config: Optional[Dict[str, Any]] = None,
                      new_version: Optional[str] = None, 
                      description: Optional[str] = None) -> StrategyConfig:
         """Update an existing strategy with new configuration and create a new version
         
         Args:
-            strategy: New strategy class or instance with updated implementation
-            config: Configuration dict for strategy initialization (required when strategy is a class)
+            strategy: New strategy code string, class, or instance with updated implementation
+            config: Configuration dict for strategy initialization (required when strategy is a class or code)
             new_version: New version string. If None, auto-increments from current version.
             description: Description for this version update
             
         Returns:
             StrategyConfig: Updated strategy configuration
+            
+        Raises:
+            ValueError: If strategy code cannot be loaded or strategy type is invalid
         """
-        # Extract class from instance if needed
-        if isinstance(strategy, Strategy):
+        # Handle code string - load strategy class dynamically
+        if isinstance(strategy, str):
+            logger.info(f"| 📝 Loading strategy from code for update...")
+            strategy_cls = await self._load_strategy_from_code(strategy)
+            # Use empty config if not provided
+            if config is None:
+                config = {}
+        # Handle Strategy instance
+        elif isinstance(strategy, Strategy):
             strategy_cls = type(strategy)
             # Use instance's config if config not provided
             if config is None:
                 config = {}
+        # Handle Strategy class
         else:
             strategy_cls = strategy
         
@@ -155,6 +215,7 @@ class StrategyManager(BaseModel):
             strategy_cls, strategy_config_dict=config, new_version=new_version, description=description
         )
         self._registered_configs[strategy_config.name] = strategy_config
+        logger.info(f"| ✅ Strategy updated: {strategy_config.name}")
         return strategy_config
     
     async def copy(self, strategy_name: str, new_name: Optional[str] = None,

@@ -16,11 +16,11 @@ from src.utils import get_start_end_timestamp
 from src.utils import TimeLevel
 from src.logger import logger
 
-__all__ = ['Trading']
+__all__ = ['TradingEnvironment']
 
 
 @ENVIRONMENT.register_module(force=True)
-class Trading(gym.Env):
+class TradingEnvironment(gym.Env):
     def __init__(
         self,
         *args,
@@ -45,7 +45,7 @@ class Trading(gym.Env):
             start_timestamp: Start timestamp for filtering data
             end_timestamp: End timestamp for filtering data
         """
-        super(Trading, self).__init__()
+        super(TradingEnvironment, self).__init__()
 
         self.dataset = dataset
         self.symbol = self.dataset.symbol

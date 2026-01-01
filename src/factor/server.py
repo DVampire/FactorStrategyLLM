@@ -13,6 +13,7 @@ from src.config import config
 from src.factor.context import FactorContextManager
 from src.factor.types import Factor, FactorConfig
 from src.utils import assemble_project_path
+from src.dynamic import dynamic_manager
 
 class FactorManager(BaseModel):
     """Factor Manager for managing factor registration and execution with lazy loading."""
@@ -56,27 +57,38 @@ class FactorManager(BaseModel):
         return await self.factor_context_manager.load_contract()
     
     async def register(self, 
-                       factor: Union[Factor, Type[Factor]],
+                       factor: Union[str, Factor, Type[Factor]],
                        config: Optional[Dict[str, Any]] = None,
                        override: bool = False,
                        version: Optional[str] = None) -> FactorConfig:
-        """Register a factor class or instance asynchronously.
+        """Register a factor from code string, class, or instance asynchronously.
         
         Args:
-            factor: Factor class or instance to register
-            config: Configuration dict for factor initialization (required when factor is a class)
+            factor: Factor code string, Factor class, or Factor instance to register
+            config: Configuration dict for factor initialization (required when factor is a class or code)
             override: Whether to override existing registration
             version: Optional version string
             
         Returns:
             FactorConfig: Factor configuration
+            
+        Raises:
+            ValueError: If factor code cannot be loaded or factor type is invalid
         """
-        # Extract class from instance if needed
-        if isinstance(factor, Factor):
+        # Handle code string - load factor class dynamically
+        if isinstance(factor, str):
+            logger.info(f"| 📝 Loading factor from code...")
+            factor_cls = await self._load_factor_from_code(factor)
+            # Use empty config if not provided
+            if config is None:
+                config = {}
+        # Handle Factor instance
+        elif isinstance(factor, Factor):
             factor_cls = type(factor)
             # Use instance's config if config not provided
             if config is None:
                 config = {}
+        # Handle Factor class
         else:
             factor_cls = factor
         
@@ -87,7 +99,44 @@ class FactorManager(BaseModel):
             version=version
         )
         self._registered_configs[factor_config.type] = factor_config
+        logger.info(f"| ✅ Factor registered: {factor_config.type}")
         return factor_config
+    
+    async def _load_factor_from_code(self, code: str) -> Type[Factor]:
+        """
+        Load factor class from code string using dynamic_manager.
+        
+        This follows the same pattern as FactorConfig.model_validate.
+        
+        Args:
+            code: Factor code string
+            
+        Returns:
+            Factor class
+            
+        Raises:
+            ValueError: If class name cannot be extracted or class cannot be loaded
+        """
+        # Extract class name from code (same as FactorConfig.model_validate)
+        class_name = dynamic_manager.extract_class_name_from_code(code)
+        if not class_name:
+            raise ValueError("Could not extract class name from factor code")
+        
+        # Load the class using dynamic_manager (same as FactorConfig.model_validate)
+        try:
+            factor_cls = dynamic_manager.load_class(
+                code,
+                class_name=class_name,
+                base_class=Factor,
+                context="factor"
+            )
+        except Exception as e:
+            raise ValueError(f"Failed to load factor class '{class_name}' from code: {e}")
+        
+        if factor_cls is None:
+            raise ValueError(f"Failed to load factor class '{class_name}' from code")
+        
+        return factor_cls
     
     async def list(self) -> List[str]:
         """List all registered factors
@@ -127,27 +176,38 @@ class FactorManager(BaseModel):
         self._registered_configs.clear()
     
     async def update(self, 
-                     factor: Union[Factor, Type[Factor]], 
+                     factor: Union[str, Factor, Type[Factor]], 
                      config: Optional[Dict[str, Any]] = None,
                      new_version: Optional[str] = None, 
                      description: Optional[str] = None) -> FactorConfig:
         """Update an existing factor with new configuration and create a new version
         
         Args:
-            factor: New factor class or instance with updated implementation
-            config: Configuration dict for factor initialization (required when factor is a class)
+            factor: New factor code string, class, or instance with updated implementation
+            config: Configuration dict for factor initialization (required when factor is a class or code)
             new_version: New version string. If None, auto-increments from current version.
             description: Description for this version update
             
         Returns:
             FactorConfig: Updated factor configuration
+            
+        Raises:
+            ValueError: If factor code cannot be loaded or factor type is invalid
         """
-        # Extract class from instance if needed
-        if isinstance(factor, Factor):
+        # Handle code string - load factor class dynamically
+        if isinstance(factor, str):
+            logger.info(f"| 📝 Loading factor from code for update...")
+            factor_cls = await self._load_factor_from_code(factor)
+            # Use empty config if not provided
+            if config is None:
+                config = {}
+        # Handle Factor instance
+        elif isinstance(factor, Factor):
             factor_cls = type(factor)
             # Use instance's config if config not provided
             if config is None:
                 config = {}
+        # Handle Factor class
         else:
             factor_cls = factor
         
@@ -155,6 +215,7 @@ class FactorManager(BaseModel):
             factor_cls, factor_config_dict=config, new_version=new_version, description=description
         )
         self._registered_configs[factor_config.type] = factor_config
+        logger.info(f"| ✅ Factor updated: {factor_config.type}")
         return factor_config
     
     async def copy(self, factor_name: str, new_name: Optional[str] = None,

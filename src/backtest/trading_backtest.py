@@ -5,21 +5,19 @@ This module provides a backtest class for testing trading strategies
 on historical data using the trading environment.
 """
 
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
 import pandas as pd
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.strategy import strategy_manager
-from src.strategy.types import Strategy
-from src.dynamic import dynamic_manager
 from src.logger import logger
 from src.utils import TradingRecords
 from src.utils import dedent
 from src.registry import BACKTEST
 
 
-class BacktestResult(BaseModel):
+class TradingBacktestResult(BaseModel):
     """Backtest result data structure."""
     
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="allow")
@@ -57,8 +55,7 @@ class TradingBacktest(BaseModel):
     
     Attributes:
         environment: Trading environment instance
-        strategy: Strategy name (str) or strategy code (str) to test
-        strategy_config: Optional configuration dict for strategy initialization
+        metric_functions: Optional dictionary of metric functions to use
     """
     
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="allow")
@@ -66,8 +63,6 @@ class TradingBacktest(BaseModel):
     def __init__(
         self,
         environment: Any = None,
-        strategy: Union[str, Strategy] = None,
-        strategy_config: Optional[Dict[str, Any]] = None,
         metric_functions: Optional[Dict[str, Any]] = None,
         **kwargs
     ):
@@ -76,100 +71,83 @@ class TradingBacktest(BaseModel):
         
         Args:
             environment: Trading environment instance
-            strategy: Strategy name (str) or strategy code (str). 
-                     If code string, it will be registered as a temporary strategy.
-            strategy_config: Optional configuration dict for strategy initialization
             metric_functions: Optional dictionary of metric functions to use for backtest
         """
         super().__init__(**kwargs)
         
         self.environment = environment
-        self.strategy_input = strategy
-        self.strategy_config = strategy_config or {}
-        self.strategy_name = None
-        self.strategy_instance = None
-        self._temp_strategy_name = None  # For code-based strategies
         self.metric_functions = metric_functions
         self.symbol = environment.symbol
         self.level = environment.level
         self.symbol_info = environment.symbol_info
         
-    async def _prepare_strategy(self):
+    async def _prepare_strategy(self, name: Optional[str] = None, code: Optional[str] = None, config: Optional[Dict[str, Any]] = None):
         """
-        Prepare strategy instance from input.
+        Prepare strategy instance from name or code.
         
-        If strategy is a code string, register it first.
-        If strategy is a name, get it from strategy_manager.
-        """
-        if isinstance(self.strategy_input, Strategy):
-            # Strategy instance provided directly
-            self.strategy_instance = self.strategy_input
-            self.strategy_name = self.strategy_instance.name
-        elif isinstance(self.strategy_input, str):
-            # Check if it's a registered strategy name
-            registered_strategies = await strategy_manager.list()
-            
-            if self.strategy_input in registered_strategies:
-                # It's a registered strategy name
-                self.strategy_instance = await strategy_manager.get(self.strategy_input)
-                self.strategy_name = self.strategy_input
-            else:
-                # It's code string, need to register it
-                logger.info(f"| 📝 Registering strategy from code...")
-                strategy_cls = await self._load_strategy_from_code(self.strategy_input)
-                
-                # Register with a temporary name
-                self._temp_strategy_name = f"backtest_strategy_{id(self)}"
-                strategy_config = await strategy_manager.register(
-                    strategy_cls,
-                    config=self.strategy_config,
-                    override=True
-                )
-                self.strategy_instance = await strategy_manager.get(strategy_config.name)
-                self.strategy_name = strategy_config.name
-                logger.info(f"| ✅ Strategy registered as: {self.strategy_name}")
-        else:
-            raise ValueError(f"Strategy must be a string (name or code) or Strategy instance, got {type(self.strategy_input)}")
-    
-    async def _load_strategy_from_code(self, code: str) -> type:
-        """
-        Load strategy class from code string.
+        If name is provided, get strategy from strategy_manager.
+        If name is not found and code is provided, register strategy from code first.
         
         Args:
-            code: Strategy code string
+            name: Strategy name to get from strategy_manager
+            code: Strategy code string to register if name is not found
+            config: Optional configuration dict for strategy initialization
             
         Returns:
-            Strategy class
+            Strategy instance and strategy name tuple
         """
-        from src.strategy.types import Strategy as StrategyBase
+        if name:
+            # Try to get strategy by name
+            try:
+                strategy_instance = await strategy_manager.get(name)
+                if strategy_instance is not None:
+                    logger.info(f"| ✅ Strategy found by name: {name}")
+                    return strategy_instance, name
+            except Exception as e:
+                logger.warning(f"| ⚠️ Strategy '{name}' not found: {e}")
         
-        # Extract class name from code
-        class_name = dynamic_manager.extract_class_name_from_code(code)
-        if not class_name:
-            raise ValueError("Could not extract class name from strategy code")
+        # If name not found and code is provided, register from code
+        if code:
+            logger.info(f"| 📝 Registering strategy from code...")
+            try:
+                strategy_config = await strategy_manager.register(
+                    code,
+                    config=config or {},
+                    override=True
+                )
+                strategy_instance = await strategy_manager.get(strategy_config.name)
+                logger.info(f"| ✅ Strategy registered and loaded: {strategy_config.name}")
+                return strategy_instance, strategy_config.name
+            except Exception as e:
+                raise ValueError(f"Failed to register strategy from code: {e}")
         
-        # Load the class
-        strategy_cls = dynamic_manager.load_class(
-            code,
-            class_name=class_name,
-            base_class=StrategyBase,
-            context="strategy"
-        )
-        
-        if strategy_cls is None:
-            raise ValueError(f"Failed to load strategy class '{class_name}' from code")
-        
-        return strategy_cls
+        # Neither name nor code provided, or both failed
+        if name:
+            raise ValueError(f"Strategy '{name}' not found and no code provided to register")
+        else:
+            raise ValueError("Either strategy name or code must be provided")
     
-    async def run(self) -> BacktestResult:
+    async def run(self,
+                  name: Optional[str] = None,
+                  code: Optional[str] = None,
+                  config: Optional[Dict[str, Any]] = None
+                  ) -> TradingBacktestResult:
         """
         Run the backtest.
         
+        Args:
+            name: Strategy name to get from strategy_manager. If not found and code is provided, will register from code.
+            code: Strategy code string to register if name is not found or not provided.
+            config: Optional configuration dict for strategy initialization.
+            
         Returns:
             BacktestResult containing performance metrics and trading records
+            
+        Raises:
+            ValueError: If neither name nor code is provided, or if strategy cannot be loaded
         """
         # Prepare strategy
-        await self._prepare_strategy()
+        self.strategy_instance, self.strategy_name = await self._prepare_strategy(name=name, code=code, config=config)
         
         # Reset environment
         state, step_info = self.environment.reset()
@@ -265,14 +243,6 @@ class TradingBacktest(BaseModel):
         # Get strategy description
         strategy_description = self.strategy_instance.description if hasattr(self.strategy_instance, 'description') else ""
         
-        # Clean up temporary strategy if registered from code
-        if self._temp_strategy_name:
-            try:
-                await strategy_manager.unregister(self.strategy_name)
-                logger.info(f"| 🧹 Cleaned up temporary strategy: {self.strategy_name}")
-            except Exception as e:
-                logger.warning(f"| ⚠️ Failed to clean up temporary strategy: {e}")
-        
         # Convert trading records to DataFrame and then to list of dictionaries
         records_df = records.to_dataframe()
         records_list = records_df.to_dict('records') if not records_df.empty else []
@@ -281,7 +251,7 @@ class TradingBacktest(BaseModel):
         metrics_dict = await self._calculate_metrics(records_df)
         
         # Create result
-        result = BacktestResult(
+        result = TradingBacktestResult(
             strategy_name=self.strategy_name,
             strategy_description=strategy_description,
             total_return=total_return,
@@ -369,7 +339,7 @@ class TradingBacktest(BaseModel):
         
         return metrics_dict
     
-    async def get_summary(self, result: BacktestResult) -> str:
+    async def get_summary(self, result: TradingBacktestResult) -> str:
         """
         Get a formatted summary of backtest results.
         

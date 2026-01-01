@@ -13,6 +13,7 @@ from .f1score import F1Score
 from .accuracy import Accuracy
 from .auc import AUC
 from .hr import HitRatio
+from .ic import IC
 from .rankic import RANKIC
 from .rankicir import RANKICIR
 
@@ -40,6 +41,7 @@ REGRESSION_METRICS = [
 ]
 
 RANK_METRICS = [
+    IC,
     RANKIC,
     RANKICIR
 ]
@@ -51,6 +53,7 @@ OTHER_METRICS = [
 __all__ = [
     'MSE',
     'MAE',
+    'IC',
     'RANKIC',
     'RANKICIR',
     'ARR',

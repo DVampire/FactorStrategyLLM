@@ -9,7 +9,7 @@ import argparse
 from mmengine import DictAction
 import asyncio
 
-root = str(Path(__file__).resolve().parents[0])
+root = str(Path(__file__).resolve().parents[1])
 sys.path.append(root)
 
 from src.config import config
@@ -26,7 +26,7 @@ from src.registry import BACKTEST
 
 def parse_args():
     parser = argparse.ArgumentParser(description='main')
-    parser.add_argument("--config", default=os.path.join(root, "configs", "main.py"), help="config file path")
+    parser.add_argument("--config", default=os.path.join(root, "configs", "strategy_backtest.py"), help="config file path")
 
     parser.add_argument(
         '--cfg-options',
@@ -102,16 +102,15 @@ async def main():
     config.backtest.update(
         {
             "environment": environment,
-            "strategy": await strategy_manager.get("buy_and_hold"),
             "metric_functions": metrics
         }
     )
     backtest = BACKTEST.build(config.backtest)
     logger.info(f"| ✅ Backtest initialized: {backtest}")
     
-    # Run backtest
+    # Run backtest with strategy name
     logger.info("| 🧠 Running backtest...")
-    result = await backtest.run()
+    result = await backtest.run(name="buy_and_hold")
     logger.info(f"| ✅ Backtest result: {result}")
     
     # Get backtest summary

@@ -66,7 +66,7 @@ dataset = dict(
 )
 
 environment = dict(
-    type="Trading",
+    type="TradingEnvironment",
     dataset=None,
     initial_amount=initial_amount,
     transaction_cost_pct=transaction_cost_pct,
@@ -113,6 +113,5 @@ metric = dict(
 backtest = dict(
     type="TradingBacktest",
     environment=None,
-    strategy=None,
     metric_functions=None,
 )

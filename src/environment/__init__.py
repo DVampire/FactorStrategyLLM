@@ -1,5 +1,7 @@
-from .trading import Trading
+from .trading import TradingEnvironment
+from .factor import FactorEnvironment
 
 __all__ = [
-    "Trading",
+    "TradingEnvironment",
+    "FactorEnvironment",
 ]
