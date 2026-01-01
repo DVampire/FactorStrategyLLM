@@ -8,59 +8,59 @@ OPERATORS_DESCRIPTION = """
 There are 53 basic operators in total.
 
 ## Arithmetic Operators
-- abs(x): Absolute value of x.
-- add(x, y, filter=False): Add all inputs (at least 2 inputs required). If filter = true, filter all input NaN to 0 before adding.
-- divide(x, y): x / y
-- log(x): Natural logarithm of x.
-- max(x, y, *args): Element-wise maximum of 2 or more inputs.
-- min(x, y, *args): Element-wise minimum of 2 or more inputs.
-- multiply(x, y, filter=False): Multiply all inputs. At least 2 inputs are required. Filter sets the NaN values to 1.
-- power(x, y): x raised to the power of y
-- reverse(x): -x
-- sign(x): if input > 0, return 1; if input < 0, return -1; if input = 0, return 0; if input = NaN, return NaN.
-- signed_power(x, y): x raised to the power of y such that final result preserves sign of x.
-- sqrt(x): Square root of x.
+- abs(x: pd.Series) -> pd.Series: Absolute value of x.
+- add(x: pd.Series, y: Union[pd.Series, float], filter: bool = False) -> pd.Series: Add all inputs (at least 2 inputs required). If filter = true, filter all input NaN to 0 before adding.
+- divide(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series: x / y
+- log(x: pd.Series) -> pd.Series: Natural logarithm of x.
+- max(x: Union[pd.Series, float], y: Union[pd.Series, float], *args: Union[pd.Series, float]) -> pd.Series: Element-wise maximum of 2 or more inputs.
+- min(x: Union[pd.Series, float], y: Union[pd.Series, float], *args: Union[pd.Series, float]) -> pd.Series: Element-wise minimum of 2 or more inputs.
+- multiply(x: pd.Series, y: Union[pd.Series, float], filter: bool = False) -> pd.Series: Multiply all inputs. At least 2 inputs are required. Filter sets the NaN values to 1.
+- power(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series: x raised to the power of y
+- reverse(x: pd.Series) -> pd.Series: -x
+- sign(x: pd.Series) -> pd.Series: if input > 0, return 1; if input < 0, return -1; if input = 0, return 0; if input = NaN, return NaN.
+- signed_power(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series: x raised to the power of y such that final result preserves sign of x.
+- sqrt(x: pd.Series) -> pd.Series: Square root of x.
 
 ## Logical Operators
-- and_op(x, y): Logical AND operator, returns true if both operands are true and returns false otherwise.
-- if_else(x, y, z): If x is true then return y else return z.
-- lt(x, y): If x < y return true, else return false.
-- le(x, y): Returns true if x <= y, return false otherwise.
-- eq(x, y): Returns true if both inputs are same and returns false otherwise.
-- gt(x, y): Logic comparison operators to compares two inputs.
-- ge(x, y): Returns true if x >= y, return false otherwise.
-- ne(x, y): Returns true if both inputs are NOT the same and returns false otherwise.
-- is_nan(x): If (x == NaN) return 1 else return 0.
+- and_op(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series: Logical AND operator, returns true if both operands are true and returns false otherwise.
+- if_else(x: pd.Series, y: pd.Series, z: Union[pd.Series, float]) -> pd.Series: If x is true then return y else return z.
+- lt(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series: If x < y return true, else return false.
+- le(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series: Returns true if x <= y, return false otherwise.
+- eq(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series: Returns true if both inputs are same and returns false otherwise.
+- gt(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series: Logic comparison operators to compares two inputs.
+- ge(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series: Returns true if x >= y, return false otherwise.
+- ne(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series: Returns true if both inputs are NOT the same and returns false otherwise.
+- is_nan(x: pd.Series) -> pd.Series: If (x == NaN) return 1 else return 0.
 
 ## Time Series Operators
-- delay(x, period): Shift the series backward by the specified number of periods.
-- ts_delay(x, period): Time series delay: shift the series backward by the specified number of periods.
-- delta(x, period=1): Difference between current value and value n periods ago.
-- ts_delta(x, period): Time series delta: difference between current value and value n periods ago.
-- ts_rank(x, period): Time series rank: rank of current value within the rolling window.
-- ts_sum(x, period): Rolling sum over the specified number of periods.
-- ts_mean(x, period): Rolling mean over the specified number of periods.
-- ts_max(x, period): Rolling maximum over the specified number of periods.
-- ts_min(x, period): Rolling minimum over the specified number of periods.
-- ts_stddev(x, period): Rolling standard deviation over the specified number of periods.
-- ts_std_dev(x, period): Rolling standard deviation over the specified number of periods.
-- ts_corr(x, y, period): Returns correlation of x and y for the past d days.
-- ts_covariance(x, y, period): Rolling covariance between two series over the specified number of periods.
-- ts_argmax(x, period): Returns the relative index of the max value in the time series for the past d days.
-- ts_arg_min(x, period): Returns the relative index of the min value in the time series for the past d days.
-- ts_product(x, period): Rolling product over the specified number of periods.
-- ts_zscore(x, period): Time series z-score: (x - ts_mean(x, d)) / ts_std_dev(x, d).
-- ts_av_diff(x, period): Returns x - ts_mean(x, d), but deals with NaNs carefully. That is NaNs are ignored during mean computation.
-- days_from_last_change(x): Amount of days since last change of x.
-- hump(x, hump=0.01): Limits amount and magnitude of changes in input (thus reducing turnover).
-- kth_element(x, d, k): Returns K-th valid value of input by looking through lookback days. This operator can be used to backfill missing data if k=1.
-- last_diff_value(x, d): Returns last x value not equal to current x value from last d days.
+- delay(x: pd.Series, period: int) -> pd.Series: Shift the series backward by the specified number of periods.
+- ts_delay(x: pd.Series, period: int) -> pd.Series: Time series delay: shift the series backward by the specified number of periods.
+- delta(x: pd.Series, period: int = 1) -> pd.Series: Difference between current value and value n periods ago.
+- ts_delta(x: pd.Series, period: int) -> pd.Series: Time series delta: difference between current value and value n periods ago.
+- ts_rank(x: pd.Series, period: int) -> pd.Series: Time series rank: rank of current value within the rolling window.
+- ts_sum(x: pd.Series, period: int) -> pd.Series: Rolling sum over the specified number of periods.
+- ts_mean(x: pd.Series, period: int) -> pd.Series: Rolling mean over the specified number of periods.
+- ts_max(x: pd.Series, period: int) -> pd.Series: Rolling maximum over the specified number of periods.
+- ts_min(x: pd.Series, period: int) -> pd.Series: Rolling minimum over the specified number of periods.
+- ts_stddev(x: pd.Series, period: int) -> pd.Series: Rolling standard deviation over the specified number of periods.
+- ts_std_dev(x: pd.Series, period: int) -> pd.Series: Rolling standard deviation over the specified number of periods.
+- ts_corr(x: pd.Series, y: pd.Series, period: int) -> pd.Series: Returns correlation of x and y for the past d days.
+- ts_covariance(x: pd.Series, y: pd.Series, period: int) -> pd.Series: Rolling covariance between two series over the specified number of periods.
+- ts_argmax(x: pd.Series, period: int) -> pd.Series: Returns the relative index of the max value in the time series for the past d days.
+- ts_arg_min(x: pd.Series, period: int) -> pd.Series: Returns the relative index of the min value in the time series for the past d days.
+- ts_product(x: pd.Series, period: int) -> pd.Series: Rolling product over the specified number of periods.
+- ts_zscore(x: pd.Series, period: int) -> pd.Series: Time series z-score: (x - ts_mean(x, d)) / ts_std_dev(x, d).
+- ts_av_diff(x: pd.Series, period: int) -> pd.Series: Returns x - ts_mean(x, d), but deals with NaNs carefully. That is NaNs are ignored during mean computation.
+- days_from_last_change(x: pd.Series) -> pd.Series: Amount of days since last change of x.
+- hump(x: pd.Series, hump: float = 0.01) -> pd.Series: Limits amount and magnitude of changes in input (thus reducing turnover).
+- kth_element(x: pd.Series, d: int, k: int) -> pd.Series: Returns K-th valid value of input by looking through lookback days. This operator can be used to backfill missing data if k=1.
+- last_diff_value(x: pd.Series, d: int) -> pd.Series: Returns last x value not equal to current x value from last d days.
 
 ## Vector Operators
-- rank(x): Cross-sectional rank of the input series (percentile rank).
-- zscore(x): Z-score normalization: (x - mean(x)) / std(x).
-- quantile(x, percentage): Quantile of the input series.
-- normalize(x): Normalize the series to [0, 1] range.
+- rank(x: pd.Series) -> pd.Series: Cross-sectional rank of the input series (percentile rank).
+- zscore(x: pd.Series) -> pd.Series: Z-score normalization: (x - mean(x)) / std(x).
+- quantile(x: pd.Series, percentage: float) -> pd.Series: Quantile of the input series.
+- normalize(x: pd.Series) -> pd.Series: Normalize the series to [0, 1] range.
 """
 
 
