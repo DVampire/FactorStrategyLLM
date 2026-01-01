@@ -1,4 +1,4 @@
-from src.backtest.backtest import Backtest
+from src.backtest.trading_backtest import TradingBacktest
 
-__all__ = ['Backtest']
+__all__ = ['TradingBacktest']
 

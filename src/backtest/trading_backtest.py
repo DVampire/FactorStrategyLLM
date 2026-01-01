@@ -48,7 +48,7 @@ class BacktestResult(BaseModel):
 
 
 @BACKTEST.register_module(force=True)
-class Backtest(BaseModel):
+class TradingBacktest(BaseModel):
     """
     Backtest class for testing trading strategies.
     
@@ -437,5 +437,5 @@ class Backtest(BaseModel):
         
         return "\n".join(lines)
 
-__all__ = ['Backtest', 'BacktestResult']
+__all__ = ['TradingBacktest', 'TradingBacktestResult']
 

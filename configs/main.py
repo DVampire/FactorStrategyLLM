@@ -111,7 +111,7 @@ metric = dict(
 )
 
 backtest = dict(
-    type="Backtest",
+    type="TradingBacktest",
     environment=None,
     strategy=None,
     metric_functions=None,
