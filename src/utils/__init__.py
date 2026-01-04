@@ -11,7 +11,7 @@ from .utils import (
     truncate_file_url,
     gather_with_concurrency,
 )
-from .record_utils import Record, TradingRecords, PortfolioRecords
+from .record_utils import Record, TradingRecords, MultiTradingRecords, PortfolioRecords
 from .token_utils import get_token_count
 from .calender_utils import TimeLevel, TimeLevelFormat, get_start_end_timestamp, calculate_time_info, get_standard_timestamp
 from .string_utils import extract_boxed_content, dedent
@@ -38,6 +38,7 @@ __all__ = [
     "gather_with_concurrency",
     "Record",
     "TradingRecords",
+    "MultiTradingRecords",
     "PortfolioRecords",
     "get_token_count",
     "TimeLevel",
@@ -56,7 +57,4 @@ __all__ = [
     "get_jsonparsed_data",
     "generate_intervals",
     "push_to_hub_folder",
-    "Record",
-    "TradingRecords",
-    "PortfolioRecords",
 ]

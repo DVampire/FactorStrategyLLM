@@ -5,22 +5,21 @@ import pandas as pd
 from pandas import DataFrame
 pd.set_option('display.max_columns', 100000)
 pd.set_option('display.max_rows', 100000)
-from torch.utils.data import Dataset
+
 from typing import Dict, List, Any, Union
 from datasets import load_dataset
 from copy import deepcopy
+from pydantic import BaseModel, ConfigDict
 
-from finworld.utils import get_start_end_timestamp, TimeLevel, TimeLevelFormat
-from finworld.utils import get_tag_name
-from finworld.registry import DATASET
-from finworld.registry import SCALER
-from finworld.utils import assemble_project_path
-from finworld.data.collate_fn import MultiAssetPriceTextCollateFn
-from torch.utils.data.sampler import SequentialSampler
-from finworld.data.dataloader import DataLoader
+from src.utils import get_start_end_timestamp, TimeLevel, TimeLevelFormat
+from src.utils import get_tag_name
+from src.registry import DATASET
+from src.utils import assemble_project_path
 
 @DATASET.register_module(force=True)
-class MultiAssetDataset(Dataset):
+class MultiAssetDataset(BaseModel):
+
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="allow")
 
     def __init__(self,
                  *args,
@@ -41,7 +40,7 @@ class MultiAssetDataset(Dataset):
                  level: str = "1day",
                  **kwargs
                  ):
-        super(Dataset, self).__init__()
+        super().__init__(**kwargs)
 
         self.assets_name = assets_name
         self.data_path = assemble_project_path(data_path)
@@ -389,28 +388,10 @@ class MultiAssetDataset(Dataset):
             feature_scaler = None
             time_scaler = None
 
-            if self.if_norm:
-                # Scale prices
-                price_scaler = SCALER.build(self.scaler_cfg)
-                price_df = price_scaler.fit_transform(price_df)
-                if len(price_scaler.mean.shape) == 1 and len(price_scaler.std.shape) == 1:
-                    prices_mean = price_scaler.mean[None, 1].repeat(price_df.shape[0], axis=0)
-                    prices_std = price_scaler.std[None, 1].repeat(price_df.shape[0], axis=0)
-                else:
-                    prices_mean = price_scaler.mean
-                    prices_std = price_scaler.std
-
-                if self.if_use_temporal:
-                    if self.if_norm_temporal:
-                        time_scaler = SCALER.build(self.scaler_cfg)
-                        time_df = time_scaler.fit_transform(time_df)
-
-                if self.if_use_features:
-                    feature_scaler = SCALER.build(self.scaler_cfg)
-                    feature_df = feature_scaler.fit_transform(feature_df)
-            else:
-                prices_mean = np.zeros((price_df.shape[0], len(price_df.columns)))
-                prices_std = np.ones((price_df.shape[0], len(price_df.columns)))
+            # For multi-trading, we don't use normalization
+            # Keep original prices for trading
+            prices_mean = np.zeros((price_df.shape[0], len(price_df.columns)))
+            prices_std = np.ones((price_df.shape[0], len(price_df.columns)))
 
             prices_mean_df = pd.DataFrame(prices_mean, index=price_df.index, columns=price_columns)
             prices_std_df = pd.DataFrame(prices_std, index=price_df.index, columns=price_columns)
@@ -773,90 +754,3 @@ class MultiAssetDataset(Dataset):
 __all__ = [
     "MultiAssetDataset"
 ]
-
-if __name__ == '__main__':
-    dataset = dict(
-        type="MultiAssetDataset",
-        assets_name="exp",
-        data_path="datasets/exp",
-        enabled_data_configs=[
-            {
-                "asset_name": "exp",
-                "source": "fmp",
-                "data_type": "price",
-                "level": "1day",
-            },
-            {
-                "asset_name": "exp",
-                "source": "fmp",
-                "data_type": "feature",
-                "level": "1day",
-            },
-            {
-                "asset_name": "exp",
-                "source": "fmp",
-                "data_type": "news",
-                "level": "1day",
-            },
-            {
-                "asset_name": "exp",
-                "source": "alpaca",
-                "data_type": "news",
-                "level": "1day",
-            }
-        ],
-        if_norm=True,
-        if_use_temporal=True,
-        if_norm_temporal=True,
-        if_use_features=True,
-        if_use_future=True,
-        if_use_rank=True,
-        scaler_cfg=dict(
-            type="WindowedScaler"
-        ),
-        history_timestamps=64,
-        future_timestamps=32,
-        start_timestamp="2015-05-01",
-        end_timestamp="2025-05-01",
-        level="1day",
-    )
-    dataset = DATASET.build(dataset)
-    print(dataset)
-
-    subdataset = deepcopy(dataset)
-    subdataset.crop(
-        start_timestamp="2023-05-01",
-        end_timestamp="2025-05-01"
-    )
-    print(subdataset.assets_meta_info)
-
-    collate_fn = MultiAssetPriceTextCollateFn()
-    sampler = SequentialSampler(dataset)
-    dataloader = DataLoader(dataset,
-                            collate_fn=collate_fn,
-                            batch_size=4,
-                            shuffle=False,
-                            drop_last = False,
-                            pin_memory=True,
-                            num_workers=4,
-                            distributed=False,
-                            train=False,
-                            )
-
-    item = next(iter(dataloader))
-    history = item["history"]
-    print(history["prices"].shape) # torch.Size([4, 64, 6, 5])
-    print(history["features"].shape) # torch.Size([4, 64, 6, 150])
-    print(history["times"].shape) # torch.Size([4, 64, 4])
-    print(history["labels"].shape) #
-    print(history["start_timestamp"])
-    print(history["end_timestamp"])
-
-    if "future" in item:
-        future = item["future"]
-        print(future["prices"].shape)
-        print(future["features"].shape)
-        print(future["times"].shape)
-        print(future["labels"].shape)
-        print(future["start_timestamp"])
-        print(future["end_timestamp"])
