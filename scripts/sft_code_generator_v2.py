@@ -178,26 +178,49 @@ UNIFIED_PROMPT = """你是量化因子和策略开发专家。根据策略信息
 ### 因子列表:
 {factors_info}
 
-## 关键要求
+## 关键要求（务必严格遵守）
+
+### 0. 数据与“可实现性”底线（最重要）
+- 你**只能**使用**单资产**OHLCV数据（open/high/low/close/volume）以及时间索引。
+- 如果原始定义需要任何外部数据（如：期货/现货两条价格曲线、不同到期日合约、利率/宏观指标、市场收益R_mt、行业/多股票横截面、基本面等），必须 `can_implement=false` 且 `code=""`。
+- **严禁代理变量/偷换概念/近似替代**：不允许用 open 近似现货、用 close 近似期货、用单资产收益近似市场收益、用分位数/经验规则替代 MLE/回归估计等。
+- 如果你在解释中出现 “proxy / approximate / simplified / 近似 / 替代 / 用…代替 / 经验规则” 等字样，说明无法严格实现：必须 `can_implement=false` 且 `code=""`。
 
 ### 1. 因子代码要求
 - 只需OHLCV数据(open/high/low/close/volume)可计算则can_implement=True
 - 需要外部数据(如期货价格、现货价格、利率、宏观指标、多股票数据等)则can_implement=False，code=""
-- **严禁使用代理变量**: 不允许用open近似现货价格、用close近似期货价格等变通方案
-- **诚实评估**: 如果原始定义需要的数据不在OHLCV中，必须标记为不可实现
+- **诚实评估**: 只要原始定义依赖的数据/步骤不在OHLCV里，就必须标记为不可实现
 - 类名用PascalCase, factor_type用snake_case
 - 使用参数化设计，在`__init__`中动态生成`self.names`
 - 命名规则要清晰，如 `factor_type_{{param1}}_{{param2}}`
+- **时间序列运算必须使用 `src.operator` 算子**（例如：delay/delta/ts_mean/ts_sum/ts_stddev/ts_corr/ts_rank/ts_zscore/if_else/lt/le/eq/gt/ge/ne 等）。
+- **禁止**使用 pandas 的时间序列便捷方法：`.pct_change()`, `.shift()`, `.rolling()`, `.ewm()`, `.expanding()`, `.corr()`, `.cov()` 等；如果需要收益率，请用 `divide(close, delay(close,1)) - 1` 这种形式。
+- 如果代码里调用了某个算子（例如 `delay(`），必须在 `from src.operator import ...` 中显式导入它；导入列表必须与实际使用一致。
+- `params` 字段必须输出为**标准JSON类型**（数字/数组/对象），不要把数值写成字符串，例如：
+  - ✅ `"params": {{"periods":[21,63,252], "vol_window":63, "target_vol":0.10}}`
+  - ❌ `"params": {{"periods":"[21,63,252]", "vol_window":"63"}}`
+- 如果存在浮点参数参与列名，请统一把 `.` 替换为 `_`（例如 1.0 -> "1_0"），并保证策略侧列名完全一致。
 
 ### 2. 策略代码要求
 - **参数同步**: 策略参数必须与因子参数一致
 - **动态列名**: 在`__init__`中用相同命名规则生成`self.factor_names`
 - 在`__call__`中用相同规则动态构造列名访问数据
 - 返回signal(-1/0/1)和position
+- 策略里**不得**重新计算因子（只能读取 `df` 里已存在的因子列）
+- **策略可实现性**：只有当本策略依赖的**所有因子**都 `can_implement=True` 时，策略才允许 `can_implement=True`；否则策略必须 `can_implement=false` 且 `code=""`。
 
 ### 3. 一致性要求
 - 因子生成的列名必须与策略使用的列名完全匹配
 - 使用相同的参数默认值
+
+### 4. 输出前自检（必须完成）
+在输出最终JSON前，请检查并确保：
+1) 输出是可解析的JSON（不要输出markdown解释/代码块外文字）。
+2) 所有 `can_implement=true` 的条目：`code` 非空、且不包含 ```。
+3) 所有因子/策略代码：不包含上述禁止的 pandas 方法；不包含 proxy/approx/simplified 等表述。
+4) 代码中用到的 `src.operator` 算子都已正确 import。
+5) 策略 `factor_names` 与因子在默认参数下生成的 `self.names` 完全一致（含浮点格式化规则）。
+若任意一条不满足：将对应因子/策略标为 `can_implement=false` 并清空 `code`。
 
 请严格按以下JSON格式输出：
 ```json
