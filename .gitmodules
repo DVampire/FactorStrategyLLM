@@ -6,4 +6,4 @@
 	url = https://huggingface.co/datasets/PAIPrivate/SFT
 [submodule "data/SFT"]
 	path = data/SFT
-	url = git@hf.co:datasets/FactorStrategyLLM/SFT.git
+	url = https://huggingface.co/datasets/FactorStrategyLLM/SFT
