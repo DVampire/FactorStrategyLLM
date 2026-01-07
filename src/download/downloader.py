@@ -13,6 +13,8 @@ from src.download.akshare import AkSharePriceDownloader, AkShareNewsDownloader
 from src.download.tushare import TuSharePriceDownloader, TuShareNewsDownloader
 from src.download.binance import BinancePriceDownloader
 from src.download.leetcode import LeetCodeDownloader
+# Extended Tushare downloaders for macro, index, futures, options, moneyflow
+from src.download.tushare_ext import TushareExtendedDownloader
 from src.registry import DOWNLOADER
 from src.config import config
 from src.logger import logger

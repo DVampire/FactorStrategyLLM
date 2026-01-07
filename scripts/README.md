@@ -2,44 +2,72 @@
 
 数据处理脚本目录
 
-## 脚本说明
+## 主要脚本
 
-### preprocess_factors.py
+### preprocess_full_pipeline.py
 
-因子数据预处理脚本。使用 LLM 将一行多因子拆分为标准格式（每行一个因子）。
+因子数据预处理完整流水线。
 
 - **输入**: `data/SFT/processed/factor_classified.xlsx`
-- **输出**: `data/SFT/processed/factor_classified_normalized.json`
+- **输出**: `data/SFT/processed/factor_normalized.json`
 - **功能**:
   - 自动识别并拆分多因子行
-  - 使用 OpenRouter API 调用 Gemini 模型进行智能拆分
+  - 使用 LLM 进行智能拆分
   - 支持断点续传
 
-### export_to_json.py
+### reason_completer.py
 
-Excel 转 JSON 导出脚本。将规范化后的 Excel 数据按策略分组导出为 JSON 格式。
+策略设计理由生成器。
 
-- **输入**: `data/SFT/processed/factor_classified_normalized.xlsx`
-- **输出**: `data/SFT/processed/factor_classified_normalized.json`
+- **输入**: `data/SFT/processed/factor_normalized.json`
+- **输出**: `data/SFT/processed/factor_normalized_with_reason.json`
 - **功能**:
-  - 按策略名称分组
-  - 每个策略包含多个因子
-  - 统计单因子/多因子策略数量
+  - 为每个策略生成设计理由（策略级别）
+  - 使用 Gemini Flash 模型
+  - 支持断点续传
 
-### sft_code_generator_v2.py
+### sft_code_generator_v3.py
 
-SFT 代码生成器 V2。一次 API 调用同时生成因子代码和策略代码。
+SFT 代码生成器 V3（当前版本）。
 
-- **输入**: `data/SFT/processed/factor_classified_normalized.json` (优先) 或 `.xlsx` 文件
-- **输出**: `data/SFT/processed/output/sft_data_v2_{timestamp}.json` 和 `.xlsx`
+- **输入**: `data/SFT/processed/factor_normalized_with_reason.json`
+- **输出**: `data/SFT/processed/output/sft_data_v3_{timestamp}.json/.xlsx`
 - **功能**:
-  - 调用 Claude API 生成因子和策略的 Python 代码
+  - 只处理单股策略（允许深度学习因子近似实现）
+  - 扩展可用数据：OHLCV + 市场指数 + 宏观数据 + 北向资金 + 期货期权
   - 自动校验代码规范（禁用 pandas 时间序列方法等）
   - 支持断点续传和错误重试
-  - 输出结构化的 SFT 训练数据
 
-## 数据文件说明
+## 处理流程
 
-### data/SFT/processed/strategy_code_single_20260105_015331.json
+```
+factor_classified.xlsx
+        ↓
+preprocess_full_pipeline.py
+        ↓
+factor_normalized.json
+        ↓
+reason_completer.py
+        ↓
+factor_normalized_with_reason.json
+        ↓
+sft_code_generator_v3.py
+        ↓
+sft_data_v3_*.json / .xlsx
+```
 
-单股票策略代码数据集，包含基于单资产 OHLCV 数据的因子和策略代码。
+## _archive/ 文件夹
+
+存放旧版和辅助脚本：
+
+| 文件 | 说明 |
+|------|------|
+| `sft_code_generator_v2.py` | V2版本代码生成器 |
+| `factor_classifier.py` | 旧版因子分类器 |
+| `preprocess_factors.py` | 旧版因子预处理 |
+| `export_to_json.py` | 旧版JSON导出 |
+| `export_reason_filled_to_json.py` | 旧版带理由JSON导出 |
+| `pdf_extractor.py` | PDF提取器 |
+| `pdf_extractor_factor.py` | PDF因子提取器 |
+| `pdf_explain_factor.py` | PDF因子解释器 |
+| `json_extractor.py` | JSON提取器 |

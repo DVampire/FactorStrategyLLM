@@ -38,7 +38,7 @@ class Config:
     def get_api_key(cls):
         return cls.LOCAL_API_KEY if cls.USE_API == "local" else cls.OPENROUTER_API_KEY
 
-    DEFAULT_MODEL = "google/gemini-2.5-flash"
+    DEFAULT_MODEL = "google/gemini-3-pro-preview"
 
     # 处理参数
     CONCURRENCY = 10

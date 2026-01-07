@@ -192,7 +192,14 @@ class SingleAssetDataset(BaseModel):
             df = df.loc[(df.index <= end_time)]
         else:
             raise ValueError("At least one of start_timestamp or end_timestamp must be provided.")
-        
+
+        # Augment with extended data (index, macro, hsgt, etc.) if available
+        try:
+            from src.dataset.extended_data import augment_with_extended_data
+            df = augment_with_extended_data(df, symbol=symbol)
+        except Exception:
+            pass  # Extended data augmentation failed or not available, continue with original df
+
         return df
 
     def _build_metadata(self) -> Dict[str, Any]:
