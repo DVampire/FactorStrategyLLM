@@ -7,10 +7,15 @@ Custom Langflow components for the FactorStrategyLLM backend, enabling visual wo
 ### 1. Start Langflow with Custom Components
 
 ```bash
+# Install the langflow package in conda environment (along with 2 packages which should be upgraded)
+uv pip install langflow -U
+pip install --upgrade firecrawl-py
+pip install asyncio-atexit
+
 cd /Users/you/Documents/Stablecoin-AI/sun_p/lf/FactorStrategyLLM
 
 # Start Langflow with the custom components directory
-langflow run --components-path ./langflow_components
+uv run langflow run --components-path ./langflow_components
 ```
 
 ### 2. Alternative: Copy Components to Langflow Directory
