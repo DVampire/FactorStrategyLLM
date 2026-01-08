@@ -6,7 +6,7 @@ load_dotenv(verbose=True)
 
 from markitdown._base_converter import DocumentConverterResult
 from crawl4ai import AsyncWebCrawler
-from firecrawl import AsyncFirecrawlApp
+from firecrawl import AsyncFirecrawl
 
 # Default timeout for web fetching (in seconds)
 DEFAULT_FETCH_TIMEOUT = 15  # 15 seconds per fetch attempt
@@ -14,7 +14,7 @@ DEFAULT_FETCH_TIMEOUT = 15  # 15 seconds per fetch attempt
 async def firecrawl_fetch_url(url: str, timeout: int = DEFAULT_FETCH_TIMEOUT):
     """Fetch content using Firecrawl with timeout."""
     try:
-        app = AsyncFirecrawlApp(api_key=os.getenv("FIRECRAWL_API_KEY", None))
+        app = AsyncFirecrawl(api_key=os.getenv("FIRECRAWL_API_KEY", None))
 
         # Wrap the scrape call with timeout
         response = await asyncio.wait_for(

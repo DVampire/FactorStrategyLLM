@@ -3,7 +3,7 @@ from typing import Any, Optional, Dict, List, Type
 import json
 import os
 from pydantic import ConfigDict, Field
-from firecrawl import AsyncFirecrawlApp
+from firecrawl import AsyncFirecrawl
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -68,7 +68,7 @@ class FirecrawlSearch(Tool):
         
         results = []
         
-        app = AsyncFirecrawlApp(api_key=self.api_key)
+        app = AsyncFirecrawl(api_key=self.api_key)
         search_kwargs = {
             "query": query,
             "limit": num_results,
