@@ -1,0 +1,121 @@
+# SFT Query Generator 配置文件 - Claude Haiku 4.5 版本
+# 为量化策略生成多样化的用户提问(query)
+
+run:
+  input_path: data/SFT/processed/factor_normalized_with_reason.json
+  output_dir: data/SFT/processed/output/query_gen
+  output_name: sft_queries_haiku45.jsonl
+  excel_name: sft_queries_haiku45.xlsx
+  checkpoint_name: sft_queries_haiku45.checkpoint.json
+  seed: 20260107
+  profiles_per_strategy: 1  # 每个策略随机选1个风格画像
+  concurrency: 10
+  request_delay_sec: 1.0
+  max_retries: 3
+  timeout_sec: 120
+  limit: null  # 设置数字限制处理数量，null表示全量
+
+openrouter:
+  api_base: https://openrouter.ai/api/v1
+  api_key_env: OPENROUTER_API_KEY
+  default_model: anthropic/claude-haiku-4.5
+
+# 风格画像定义
+# intent类型: build_strategy(要策略), explain(要解释), modify(要改造),
+#            debug(要诊断), implement(要实现), compare(要对比)
+style_profiles:
+  # 1. 激进专业型 - 要策略
+  - id: aggressive_pro_build
+    intent: build_strategy
+    risk_profile: aggressive
+    tone: professional
+    expertise: advanced
+    language_form: multi_question
+    constraints: ["高收益优先", "可接受较大回撤"]
+    model: anthropic/claude-haiku-4.5
+    temperature: 0.9
+    num_queries: 1
+
+  # 2. 保守业余型 - 要策略
+  - id: conservative_plain_build
+    intent: build_strategy
+    risk_profile: conservative
+    tone: colloquial
+    expertise: beginner
+    language_form: short_single_question
+    constraints: ["回撤不能太大", "稳定为主"]
+    model: anthropic/claude-haiku-4.5
+    temperature: 0.85
+    num_queries: 1
+
+  # 3. 专业实现型 - 要代码实现
+  - id: pro_implementation
+    intent: implement
+    risk_profile: neutral
+    tone: professional
+    expertise: advanced
+    language_form: multi_question
+    constraints: ["需要具体代码", "数据字段要求"]
+    model: anthropic/claude-haiku-4.5
+    temperature: 0.7
+    num_queries: 1
+
+  # 4. 诊断调试型 - 要诊断问题
+  - id: pro_debug
+    intent: debug
+    risk_profile: neutral
+    tone: professional
+    expertise: advanced
+    language_form: multi_question
+    constraints: ["为什么失效", "过拟合检查"]
+    model: anthropic/claude-haiku-4.5
+    temperature: 0.75
+    num_queries: 1
+
+  # 5. 对比替代型 - 要对比
+  - id: plain_compare
+    intent: compare
+    risk_profile: neutral
+    tone: colloquial
+    expertise: intermediate
+    language_form: short_single_question
+    constraints: ["有没有替代方案", "和其他策略比较"]
+    model: anthropic/claude-haiku-4.5
+    temperature: 0.85
+    num_queries: 1
+
+  # 6. 解释说明型 - 要解释原理
+  - id: explain_principle
+    intent: explain
+    risk_profile: neutral
+    tone: professional
+    expertise: intermediate
+    language_form: multi_question
+    constraints: ["为什么有效", "逻辑解释"]
+    model: anthropic/claude-haiku-4.5
+    temperature: 0.8
+    num_queries: 1
+
+  # 7. 改造优化型 - 要改进
+  - id: modify_improve
+    intent: modify
+    risk_profile: neutral
+    tone: colloquial
+    expertise: intermediate
+    language_form: short_single_question
+    constraints: ["如何改进", "加风控"]
+    model: anthropic/claude-haiku-4.5
+    temperature: 0.85
+    num_queries: 1
+
+  # 8. 模糊需求型 - 不确定要什么
+  - id: ambiguous_request
+    intent: build_strategy
+    risk_profile: neutral
+    tone: colloquial
+    expertise: beginner
+    language_form: vague_description
+    constraints: ["描述现象", "不确定具体需求"]
+    model: anthropic/claude-haiku-4.5
+    temperature: 0.95
+    num_queries: 1
