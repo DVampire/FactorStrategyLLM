@@ -12,7 +12,7 @@ class CCI(Factor):
     type: str = Field(default="cci", description="The type of the factor")
     expression: str = Field(default="cci = divide(typical_price - ts_mean(typical_price, period), multiply(ts_stddev(typical_price, period), 0.015)), typical_price = divide(add(add(high, low), close), 3)", description="The expression of the factor")
     description: str = Field(default="Commodity Channel Index (CCI) indicator", description="The description of the factor")
-    names: List[str] = Field(default=["cci"], description="The returned names of the factors")
+    names: List[str] = Field(default=["cci_14"], description="The returned names of the factors")
     
     def __init__(self, periods: List[int] = [14], **kwargs):
         super().__init__(**kwargs)

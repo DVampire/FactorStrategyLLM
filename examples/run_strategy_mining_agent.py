@@ -112,7 +112,7 @@ async def main():
     logger.info(f"| ✅ Agent initialized: {agent}")
     
     # Run agent
-    task = "Please generate a trading strategy based on RSI and moving average factors."
+    task = "Generate a multi stage analysis, aggressive, minute-level cryptocurrency trading strategy that must maximize profits."
     logger.info("| 🧠 Running agent...")
     result = await agent.run(task=task)
     logger.info(f"| ✅ Agent result: {result}")

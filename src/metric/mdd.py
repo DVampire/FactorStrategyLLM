@@ -44,8 +44,6 @@ class MDD(Metric):
 
         mdd = np.max(drawdown)
 
-        mdd = mdd * 100
-
         return float(mdd)
 
 if __name__ == '__main__':

@@ -12,7 +12,7 @@ class BB(Factor):
     type: str = Field(default="bb", description="The type of the factor")
     expression: str = Field(default="bb_upper = add(ts_mean(close, period), multiply(ts_stddev(close, period), nbdev)), bb_middle = ts_mean(close, period), bb_lower = add(ts_mean(close, period), multiply(ts_stddev(close, period), -nbdev))", description="The expression of the factor")
     description: str = Field(default="Bollinger Bands (BB) indicator", description="The description of the factor")
-    names: List[str] = Field(default=["bb_upper", "bb_middle", "bb_lower"], description="The returned names of the factors")
+    names: List[str] = Field(default=["bb_upper_20", "bb_middle_20", "bb_lower_20"], description="The returned names of the factors")
     
     def __init__(self, periods: List[int] = [20], nbdev: float = 2.0, **kwargs):
         super().__init__(**kwargs)

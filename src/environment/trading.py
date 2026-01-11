@@ -258,13 +258,13 @@ class TradingEnvironment(gym.Env):
 
         # evaluate buy position (maximum number of shares we can buy, supports fractional)
         eval_buy_postion = self.eval_buy_position(price=price, cash=cash)
-        logger.info(f"| 📊 buy(): cash={cash}, price={price}, eval_buy_position={eval_buy_postion}, amount={amount}")
+        # logger.info(f"| 📊 buy(): cash={cash}, price={price}, eval_buy_position={eval_buy_postion}, amount={amount}")
 
         # predict buy position: amount is a ratio (0.0 to 1.0) of available buying power
         # Clamp amount to [0.0, 1.0] range
         amount = max(0.0, min(1.0, abs(amount)))
         buy_position = amount * eval_buy_postion  # Support fractional positions
-        logger.info(f"| 📊 buy(): buy_position={buy_position} (amount={amount} * eval_buy_position={eval_buy_postion})")
+        # logger.info(f"| 📊 buy(): buy_position={buy_position} (amount={amount} * eval_buy_position={eval_buy_postion})")
 
         cash = cash - (buy_position * price * (1 + self.transaction_cost_pct))
         position = position + buy_position
@@ -402,7 +402,7 @@ class TradingEnvironment(gym.Env):
             # If action is not recognized, default to HOLD
             action = 0
         
-        logger.info(f"| 📊 Environment.step: action={action}, position_ratio={position_ratio}, cash={self.cash}, price={self.price}, current_position={self.position}")
+        # logger.info(f"| 📊 Environment.step: action={action}, position_ratio={position_ratio}, cash={self.cash}, price={self.price}, current_position={self.position}")
 
         if action > 0:
             res_info = self.buy(cash=self.cash,

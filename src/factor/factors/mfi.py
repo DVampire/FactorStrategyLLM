@@ -12,7 +12,7 @@ class MFI(Factor):
     type: str = Field(default="mfi", description="The type of the factor")
     expression: str = Field(default="mfi = 100 - 100 / (1 + money_flow_ratio), money_flow_ratio = ts_mean(positive_money_flow, period) / ts_mean(negative_money_flow, period)", description="The expression of the factor")
     description: str = Field(default="Money Flow Index (MFI) indicator", description="The description of the factor")
-    names: List[str] = Field(default=["mfi"], description="The returned names of the factors")
+    names: List[str] = Field(default=["mfi_14"], description="The returned names of the factors")
     
     def __init__(self, periods: List[int] = [14], **kwargs):
         super().__init__(**kwargs)

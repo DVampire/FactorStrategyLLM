@@ -7,8 +7,8 @@ tag = "strategy_mining_agent"
 workdir = f"workdir/{tag}"
 log_path = "strategy_mining_agent.log"
 level = "1day"
-start_timestamp = "2025-06-01"
-end_timestamp = "2026-01-01"
+start_timestamp = "2026-01-01"
+end_timestamp = "2026-01-12"
 history_timestamps = 16
 step_timestamps = 1
 model_name = "openrouter/gemini-3-flash-preview"
@@ -22,14 +22,41 @@ transaction_cost_pct = 1e-3
 factors = [
     'atr',
     'bb',
+    'beta',
     'cci',
+    'cnt',
+    'cord',
+    'corr',
     'ema',
+    'imax',
+    'imin',
+    'imxd',
     'kdj',
+    'klen',
+    'klow',
+    'kmid',
+    'kup',
+    'ksft',
+    'logvol',
+    'ma',
     'macd',
+    'max',
     'mfi',
+    'min',
     'obv',
+    'qtld',
+    'qtlu',
+    'rank',
+    'roc',
     'rsi',
+    'rsv',
     'sma',
+    'std',
+    'sum',
+    'vsum',
+    'vma',
+    'vstd',
+    'wvma',
 ]
 
 tools = [
@@ -47,13 +74,13 @@ dataset = dict(
             "asset_name": "crypto",
             "source": "binance",
             "data_type": "price",
-            "level": "1day",
+            "level": "1min",
         },
         {
             "asset_name": "crypto",
             "source": "binance",
             "data_type": "feature",
-            "level": "1day",
+            "level": "1min",
         }
     ],
     history_timestamps = history_timestamps,

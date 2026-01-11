@@ -11,7 +11,7 @@ class ATR(Factor):
     type: str = Field(default="atr", description="The type of the factor")
     expression: str = Field(default="atr = ts_mean(max(high - low, abs(high - delay(close, 1)), abs(low - delay(close, 1))), period)", description="The expression of the factor")
     description: str = Field(default="Average True Range (ATR) indicator", description="The description of the factor")
-    names: List[str] = Field(default=["atr"], description="The returned names of the factors")
+    names: List[str] = Field(default=["atr_14"], description="The returned names of the factors")
     
     def __init__(self, periods: List[int] = [14], **kwargs):
         super().__init__(**kwargs)

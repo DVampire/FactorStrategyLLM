@@ -182,14 +182,14 @@ class TradingBacktest(BaseModel):
                 strategy_output = await self.strategy_instance(current_data)
                 signal = strategy_output.get("signal", 0)  # -1, 0, or 1
                 position = strategy_output.get("position", 1.0)  # position size
-                logger.info(f"| 📊 Strategy output: signal={signal}, position={position}")
+                # logger.info(f"| 📊 Strategy output: signal={signal}, position={position}")
             except Exception as e:
                 logger.error(f"| ❌ Strategy execution error: {e}")
                 signal = 0  # Default to hold on error
                 position = 1.0
             
             action = signal
-            logger.info(f"| 📊 Backtest: signal={signal} -> action={action}, position_ratio={position}")
+            # logger.info(f"| 📊 Backtest: signal={signal} -> action={action}, position_ratio={position}")
             
             # Step environment with position ratio from strategy
             next_state, reward, done, truncated, step_info = self.environment.step(action, position_ratio=position)

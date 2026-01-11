@@ -12,7 +12,7 @@ class KDJ(Factor):
     type: str = Field(default="kdj", description="The type of the factor")
     expression: str = Field(default="stoch_k = ts_mean(rsv, slowk_period), stoch_d = ts_mean(stoch_k, slowd_period), rsv = multiply(divide(close - ts_min(low, period), ts_max(high, period) - ts_min(low, period)), 100)", description="The expression of the factor")
     description: str = Field(default="KDJ (Stochastic Oscillator) indicator", description="The description of the factor")
-    names: List[str] = Field(default=["stoch_k", "stoch_d"], description="The returned names of the factors")
+    names: List[str] = Field(default=["stoch_k_14", "stoch_d_14"], description="The returned names of the factors")
     
     def __init__(self, periods: List[int] = [14], slowk_period: int = 3, slowd_period: int = 3, **kwargs):
         super().__init__(**kwargs)
