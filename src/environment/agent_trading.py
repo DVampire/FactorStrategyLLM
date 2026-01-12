@@ -212,10 +212,12 @@ class AgentTradingEnvironment(gym.Env):
 
         state = dict(
             timestamp=end_ts.strftime("%Y-%m-%d %H:%M:%S"),
-            prompt=prompt,
-            prompt_token_nums=prompt_token_nums,
-            symbol=self.symbol,
-            asset_info=self.symbol_info
+            data=dict(
+                prompt=prompt,
+                prompt_token_nums=prompt_token_nums,
+                symbol=self.symbol,
+                asset_info=self.symbol_info
+            )
         )
         return state
 
