@@ -8,7 +8,7 @@ Downloads futures-related data:
 """
 
 import asyncio
-from typing import Optional, List
+from typing import Optional, List, ClassVar
 from datetime import datetime
 
 import pandas as pd
@@ -21,7 +21,7 @@ class TushareFuturesDownloader(TushareBaseDownloader):
     """Downloader for futures data from Tushare."""
 
     # Supported exchanges
-    EXCHANGES = ['DCE', 'SHFE', 'CZCE', 'CFFEX', 'INE']
+    EXCHANGES: ClassVar[List[str]] = ['DCE', 'SHFE', 'CZCE', 'CFFEX', 'INE']
 
     def __init__(
         self,

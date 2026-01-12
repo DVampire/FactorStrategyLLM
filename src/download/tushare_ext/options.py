@@ -7,7 +7,7 @@ Downloads options-related data:
 """
 
 import asyncio
-from typing import Optional, List
+from typing import Optional, List, ClassVar
 from datetime import datetime
 
 import pandas as pd
@@ -20,7 +20,7 @@ class TushareOptionsDownloader(TushareBaseDownloader):
     """Downloader for options data from Tushare."""
 
     # Supported exchanges
-    EXCHANGES = ['SSE', 'SZSE', 'CFFEX', 'DCE', 'SHFE', 'CZCE']
+    EXCHANGES: ClassVar[List[str]] = ['SSE', 'SZSE', 'CFFEX', 'DCE', 'SHFE', 'CZCE']
 
     def __init__(
         self,

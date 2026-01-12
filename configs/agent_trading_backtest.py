@@ -6,14 +6,14 @@ symbol = "BTCUSDT"
 tag = "agent_trading_backtest"
 workdir = f"workdir/{tag}"
 log_path = "agent_trading_backtest.log"
-level = "1min"
-start_timestamp = "2026-01-01"
-end_timestamp = "2026-01-12"
+level = "1day"
+start_timestamp = "2025-01-01"
+end_timestamp = "2026-01-01"
 history_timestamps = 16
 step_timestamps = 1
 
 # Environment
-initial_amount = 1e3
+initial_amount = 1e6
 transaction_cost_pct = 1e-3
 
 # Agent specific config

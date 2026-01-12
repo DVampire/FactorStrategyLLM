@@ -6,11 +6,25 @@ from src.strategy.types import Strategy
 from src.model import model_manager
 from src.message.types import HumanMessage, SystemMessage
 from src.logger import logger
+from src.utils import dedent
 
 class TradingDecision(BaseModel):
     """Trading decision model for structured output."""
     action: str = Field(description="The trading action: BUY, SELL, or HOLD")
     reasoning: str = Field(description="The reasoning behind the decision")
+    
+    
+SYSTEM_PROMPT = dedent("""
+    You are an expert quantitative trader. Analyze the provided financial data and decide the next action.
+    
+    Your reasoning process should follow these steps:
+    1. **Data Analysis**: Thoroughly analyze the historical price data and technical indicators provided in the 'Price' section. Identify trends, support/resistance levels, and any significant patterns.
+    2. **Execution History Review**: Examine the 'History Valid Action' section. Evaluate the effectiveness of past decisions and how the market responded to them.
+    3. **Inventory & Constraints Check**: Check your current 'cash' and 'position'. 
+       - **Strict Constraint**: If your cash is 0, you **cannot** BUY.
+       - **Strict Constraint**: If your position is 0, you **cannot** SELL.
+    4. **Final Decision**: Based on the above analysis, decide whether to BUY, SELL, or HOLD. Provide your reasoning clearly.
+    """)
 
 class AgentTradingStrategy(Strategy):
     """Agent-based trading strategy.
@@ -24,7 +38,7 @@ class AgentTradingStrategy(Strategy):
     factor_names: List[str] = Field(default=[], description="The names of the factors")
     
     model_name: str = Field(default="openrouter/gemini-3-flash-preview", description="LLM model name to use")
-    system_prompt: str = Field(default="You are an expert quantitative trader. Analyze the data and decide the next action.", description="System prompt for the agent")
+    system_prompt: str = Field(default=SYSTEM_PROMPT, description="System prompt for the agent")
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)

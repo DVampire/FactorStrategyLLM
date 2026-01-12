@@ -10,7 +10,7 @@ Downloads macro economic data:
 - lpr: Loan Prime Rate
 """
 
-from typing import Optional, List
+from typing import Optional, List, ClassVar
 from datetime import datetime
 
 import pandas as pd
@@ -23,7 +23,7 @@ class TushareMacroDownloader(TushareBaseDownloader):
     """Downloader for macro economic data from Tushare."""
 
     # Supported macro endpoints
-    MACRO_ENDPOINTS = ['cn_gdp', 'cn_cpi', 'cn_ppi', 'cn_m', 'shibor', 'lpr']
+    MACRO_ENDPOINTS: ClassVar[List[str]] = ['cn_gdp', 'cn_cpi', 'cn_ppi', 'cn_m', 'shibor', 'lpr']
 
     def __init__(
         self,

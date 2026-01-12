@@ -8,7 +8,7 @@ Downloads index-related data:
 """
 
 import asyncio
-from typing import Optional, List
+from typing import Optional, List, ClassVar
 from datetime import datetime
 
 import pandas as pd
@@ -21,7 +21,7 @@ class TushareIndexDownloader(TushareBaseDownloader):
     """Downloader for index data from Tushare."""
 
     # Common index codes
-    COMMON_INDICES = [
+    COMMON_INDICES: ClassVar[List[str]] = [
         '000001.SH',  # 上证综指
         '000016.SH',  # 上证50
         '000300.SH',  # 沪深300

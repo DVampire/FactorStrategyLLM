@@ -76,6 +76,7 @@ class AgentTradingEnvironment(gym.Env):
         end_timestamp='2021-04-01',
         record_max_len: int = 32,
         valid_action_max_len: int = 8,
+        use_features: bool = False,
         **kwargs,
     ):
         """
@@ -91,6 +92,7 @@ class AgentTradingEnvironment(gym.Env):
             end_timestamp: End timestamp for filtering data
             record_max_len: Maximum length of trading records to show in prompt
             valid_action_max_len: Maximum length of non-HOLD actions to show in prompt
+            use_features: Whether to include feature columns in the agent prompt
         """
         super(AgentTradingEnvironment, self).__init__()
 
@@ -115,6 +117,7 @@ class AgentTradingEnvironment(gym.Env):
         self.step_timestamps = step_timestamps
         self.record_max_len = record_max_len
         self.valid_action_max_len = valid_action_max_len
+        self.use_features = use_features
 
         # Initialize data structures following trading.py style
         self._init_data()
@@ -192,6 +195,8 @@ class AgentTradingEnvironment(gym.Env):
         end_ts = ts_info['end_timestamp']
 
         price_df = self._get_dataitem(self.df, start_ts, end_ts)
+        if not self.use_features:
+            price_df = price_df[self.price_columns]
         
         # Convert to markdown strings
         strings = convert_dataframe_to_markdown(
@@ -200,13 +205,47 @@ class AgentTradingEnvironment(gym.Env):
             valid_action=self.valid_action_df,
         )
 
-        # Build the agent prompt
-        prompt = f"# Name: {self.symbol_info.get('companyName', self.symbol)}, Symbol: ({self.symbol})\n"
-        prompt += f"## Price\n{strings['price']}\n"
-        prompt += f"## Record\n{strings['record']}\n"
-        prompt += f"## History Valid Action\n{strings['valid_action']}\n"
-        prompt += f"## Note\n{strings['note']}\n"
-        prompt += f"Today is {end_ts.strftime('%Y-%m-%d %H:%M:%S')}, and the current price, cash, and position are {self.price:.2f}, {self.cash:.2f}, and {self.position:.4f}.\n"
+        prompt = f"""
+<basic_info>
+This section provides basic information about the asset you are trading.
+- Symbol: {self.symbol}
+- Company Name: {self.symbol_info.get('companyName', self.symbol)}
+- Trading Level: {self.level} (The granularity of each data row)
+</basic_info>
+
+<price_data>
+This section contains historical market data for the asset. It includes standard OHLCV (Open, High, Low, Close, Volume) data. 
+{"If technical indicators are present, they are provided as additional features to help identify market trends and signals." if self.use_features else "Only basic price and volume data are provided."}
+{strings['price']}
+</price_data>
+
+<record_data>
+This section tracks your portfolio's performance and actions over the recent {self.record_max_len} time steps. 
+It records the state before and after each action, including cash, position, and total portfolio value.
+{strings['record']}
+</record_data>
+
+<valid_action_data>
+This section highlights your most recent {self.valid_action_max_len} 'valid' actions (BUY or SELL). 
+It excludes 'HOLD' actions to provide a clear view of your active trading decisions and their outcomes.
+{strings['valid_action']}
+</valid_action_data>
+
+<note>
+Below are the definitions for the columns used in the tables above:
+{strings['note']}
+</note>
+
+<current_info>
+**IMPORTANT: YOUR CURRENT STATUS**
+Today's date and time: {end_ts.strftime('%Y-%m-%d %H:%M:%S')}
+Current Asset Price: {self.price:.2f}
+Available Cash: {self.cash:.2f}
+Current Position (Units): {self.position:.4f}
+Total Portfolio Value: {self.get_value(self.cash, self.position, self.price):.2f}
+</current_info>
+"""
+        
         
         prompt_token_nums = get_token_count(prompt)
 
@@ -378,30 +417,12 @@ class AgentTradingEnvironment(gym.Env):
         )
         return self.state, info
 
-    def _extract_action(self, action: Any) -> int:
-        """Extract action index from various formats."""
-        if isinstance(action, str):
-            extract = extract_boxed_content(action)
-            if extract in self.action_labels:
-                return self.action_labels.index(extract)
-            return 1 # Default HOLD
-        if isinstance(action, (int, np.integer)):
-            return int(action)
-        if isinstance(action, np.ndarray):
-            return int(action.item())
-        return 1 # Default HOLD
-
-    def step(self, action: Any, position_ratio: float = 1.0):
+    def step(self, action: int = 0, position_ratio: float = 1.0):
         """Execute one step in the environment."""
-        # action can be index 0, 1, 2 or boxed string
-        act_idx = self._extract_action(action)
-        
-        # Convert index (0: SELL, 1: HOLD, 2: BUY) to relative action (-1, 0, 1)
-        norm_action = act_idx - 1
-        
-        if norm_action > 0:
+
+        if action > 0:
             res = self.buy(self.cash, self.position, self.price, position_ratio)
-        elif norm_action < 0:
+        elif action < 0:
             res = self.sell(self.cash, self.position, self.price, position_ratio)
         else:
             res = self.hold(self.cash, self.position, self.price)
