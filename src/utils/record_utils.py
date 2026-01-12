@@ -18,6 +18,7 @@ class Record():
     action: Optional[str]
     post_value: Optional[float]
     ret: Optional[float]
+    reason: Optional[str] = None
 
 class TradingRecords():
     def __init__(self):
@@ -39,6 +40,7 @@ class TradingRecords():
             action_label = [],
             ret = [],
             total_profit=[],
+            reason = [],
         )
 
     def add(self, info: Dict[str, Any]):
@@ -182,6 +184,7 @@ class PortfolioRecords():
             action = [],
             ret = [],
             total_profit = [],
+            reason = [],
         )
 
     def add(self, info: Dict[str, Any]):

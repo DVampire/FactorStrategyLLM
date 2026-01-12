@@ -162,7 +162,7 @@ class StrategyContextManager(BaseModel):
             return strategy_configs
         
         # Strategy subdirectories to scan
-        strategy_subdirs = ["single_trading", "multi_trading", "portfolio"]
+        strategy_subdirs = ["single_trading", "multi_trading", "portfolio", "agent"]
         
         # Iterate through all subdirectories
         for subdir in strategy_subdirs:

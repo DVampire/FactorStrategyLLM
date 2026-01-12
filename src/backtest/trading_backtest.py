@@ -182,11 +182,13 @@ class TradingBacktest(BaseModel):
                 strategy_output = await self.strategy_instance(current_data)
                 signal = strategy_output.get("signal", 0)  # -1, 0, or 1
                 position = strategy_output.get("position", 1.0)  # position size
+                reason = strategy_output.get("reason", "")  # agent reasoning
                 # logger.info(f"| 📊 Strategy output: signal={signal}, position={position}")
             except Exception as e:
                 logger.error(f"| ❌ Strategy execution error: {e}")
                 signal = 0  # Default to hold on error
                 position = 1.0
+                reason = str(e)
             
             action = signal
             # logger.info(f"| 📊 Backtest: signal={signal} -> action={action}, position_ratio={position}")
@@ -206,7 +208,7 @@ class TradingBacktest(BaseModel):
             # Record step information using TradingRecords
             records.add(
                 dict(
-                action=step_info["action"],
+                    action=step_info["action"],
                     action_label=step_info["action_label"],
                     ret=step_info["ret"],
                     total_profit=step_info["total_profit"],
@@ -215,6 +217,7 @@ class TradingBacktest(BaseModel):
                     cash=step_info["cash"],  # next cash
                     position=step_info["position"],  # next position
                     value=step_info["value"],  # next value
+                    reason=reason,
                 ),
             )
             
