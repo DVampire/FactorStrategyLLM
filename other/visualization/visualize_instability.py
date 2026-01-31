@@ -200,7 +200,8 @@ def get_short_model_name(model_name):
         'openrouter_gemini_3_pro_preview': 'Gemini-3-Pro-Preview',
         'openrouter_deepseek_v3.2': 'DeepSeek-V3.2',
         'openrouter_gpt_4o': 'GPT-4o',
-        'openrouter_claude_sonnet_4': 'Claude-4',
+        'openrouter_claude_sonnet_4.5': 'Claude-Sonnet-4.5',
+        'openrouter_gpt_5.2': 'GPT-5.2',
         'openrouter_grok_4.1_fast': 'Grok-4.1-Fast',
         'openrouter_glm_4.7': 'GLM-4.7',
     }
