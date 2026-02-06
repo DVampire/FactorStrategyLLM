@@ -7,6 +7,10 @@ A FastAPI-based service that:
 2. Provides REST endpoints to query historical OHLCV data with a configurable window.
 3. Provides endpoints to view USDT-M perpetual futures account status (positions, balance).
 4. Provides endpoints to place USDT-M perpetual futures orders.
+5. Automatically records every trade to a local trade_log table (SQLite),
+   including order details, PnL, strategy metadata, and fee estimates.
+6. Provides REST endpoints to query trade history, statistics (win rate, PnL, etc.),
+   and manually log/update trade records.
 
 Start server:
     python -m src.api.binance                                      # default: BTCUSDT, port 8000
@@ -100,6 +104,30 @@ API examples (curl):
 
     # Cancel an algo order (use algoId from the TP/SL response)
     curl -X DELETE "http://localhost:8000/api/order/algo?symbol=BTCUSDT&algo_id=2146760"
+
+    # ---------- Trade Log (交易记录) ----------
+
+    # List recent trades (default: latest 100)
+    curl http://localhost:8000/api/trades
+    curl "http://localhost:8000/api/trades?symbol=BTCUSDT&limit=50"
+    curl "http://localhost:8000/api/trades?strategy_name=AdaptiveTrendFusion&signal=BUY"
+    curl "http://localhost:8000/api/trades?start=2025-01-01%2000:00:00&end=2025-12-31%2023:59:59"
+
+    # Get trade count
+    curl "http://localhost:8000/api/trades/count?symbol=BTCUSDT"
+
+    # Get trade statistics (win rate, PnL, etc.)
+    curl http://localhost:8000/api/trades/stats
+    curl "http://localhost:8000/api/trades/stats?symbol=BTCUSDT&strategy_name=AdaptiveTrendFusion"
+
+    # Get single trade by ID
+    curl http://localhost:8000/api/trades/1
+
+    # Manually log a trade
+    curl -X POST http://localhost:8000/api/trades -H "Content-Type: application/json" -d '{"symbol": "BTCUSDT", "side": "BUY", "quantity": 0.002, "price": 65000, "strategy_name": "manual"}'
+
+    # Update a trade record (e.g. fill in PnL after TP/SL triggers)
+    curl -X PUT http://localhost:8000/api/trades/1 -H "Content-Type: application/json" -d '{"exit_price": 66500, "realized_pnl": 3.0, "pnl_pct": 2.31}'
 
     # ---------- Swagger docs ----------
     # Open in browser: http://localhost:8000/docs
@@ -220,6 +248,10 @@ class FuturesOrderWithTPSLRequest(BaseModel):
 
     For ROI and PNL modes the actual trigger price is calculated automatically
     from the fill price (avgPrice) and current leverage.
+
+    When reduce_only=True the order is a close/reduce-position order:
+      - TP/SL fields are ignored (no algo orders placed)
+      - The main order is sent with reduceOnly=true
     """
     symbol: str = Field(..., description="Trading pair, e.g. BTCUSDT")
     side: OrderSide = Field(..., description="BUY or SELL")
@@ -228,6 +260,7 @@ class FuturesOrderWithTPSLRequest(BaseModel):
     price: Optional[float] = Field(None, description="Limit price (for LIMIT main order)")
     time_in_force: Optional[str] = Field(None, description="GTC, IOC, FOK (for LIMIT main order)")
     position_side: PositionSide = Field(PositionSide.BOTH, description="Position side for hedge mode")
+    reduce_only: Optional[bool] = Field(None, description="Reduce-only flag (close position). When True, TP/SL are ignored.")
     # TP / SL
     tp_sl_mode: TPSLMode = Field(TPSLMode.ROI, description="PRICE / ROI / PNL (default: ROI)")
     take_profit: Optional[float] = Field(
@@ -253,6 +286,83 @@ class FuturesOrderResponse(BaseModel):
     price: str
     quantity: str
     raw: dict
+
+
+class TradeRecord(BaseModel):
+    """交易记录 — 记录每一笔下单操作及其盈亏信息。"""
+    id: Optional[int] = None
+    timestamp: str = Field(..., description="下单时间 (UTC)")
+    symbol: str = Field(..., description="交易对, 如 BTCUSDT")
+    side: str = Field(..., description="方向: BUY / SELL")
+    signal: str = Field(default="", description="策略信号: BUY / SELL / CLOSE / HOLD")
+    order_type: str = Field(default="MARKET", description="订单类型: MARKET / LIMIT")
+    quantity: float = Field(..., description="下单数量")
+    price: float = Field(default=0.0, description="成交/触发价格")
+    leverage: int = Field(default=1, description="杠杆倍数")
+    notional: float = Field(default=0.0, description="名义价值 (USDT)")
+    # 止盈止损
+    take_profit: Optional[float] = Field(None, description="止盈价")
+    stop_loss: Optional[float] = Field(None, description="止损价")
+    # 仓位状态
+    position_before: float = Field(default=0.0, description="下单前仓位")
+    position_after: float = Field(default=0.0, description="下单后预期仓位")
+    # 盈亏（平仓/减仓时填写）
+    entry_price: Optional[float] = Field(None, description="入场价")
+    exit_price: Optional[float] = Field(None, description="离场价（平仓时）")
+    realized_pnl: Optional[float] = Field(None, description="已实现盈亏 (USDT)")
+    pnl_pct: Optional[float] = Field(None, description="收益率 (%)")
+    fee: float = Field(default=0.0, description="预估手续费 (USDT)")
+    # 策略元信息
+    strategy_name: str = Field(default="", description="策略名称")
+    atr: Optional[float] = Field(None, description="下单时 ATR")
+    mode: str = Field(default="", description="trailing_stop / fixed_tpsl")
+    # 订单响应
+    order_id: Optional[int] = Field(None, description="Binance 订单 ID")
+    status: str = Field(default="", description="订单状态")
+    note: str = Field(default="", description="备注")
+
+
+class TradeLogRequest(BaseModel):
+    """手动记录交易的请求体。"""
+    symbol: str = Field(..., description="交易对")
+    side: str = Field(..., description="BUY / SELL")
+    signal: str = Field(default="", description="策略信号")
+    order_type: str = Field(default="MARKET", description="订单类型")
+    quantity: float = Field(..., description="下单数量")
+    price: float = Field(default=0.0, description="价格")
+    leverage: int = Field(default=1, description="杠杆倍数")
+    take_profit: Optional[float] = None
+    stop_loss: Optional[float] = None
+    position_before: float = Field(default=0.0)
+    position_after: float = Field(default=0.0)
+    entry_price: Optional[float] = None
+    exit_price: Optional[float] = None
+    realized_pnl: Optional[float] = None
+    pnl_pct: Optional[float] = None
+    fee: float = Field(default=0.0)
+    strategy_name: str = Field(default="")
+    atr: Optional[float] = None
+    mode: str = Field(default="")
+    order_id: Optional[int] = None
+    status: str = Field(default="")
+    note: str = Field(default="")
+
+
+class TradeStatsResponse(BaseModel):
+    """交易统计汇总。"""
+    total_trades: int = Field(description="总交易次数")
+    buy_count: int = Field(description="买入次数")
+    sell_count: int = Field(description="卖出次数")
+    close_count: int = Field(description="平仓次数")
+    total_pnl: float = Field(description="总已实现盈亏 (USDT)")
+    win_count: int = Field(description="盈利次数")
+    loss_count: int = Field(description="亏损次数")
+    win_rate: float = Field(description="胜率 (%)")
+    avg_pnl: float = Field(description="平均每笔盈亏 (USDT)")
+    max_win: float = Field(description="单笔最大盈利 (USDT)")
+    max_loss: float = Field(description="单笔最大亏损 (USDT)")
+    total_fee: float = Field(description="总手续费 (USDT)")
+    net_pnl: float = Field(description="净盈亏 (扣手续费)")
 
 
 # ===========================================================================
@@ -282,6 +392,65 @@ class OHLCVDatabase:
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_ohlcv_symbol_ts
                 ON ohlcv (symbol, timestamp DESC)
+            """)
+            # ── 交易记录表 ──────────────────────────────────────
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS trade_log (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp       TEXT    NOT NULL,
+                    symbol          TEXT    NOT NULL,
+                    side            TEXT    NOT NULL,
+                    signal          TEXT    DEFAULT '',
+                    order_type      TEXT    DEFAULT 'MARKET',
+                    quantity        REAL    NOT NULL,
+                    price           REAL    DEFAULT 0,
+                    leverage        INTEGER DEFAULT 1,
+                    notional        REAL    DEFAULT 0,
+                    take_profit     REAL,
+                    stop_loss       REAL,
+                    position_before REAL    DEFAULT 0,
+                    position_after  REAL    DEFAULT 0,
+                    entry_price     REAL,
+                    exit_price      REAL,
+                    realized_pnl    REAL,
+                    pnl_pct         REAL,
+                    fee             REAL    DEFAULT 0,
+                    strategy_name   TEXT    DEFAULT '',
+                    atr             REAL,
+                    mode            TEXT    DEFAULT '',
+                    order_id        INTEGER,
+                    status          TEXT    DEFAULT '',
+                    note            TEXT    DEFAULT ''
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_trade_log_symbol_ts
+                ON trade_log (symbol, timestamp DESC)
+            """)
+            # ── 策略决策记录表 ──────────────────────────────────
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS strategy_decisions (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp       TEXT    NOT NULL,
+                    symbol          TEXT    NOT NULL,
+                    signal          TEXT    NOT NULL DEFAULT 'HOLD',
+                    price           REAL    DEFAULT 0,
+                    current_pos     REAL    DEFAULT 0,
+                    equity          REAL    DEFAULT 0,
+                    atr             REAL    DEFAULT 0,
+                    leverage        INTEGER DEFAULT 1,
+                    score           REAL    DEFAULT 0,
+                    hold_bars       INTEGER DEFAULT 0,
+                    cooldown        INTEGER DEFAULT 0,
+                    consecutive_losses INTEGER DEFAULT 0,
+                    trailing_sl     REAL,
+                    status          TEXT    DEFAULT '',
+                    note            TEXT    DEFAULT ''
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_strategy_decisions_symbol_ts
+                ON strategy_decisions (symbol, timestamp DESC)
             """)
             conn.commit()
 
@@ -354,6 +523,278 @@ class OHLCVDatabase:
             )
             row = cur.fetchone()
             return row[0] if row and row[0] else None
+
+    # ==================================================================
+    # 交易记录 (trade_log) — 写入 / 查询 / 统计
+    # ==================================================================
+
+    _TRADE_COLS = [
+        "timestamp", "symbol", "side", "signal", "order_type",
+        "quantity", "price", "leverage", "notional",
+        "take_profit", "stop_loss",
+        "position_before", "position_after",
+        "entry_price", "exit_price", "realized_pnl", "pnl_pct", "fee",
+        "strategy_name", "atr", "mode",
+        "order_id", "status", "note",
+    ]
+
+    # ==================================================================
+    # 策略决策记录 (strategy_decisions) — 写入 / 查询
+    # ==================================================================
+
+    _DECISION_COLS = [
+        "timestamp", "symbol", "signal", "price", "current_pos",
+        "equity", "atr", "leverage", "score", "hold_bars",
+        "cooldown", "consecutive_losses", "trailing_sl",
+        "status", "note",
+    ]
+
+    def insert_decision(self, record: dict) -> int:
+        """插入一条策略决策记录，返回自增 id。"""
+        cols = [c for c in self._DECISION_COLS if c in record]
+        placeholders = ", ".join(f":{c}" for c in cols)
+        col_names = ", ".join(cols)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"INSERT INTO strategy_decisions ({col_names}) VALUES ({placeholders})",
+                {c: record[c] for c in cols},
+            )
+            conn.commit()
+            return cur.lastrowid  # type: ignore[return-value]
+
+    def query_decisions(
+        self,
+        symbol: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> List[dict]:
+        """查询策略决策记录。"""
+        clauses: List[str] = []
+        params: List = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params += [limit, offset]
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"SELECT * FROM strategy_decisions {where} ORDER BY timestamp DESC LIMIT ? OFFSET ?",
+                params,
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def cleanup_old_decisions(self, keep_count: int = 5000):
+        """清理旧的策略决策记录，仅保留最近 keep_count 条。"""
+        with self._connect() as conn:
+            conn.execute(
+                f"""
+                DELETE FROM strategy_decisions
+                WHERE id NOT IN (
+                    SELECT id FROM strategy_decisions ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (keep_count,),
+            )
+            conn.commit()
+
+    # ==================================================================
+    # 交易记录 (trade_log) — 写入 / 查询 / 统计
+    # ==================================================================
+
+    def insert_trade(self, record: dict) -> int:
+        """插入一条交易记录，返回自增 id。
+
+        *record* 的 key 应与 _TRADE_COLS 对齐，缺失字段会使用 DB 默认值。
+        """
+        cols = [c for c in self._TRADE_COLS if c in record]
+        placeholders = ", ".join(f":{c}" for c in cols)
+        col_names = ", ".join(cols)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"INSERT INTO trade_log ({col_names}) VALUES ({placeholders})",
+                {c: record[c] for c in cols},
+            )
+            conn.commit()
+            return cur.lastrowid  # type: ignore[return-value]
+
+    def query_trades(
+        self,
+        symbol: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        strategy_name: Optional[str] = None,
+        signal: Optional[str] = None,
+    ) -> List[dict]:
+        """查询交易记录，支持按 symbol / 时间范围 / 策略 / 信号过滤。"""
+        clauses: List[str] = []
+        params: List = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol)
+        if start:
+            clauses.append("timestamp >= ?")
+            params.append(start)
+        if end:
+            clauses.append("timestamp <= ?")
+            params.append(end)
+        if strategy_name:
+            clauses.append("strategy_name = ?")
+            params.append(strategy_name)
+        if signal:
+            clauses.append("signal = ?")
+            params.append(signal)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"""
+                SELECT id, {', '.join(self._TRADE_COLS)}
+                FROM trade_log
+                {where}
+                ORDER BY timestamp DESC
+                LIMIT ? OFFSET ?
+                """,
+                (*params, limit, offset),
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def count_trades(
+        self,
+        symbol: Optional[str] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        strategy_name: Optional[str] = None,
+    ) -> int:
+        """返回满足条件的交易记录总数。"""
+        clauses: List[str] = []
+        params: List = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol)
+        if start:
+            clauses.append("timestamp >= ?")
+            params.append(start)
+        if end:
+            clauses.append("timestamp <= ?")
+            params.append(end)
+        if strategy_name:
+            clauses.append("strategy_name = ?")
+            params.append(strategy_name)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"SELECT COUNT(*) FROM trade_log {where}", params
+            )
+            return cur.fetchone()[0]
+
+    def get_trade_stats(
+        self,
+        symbol: Optional[str] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        strategy_name: Optional[str] = None,
+    ) -> dict:
+        """汇总交易统计：胜率、盈亏、最大单笔盈亏等。"""
+        clauses: List[str] = []
+        params: List = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol)
+        if start:
+            clauses.append("timestamp >= ?")
+            params.append(start)
+        if end:
+            clauses.append("timestamp <= ?")
+            params.append(end)
+        if strategy_name:
+            clauses.append("strategy_name = ?")
+            params.append(strategy_name)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._connect() as conn:
+            # 总交易次数及方向统计
+            cur = conn.execute(
+                f"SELECT COUNT(*) FROM trade_log {where}", params,
+            )
+            total = cur.fetchone()[0]
+
+            cur = conn.execute(
+                f"SELECT COUNT(*) FROM trade_log {where} {'AND' if where else 'WHERE'} side = 'BUY'",
+                params,
+            )
+            buy_count = cur.fetchone()[0]
+
+            cur = conn.execute(
+                f"SELECT COUNT(*) FROM trade_log {where} {'AND' if where else 'WHERE'} side = 'SELL'",
+                params,
+            )
+            sell_count = cur.fetchone()[0]
+
+            cur = conn.execute(
+                f"SELECT COUNT(*) FROM trade_log {where} {'AND' if where else 'WHERE'} signal = 'CLOSE'",
+                params,
+            )
+            close_count = cur.fetchone()[0]
+
+            # 盈亏统计（仅统计有 realized_pnl 的记录）
+            pnl_where = f"{where} {'AND' if where else 'WHERE'} realized_pnl IS NOT NULL"
+            cur = conn.execute(
+                f"SELECT COALESCE(SUM(realized_pnl), 0) FROM trade_log {pnl_where}",
+                params,
+            )
+            total_pnl = cur.fetchone()[0]
+
+            cur = conn.execute(
+                f"SELECT COUNT(*) FROM trade_log {pnl_where} AND realized_pnl > 0",
+                params,
+            )
+            win_count = cur.fetchone()[0]
+
+            cur = conn.execute(
+                f"SELECT COUNT(*) FROM trade_log {pnl_where} AND realized_pnl < 0",
+                params,
+            )
+            loss_count = cur.fetchone()[0]
+
+            pnl_trades = win_count + loss_count
+            win_rate = (win_count / pnl_trades * 100) if pnl_trades > 0 else 0.0
+            avg_pnl = (total_pnl / pnl_trades) if pnl_trades > 0 else 0.0
+
+            cur = conn.execute(
+                f"SELECT COALESCE(MAX(realized_pnl), 0) FROM trade_log {pnl_where}",
+                params,
+            )
+            max_win = cur.fetchone()[0]
+
+            cur = conn.execute(
+                f"SELECT COALESCE(MIN(realized_pnl), 0) FROM trade_log {pnl_where}",
+                params,
+            )
+            max_loss = cur.fetchone()[0]
+
+            cur = conn.execute(
+                f"SELECT COALESCE(SUM(fee), 0) FROM trade_log {where}",
+                params,
+            )
+            total_fee = cur.fetchone()[0]
+
+            return {
+                "total_trades": total,
+                "buy_count": buy_count,
+                "sell_count": sell_count,
+                "close_count": close_count,
+                "total_pnl": round(total_pnl, 4),
+                "win_count": win_count,
+                "loss_count": loss_count,
+                "win_rate": round(win_rate, 2),
+                "avg_pnl": round(avg_pnl, 4),
+                "max_win": round(max_win, 4),
+                "max_loss": round(max_loss, 4),
+                "total_fee": round(total_fee, 4),
+                "net_pnl": round(total_pnl - total_fee, 4),
+            }
 
 
 # ===========================================================================
@@ -564,8 +1005,8 @@ class BinanceFuturesClient:
         """Return active positions with full real-time data.
 
         Uses the positionRisk endpoint which returns entryPrice, markPrice,
-        liquidationPrice, leverage, etc.  The account() endpoint (v3) does
-        NOT include these fields in its positions array.
+        liquidationPrice, etc.  If the response doesn't include a ``leverage``
+        field (v3 API), we compute it from notional / initialMargin.
         """
         try:
             positions = self.client.get_position_risk()
@@ -573,7 +1014,6 @@ class BinanceFuturesClient:
                 p for p in positions
                 if float(p.get("positionAmt", 0)) != 0
             ]
-            return active
         except Exception as e:
             # Fallback: try account endpoint
             logger.warning(f"[Futures] get_position_risk failed ({e}), falling back to account()")
@@ -583,7 +1023,20 @@ class BinanceFuturesClient:
                 p for p in positions
                 if float(p.get("positionAmt", 0)) != 0
             ]
-            return active
+
+        # 补充 leverage 字段（v3 positionRisk 可能不返回该字段）
+        for p in active:
+            if "leverage" not in p or not p["leverage"]:
+                try:
+                    notional = abs(float(p.get("notional", 0)))
+                    initial_margin = float(p.get("initialMargin", 0) or p.get("positionInitialMargin", 0))
+                    if initial_margin > 0:
+                        p["leverage"] = str(round(notional / initial_margin))
+                    else:
+                        p["leverage"] = "1"
+                except (ValueError, ZeroDivisionError):
+                    p["leverage"] = "1"
+        return active
 
     # ---- leverage & margin ----
     def get_leverage(self, symbol: str) -> dict:
@@ -592,9 +1045,19 @@ class BinanceFuturesClient:
             positions = self.client.get_position_risk(symbol=symbol.upper())
             for p in positions:
                 if p["symbol"] == symbol.upper():
+                    lev = int(p.get("leverage", 0))
+                    # v3 positionRisk 可能不返回 leverage，从 notional/initialMargin 推算
+                    if lev == 0:
+                        try:
+                            notional = abs(float(p.get("notional", 0)))
+                            initial_margin = float(p.get("initialMargin", 0) or p.get("positionInitialMargin", 0))
+                            if initial_margin > 0:
+                                lev = round(notional / initial_margin)
+                        except (ValueError, ZeroDivisionError):
+                            lev = 1
                     return {
                         "symbol": symbol.upper(),
-                        "leverage": int(p.get("leverage", 1)),
+                        "leverage": lev or 1,
                         "marginType": p.get("marginType", "cross"),
                         "isolated": p.get("isolated", False),
                     }
@@ -791,17 +1254,33 @@ class BinanceFuturesClient:
     def place_order_with_tpsl(self, req: FuturesOrderWithTPSLRequest) -> dict:
         """Place a main order + optional TP / SL algo orders in one call.
 
-        Automatically cancels any existing TP/SL algo orders in the same
-        closing direction before placing new ones.
+        When reduce_only=True:
+          - The main order is sent with reduceOnly=true (close position)
+          - TP/SL are skipped entirely
+          - Existing TP/SL algo orders in the same direction are cancelled
+
+        When reduce_only is False/None (default, open position):
+          - Automatically cancels any existing TP/SL algo orders in the
+            closing direction before placing new ones
+          - Places TP and SL algo orders if specified
 
         Returns a dict with keys:
           - main_order, tp_order, sl_order
           - cancelled_old_orders (list of old TP/SL that were cancelled)
           - entry_price, tp_trigger_price, sl_trigger_price  (for reference)
         """
-        # --- cancel existing TP/SL in the closing direction ---
-        close_side = "SELL" if req.side == OrderSide.BUY else "BUY"
-        cancelled = self._cancel_existing_tpsl(req.symbol, close_side)
+        is_reduce = req.reduce_only is True
+
+        # --- cancel existing TP/SL ---
+        # For reduce: cancel TP/SL on the same side (position is being closed)
+        # For open/reverse: cancel BOTH sides (old position's TP/SL + prevent
+        #   conflicts).  In one-way mode there's only one position at a time,
+        #   so clearing both sides is safe and handles reversal correctly.
+        if is_reduce:
+            cancelled = self._cancel_existing_tpsl(req.symbol, req.side.value)
+        else:
+            cancelled = self._cancel_existing_tpsl(req.symbol, "BUY") + \
+                        self._cancel_existing_tpsl(req.symbol, "SELL")
 
         # --- main order (MARKET / LIMIT via regular API) ---
         main_params: dict = {
@@ -816,31 +1295,43 @@ class BinanceFuturesClient:
             main_params["timeInForce"] = req.time_in_force
         if req.position_side is not None:
             main_params["positionSide"] = req.position_side.value
+        if is_reduce:
+            main_params["reduceOnly"] = "true"
 
         main_order = self.client.new_order(**main_params)
-
-        # Determine entry price from fill
-        entry_price = float(main_order.get("avgPrice", 0))
-        if entry_price == 0:
-            # Fallback: use the limit price or last market price
-            entry_price = req.price or float(
-                self.client.mark_price(symbol=req.symbol.upper()).get("markPrice", 0)
-            )
-
-        # Resolve TP / SL to absolute trigger prices
-        tp_price, sl_price = self._resolve_tp_sl_prices(req, entry_price)
-        pos_side = req.position_side.value if req.position_side else "BOTH"
 
         result: dict = {
             "main_order": main_order,
             "tp_order": None,
             "sl_order": None,
             "cancelled_old_orders": cancelled,
-            "entry_price": entry_price,
-            "tp_trigger_price": tp_price,
-            "sl_trigger_price": sl_price,
+            "entry_price": None,
+            "tp_trigger_price": None,
+            "sl_trigger_price": None,
             "tp_sl_mode": req.tp_sl_mode.value,
+            "reduce_only": is_reduce,
         }
+
+        # --- reduce-only: no TP/SL needed, return early ---
+        if is_reduce:
+            return result
+
+        # --- Determine entry price from fill ---
+        entry_price = float(main_order.get("avgPrice", 0))
+        if entry_price == 0:
+            entry_price = req.price or float(
+                self.client.mark_price(symbol=req.symbol.upper()).get("markPrice", 0)
+            )
+        result["entry_price"] = entry_price
+
+        # Resolve TP / SL to absolute trigger prices
+        tp_price, sl_price = self._resolve_tp_sl_prices(req, entry_price)
+        result["tp_trigger_price"] = tp_price
+        result["sl_trigger_price"] = sl_price
+        pos_side = req.position_side.value if req.position_side else "BOTH"
+
+        # TP/SL algo orders are placed on the *closing* side
+        close_side = "SELL" if req.side == OrderSide.BUY else "BUY"
 
         # --- take profit (via Algo Order API) ---
         if tp_price is not None:
@@ -1108,19 +1599,141 @@ def create_app(
             raise HTTPException(status_code=502, detail=f"Binance API error: {e}")
 
     @app.post("/api/order/tpsl", tags=["Order"])
-    async def place_order_with_tpsl(req: FuturesOrderWithTPSLRequest):
+    async def place_order_with_tpsl(
+        req: FuturesOrderWithTPSLRequest,
+        strategy_name: str = Query("", description="策略名称（自动记录到 trade_log）"),
+        signal: str = Query("", description="策略信号: BUY / SELL / CLOSE / HOLD"),
+        atr: Optional[float] = Query(None, description="下单时 ATR（可选）"),
+        position_before: Optional[float] = Query(None, description="下单前仓位数量（可选）"),
+        note: str = Query("", description="备注（可选）"),
+    ):
         """Place a main order with optional Take-Profit and Stop-Loss.
 
-        This is a convenience endpoint: it places up to 3 orders in one call:
-        1. The main entry order (MARKET / LIMIT)
-        2. A TAKE_PROFIT_MARKET order (if take_profit_price is set)
-        3. A STOP_MARKET order (if stop_loss_price is set)
+        This is a unified endpoint for both opening and closing positions:
 
+        **Open position** (reduce_only=False/None, default):
+        1. Cancel existing TP/SL algo orders on BOTH sides (handles reversal)
+        2. Place the main entry order (MARKET / LIMIT)
+        3. Place TAKE_PROFIT_MARKET order (if take_profit is set)
+        4. Place STOP_MARKET order (if stop_loss is set)
         TP/SL orders use closePosition=true so they close the entire position.
+
+        **Close position** (reduce_only=True):
+        1. Cancel existing TP/SL algo orders on the same side
+        2. Place the main reduce-only order
+        3. TP/SL fields are ignored
+
+        **自动交易记录**: 每笔成功的订单都会自动写入 trade_log 表。
+        可通过 query 参数补充 strategy_name / signal / atr / note 等元信息。
         """
         fc = _require_futures()
         try:
+            # ── 获取下单前仓位（如果调用方没传） ──────────────
+            pos_before = position_before
+            if pos_before is None:
+                try:
+                    positions = fc.get_positions()
+                    for p in positions:
+                        if p.get("symbol", "").upper() == req.symbol.upper():
+                            pos_before = float(p.get("positionAmt", 0))
+                            break
+                    if pos_before is None:
+                        pos_before = 0.0
+                except Exception:
+                    pos_before = 0.0
+
             result = fc.place_order_with_tpsl(req)
+
+            # ── 自动写入 trade_log ────────────────────────
+            try:
+                main_order = result.get("main_order", {}) or {}
+                fill_price = float(main_order.get("avgPrice", 0))
+                if fill_price == 0:
+                    fill_price = float(main_order.get("price", 0))
+                order_id = main_order.get("orderId")
+                order_status = main_order.get("status", "")
+
+                # 计算名义价值
+                notional = fill_price * req.quantity if fill_price else 0.0
+
+                # 预估下单后仓位
+                is_reduce = req.reduce_only is True
+                if is_reduce:
+                    # 平仓 → 仓位减少
+                    if req.side == OrderSide.BUY:
+                        pos_after = pos_before + req.quantity
+                    else:
+                        pos_after = pos_before - req.quantity
+                else:
+                    # 开仓/反转
+                    if req.side == OrderSide.BUY:
+                        pos_after = pos_before + req.quantity
+                    else:
+                        pos_after = pos_before - req.quantity
+
+                # 获取杠杆
+                lev = 1
+                try:
+                    lev_info = fc.get_leverage(req.symbol)
+                    lev = int(lev_info.get("leverage", 1))
+                except Exception:
+                    pass
+
+                # 信号：如果没有手动传，尝试推断
+                auto_signal = signal
+                if not auto_signal:
+                    if is_reduce:
+                        auto_signal = "CLOSE"
+                    else:
+                        auto_signal = req.side.value
+
+                trade_record = {
+                    "timestamp": datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                    "symbol": req.symbol.upper(),
+                    "side": req.side.value,
+                    "signal": auto_signal,
+                    "order_type": req.order_type.value,
+                    "quantity": req.quantity,
+                    "price": fill_price,
+                    "leverage": lev,
+                    "notional": round(notional, 4),
+                    "take_profit": result.get("tp_trigger_price"),
+                    "stop_loss": result.get("sl_trigger_price"),
+                    "position_before": pos_before,
+                    "position_after": round(pos_after, 8),
+                    "entry_price": result.get("entry_price"),
+                    "strategy_name": strategy_name,
+                    "atr": atr,
+                    "mode": "trailing_stop" if (req.take_profit is None and req.stop_loss is not None) else "fixed_tpsl",
+                    "order_id": order_id,
+                    "status": order_status,
+                    "note": note,
+                }
+                # 平仓时尝试计算盈亏
+                if is_reduce and fill_price and pos_before != 0:
+                    # 查找最近一条同 symbol 的开仓记录获取入场价
+                    recent = db.query_trades(symbol=req.symbol.upper(), limit=1, signal="BUY" if pos_before > 0 else "SELL")
+                    if recent and recent[0].get("entry_price"):
+                        entry_p = recent[0]["entry_price"]
+                        trade_record["entry_price"] = entry_p
+                        trade_record["exit_price"] = fill_price
+                        if pos_before > 0:
+                            pnl = (fill_price - entry_p) * req.quantity
+                        else:
+                            pnl = (entry_p - fill_price) * req.quantity
+                        trade_record["realized_pnl"] = round(pnl, 4)
+                        if entry_p != 0:
+                            trade_record["pnl_pct"] = round(pnl / (entry_p * req.quantity) * 100 * lev, 4)
+
+                # 预估手续费 (taker: 0.04%)
+                trade_record["fee"] = round(notional * 0.0004, 4)
+
+                trade_id = db.insert_trade(trade_record)
+                result["trade_log_id"] = trade_id
+            except Exception as ex:
+                logger.warning(f"[TradeLog] 写入交易记录失败: {ex}")
+                result["trade_log_error"] = str(ex)
+
             return result
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Binance API error: {e}")
@@ -1170,6 +1783,159 @@ def create_app(
             return fc.get_open_algo_orders(symbol)
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Binance API error: {e}")
+
+    # =======================================================================
+    # 交易记录 (Trade Log) 端点
+    # =======================================================================
+
+    @app.get("/api/trades", response_model=List[TradeRecord], tags=["TradeLog"])
+    async def get_trades(
+        symbol: Optional[str] = Query(None, description="按交易对过滤"),
+        limit: int = Query(100, ge=1, le=1000, description="返回记录数量"),
+        offset: int = Query(0, ge=0, description="分页偏移"),
+        start: Optional[str] = Query(None, description="起始时间 (UTC), 如 2025-01-01 00:00:00"),
+        end: Optional[str] = Query(None, description="结束时间 (UTC)"),
+        strategy_name: Optional[str] = Query(None, description="按策略名称过滤"),
+        signal: Optional[str] = Query(None, description="按信号过滤: BUY / SELL / CLOSE"),
+    ):
+        """查询交易记录列表，支持分页和多维过滤。"""
+        rows = db.query_trades(
+            symbol=symbol.upper() if symbol else None,
+            limit=limit,
+            offset=offset,
+            start=start,
+            end=end,
+            strategy_name=strategy_name,
+            signal=signal,
+        )
+        return rows
+
+    @app.get("/api/trades/count", tags=["TradeLog"])
+    async def get_trades_count(
+        symbol: Optional[str] = Query(None, description="按交易对过滤"),
+        start: Optional[str] = Query(None, description="起始时间 (UTC)"),
+        end: Optional[str] = Query(None, description="结束时间 (UTC)"),
+        strategy_name: Optional[str] = Query(None, description="按策略名称过滤"),
+    ):
+        """返回满足条件的交易记录总数。"""
+        count = db.count_trades(
+            symbol=symbol.upper() if symbol else None,
+            start=start,
+            end=end,
+            strategy_name=strategy_name,
+        )
+        return {"count": count}
+
+    @app.get("/api/trades/stats", response_model=TradeStatsResponse, tags=["TradeLog"])
+    async def get_trade_stats(
+        symbol: Optional[str] = Query(None, description="按交易对过滤"),
+        start: Optional[str] = Query(None, description="起始时间 (UTC)"),
+        end: Optional[str] = Query(None, description="结束时间 (UTC)"),
+        strategy_name: Optional[str] = Query(None, description="按策略名称过滤"),
+    ):
+        """获取交易统计汇总：胜率、总盈亏、最大单笔盈亏等。"""
+        stats = db.get_trade_stats(
+            symbol=symbol.upper() if symbol else None,
+            start=start,
+            end=end,
+            strategy_name=strategy_name,
+        )
+        return stats
+
+    @app.post("/api/trades", tags=["TradeLog"])
+    async def log_trade(req: TradeLogRequest):
+        """手动记录一条交易（供外部策略调用方使用）。
+
+        适用场景：
+        - 策略通过其他方式下单，需要补录交易记录
+        - 记录 TP/SL 触发的平仓结果
+        - 回测结果导入
+        """
+        record = {
+            "timestamp": datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            **req.model_dump(exclude_none=True),
+        }
+        # 预估手续费（如果未提供）
+        if req.fee == 0 and req.price and req.quantity:
+            record["fee"] = round(req.price * req.quantity * 0.0004, 4)
+        # 自动计算名义价值
+        if not req.model_dump().get("notional") and req.price and req.quantity:
+            record["notional"] = round(req.price * req.quantity, 4)
+        trade_id = db.insert_trade(record)
+        return {"trade_log_id": trade_id, "message": "交易记录已保存"}
+
+    @app.get("/api/trades/{trade_id}", tags=["TradeLog"])
+    async def get_trade_by_id(trade_id: int):
+        """按 ID 查询单条交易记录。"""
+        with db._connect() as conn:
+            cur = conn.execute(
+                f"SELECT id, {', '.join(db._TRADE_COLS)} FROM trade_log WHERE id = ?",
+                (trade_id,),
+            )
+            cols = [d[0] for d in cur.description]
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail=f"交易记录 {trade_id} 不存在")
+            return dict(zip(cols, row))
+
+    @app.put("/api/trades/{trade_id}", tags=["TradeLog"])
+    async def update_trade(trade_id: int, updates: dict):
+        """更新交易记录的部分字段（如补填 realized_pnl / exit_price）。
+
+        适用场景：
+        - TP/SL 触发后回填 exit_price、realized_pnl、pnl_pct
+        - 更新备注信息
+        """
+        allowed_cols = set(db._TRADE_COLS)
+        set_parts = []
+        params = []
+        for k, v in updates.items():
+            if k in allowed_cols:
+                set_parts.append(f"{k} = ?")
+                params.append(v)
+        if not set_parts:
+            raise HTTPException(status_code=400, detail="没有可更新的字段")
+        params.append(trade_id)
+        with db._connect() as conn:
+            affected = conn.execute(
+                f"UPDATE trade_log SET {', '.join(set_parts)} WHERE id = ?",
+                params,
+            ).rowcount
+            conn.commit()
+        if affected == 0:
+            raise HTTPException(status_code=404, detail=f"交易记录 {trade_id} 不存在")
+        return {"message": f"交易记录 {trade_id} 已更新", "updated_fields": list(updates.keys())}
+
+    # =======================================================================
+    # Strategy Decisions
+    # =======================================================================
+
+    @app.post("/api/decisions", tags=["StrategyDecisions"])
+    async def log_decision(record: dict):
+        """记录一条策略决策（每个 tick 调用一次，包含 HOLD）。"""
+        if "timestamp" not in record:
+            record["timestamp"] = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            row_id = db.insert_decision(record)
+            # 定期清理旧记录，避免数据库无限增长
+            if row_id and row_id % 500 == 0:
+                db.cleanup_old_decisions(keep_count=5000)
+            return {"id": row_id}
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.get("/api/decisions", tags=["StrategyDecisions"])
+    async def get_decisions(
+        symbol: Optional[str] = Query(None, description="按交易对过滤"),
+        limit: int = Query(50, ge=1, le=500, description="返回记录数量"),
+        offset: int = Query(0, ge=0, description="分页偏移"),
+    ):
+        """查询策略决策记录列表。"""
+        return db.query_decisions(
+            symbol=symbol.upper() if symbol else None,
+            limit=limit,
+            offset=offset,
+        )
 
     # =======================================================================
     # Health

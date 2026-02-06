@@ -1,14 +1,12 @@
 """
-Web Viewer Component for Langflow
+Live Web View Component for Langflow
 
-A reusable component that renders any URL as an embedded iframe
-inside Langflow's output panel. Connect any component's URL output
-to this component to display a web page inline.
+通用 iframe 渲染组件：将任意 URL 以内嵌浏览器方式展示在 Langflow 输出面板中。
 
-Usage:
-  - Connect Live Dashboard's "URL" output → Web Viewer's "URL Data" input
-  - Or manually enter a URL in the "URL" text field
-  - Connect "Web Page" output → Chat Output to see the embedded page
+用法（Langflow 工作流）:
+  - 连接 Live Dashboard 的 "Dashboard URL" 输出 → Live Web View 的 "URL Data" 输入
+  - 或手动输入 URL
+  - 连接 "Web Page" 输出 → Chat Output 即可在聊天中看到内嵌页面
 """
 
 import os
@@ -35,47 +33,43 @@ from langflow.schema import Data
 from langflow.schema.message import Message
 
 
-class WebViewerComponent(Component):
+class LiveWebViewComponent(Component):
     """
-    Web Viewer Component
+    Live Web View Component
 
-    Renders a URL as an embedded browser iframe in the Langflow output.
-    Use this to display any web page, dashboard, or API documentation
-    directly within a workflow output.
-
-    Connect the "URL" output from Live Dashboard (or any Data with a "url" key)
-    to the "URL Data" input, OR manually type a URL into the "URL" text field.
+    将 URL 渲染为内嵌 iframe 展示在 Langflow 输出面板中。
+    适用于展示 Dashboard、API 文档或任意网页。
     """
 
-    display_name = "Web Viewer"
-    description = "Display any URL as an embedded web page in the output"
+    display_name = "Live Web View"
+    description = "将 URL 以内嵌浏览器 iframe 方式展示在输出面板中"
     icon = "globe"
-    name = "WebViewer"
+    name = "LiveWebView"
 
     inputs = [
         HandleInput(
             name="url_data",
             display_name="URL Data",
-            info="Connect from Live Dashboard or other component that outputs Data with a 'url' key",
+            info="连接 Live Dashboard 或其他组件的 Data 输出（需包含 'url' key）",
             input_types=["Data"],
             required=False,
         ),
         StrInput(
             name="url",
             display_name="URL",
-            info="Manually enter a URL (used if URL Data is not connected)",
+            info="手动输入 URL（未连接 URL Data 时使用）",
             value="",
         ),
         StrInput(
             name="title",
             display_name="Title",
-            info="Title displayed in the browser frame header",
-            value="Web Viewer",
+            info="浏览器框架标题",
+            value="Live Web View",
         ),
         IntInput(
             name="height",
             display_name="Height (px)",
-            info="Height of the embedded browser frame in pixels",
+            info="内嵌浏览器框架高度（像素）",
             value=650,
         ),
     ]
@@ -85,7 +79,7 @@ class WebViewerComponent(Component):
     ]
 
     def _resolve_url(self) -> str:
-        """Resolve the URL from either HandleInput connection or manual StrInput."""
+        """从 HandleInput 连接或手动输入中解析 URL。"""
         # Priority 1: connected URL Data from another component
         if hasattr(self, "url_data") and self.url_data is not None:
             data = self.url_data
@@ -104,20 +98,22 @@ class WebViewerComponent(Component):
         return ""
 
     def _resolve_title(self) -> str:
-        """Resolve title, preferring connected data's title."""
+        """解析标题，优先使用连接数据中的 title。"""
         if hasattr(self, "url_data") and self.url_data is not None:
             data = self.url_data
             if hasattr(data, "data") and isinstance(data.data, dict):
                 t = data.data.get("title", "")
                 if t:
                     return t
-        return self.title or "Web Viewer"
+        return self.title or "Live Web View"
 
     def render_page(self) -> Message:
-        """Render the URL as an embedded iframe in the output."""
+        """将 URL 渲染为内嵌 iframe。"""
         url = self._resolve_url()
         if not url:
-            return Message(text="**Error:** No URL provided. Connect a URL Data source or enter a URL manually.")
+            return Message(
+                text="**Error:** 未提供 URL。请连接 URL Data 输入或手动输入 URL。"
+            )
 
         title = self._resolve_title()
         height = self.height or 650
