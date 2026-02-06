@@ -2,12 +2,15 @@ FactorStrategyLLM
 
 
 # 环境配置
-```
-conda create -n fs python=3.11
+```bash
+# 1. 创建环境
+conda create -n fs python=3.12
 conda activate fs
+
+# 2. 安装factor strategy环境
 pip install -r requirements.txt
 
-.env文件内容如下：
+# .env文件内容如下：
 
 OPENROUTER_API_BASE=https://openrouter.ai/api/v1
 OPENROUTER_API_KEY=<your-operouter-api-key>
@@ -20,19 +23,19 @@ HF_REPO_NAME = <huggingface-username>
 
 
 # 数据处理指引
-```
-配置过程
+```bash
+# 配置过程
 
-1. 首先下载github库
+# 1. 首先下载github库
 git clone git@github.com:DVampire/FactorStrategyLLM.git
 
-2. 从huggingface同步数据
+# 2. 从huggingface同步数据
 git submodule add https://huggingface.co/datasets/FactorStrategyLLM/SFT data/SFT
 
-3. 运行脚本处理数据，数据一定要写入data/SFT下
+# 3. 运行脚本处理数据，数据一定要写入data/SFT下
 python scripts/main.py
 
-4. 处理后数据提交到huggingface
+# 4. 处理后数据提交到huggingface
 cd data/SFT
 git add .
 git commit -m "upload"
@@ -42,9 +45,32 @@ git lfs push
 
 # 下载和处理股票数据
 
-```
-1. 下载加密货币数据
+```bash
+# 1. 下载加密货币数据
 sh examples/run_download.sh
-2. 处理加密货币数据
+# 2. 处理加密货币数据
 sh examples/run_process.sh
+```
+
+
+# langflow安装
+```bash
+
+# 1. 创建环境
+conda create -n fs python=3.12
+conda activate fs
+
+# 2. 安装factor strategy环境
+pip install -r requirements.txt
+
+# 3. 安装langflow环境
+cd langflow
+pip install poetry
+poetry install
+pip install -e .
+
+# 启动服务
+cd /your/path/FactorStrategyLLM
+export FACTOR_STRATEGY_LLM_ROOT=/your/path/FactorStrategyLLM
+python -m langflow run --components-path ./langflow_components
 ```
