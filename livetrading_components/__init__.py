@@ -20,6 +20,10 @@ This package contains custom Langflow components for the FactorStrategyLLM backe
 - StrategyOptimizerComponent: Optimize strategy code based on analysis
 - StrategyCodeEvaluatorComponent: Evaluate strategy code with detailed metrics
 
+## Live Trading Components:
+- LiveDashboardComponent: Real-time trading dashboard with K-line charts, account & position info
+- WebViewerComponent: Embedded browser viewer that renders any URL as an inline iframe
+
 Note: Components are loaded individually by Langflow, so we don't import them here
 to avoid path issues. Each component handles its own path setup.
 """
@@ -43,4 +47,7 @@ __all__ = [
     "StrategyAnalyzerComponent",
     "StrategyOptimizerComponent",
     "StrategyCodeEvaluatorComponent",
+    # Live Trading Components
+    "LiveDashboardComponent",
+    "WebViewerComponent",
 ]

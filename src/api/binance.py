@@ -561,19 +561,46 @@ class BinanceFuturesClient:
         return self.client.balance()
 
     def get_positions(self) -> list:
-        """Return all position information."""
-        account = self.client.account()
-        positions = account.get("positions", [])
-        # Filter to positions with non-zero amounts
-        active = [
-            p for p in positions
-            if float(p.get("positionAmt", 0)) != 0
-        ]
-        return active
+        """Return active positions with full real-time data.
+
+        Uses the positionRisk endpoint which returns entryPrice, markPrice,
+        liquidationPrice, leverage, etc.  The account() endpoint (v3) does
+        NOT include these fields in its positions array.
+        """
+        try:
+            positions = self.client.get_position_risk()
+            active = [
+                p for p in positions
+                if float(p.get("positionAmt", 0)) != 0
+            ]
+            return active
+        except Exception as e:
+            # Fallback: try account endpoint
+            logger.warning(f"[Futures] get_position_risk failed ({e}), falling back to account()")
+            account = self.client.account()
+            positions = account.get("positions", [])
+            active = [
+                p for p in positions
+                if float(p.get("positionAmt", 0)) != 0
+            ]
+            return active
 
     # ---- leverage & margin ----
     def get_leverage(self, symbol: str) -> dict:
         """Return current leverage and margin type for a symbol."""
+        try:
+            positions = self.client.get_position_risk(symbol=symbol.upper())
+            for p in positions:
+                if p["symbol"] == symbol.upper():
+                    return {
+                        "symbol": symbol.upper(),
+                        "leverage": int(p.get("leverage", 1)),
+                        "marginType": p.get("marginType", "cross"),
+                        "isolated": p.get("isolated", False),
+                    }
+        except Exception:
+            pass
+        # Fallback
         account = self.client.account()
         for p in account.get("positions", []):
             if p["symbol"] == symbol.upper():
