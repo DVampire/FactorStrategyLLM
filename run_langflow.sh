@@ -1,11 +1,11 @@
 #!/bin/bash
 
-# FactorStrategyLLM Langflow Launcher
+# Langflow Launcher
 # This script builds the frontend, deploys it, and starts Langflow
 
 # Get the directory of this script
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-FRONTEND_DIR="${SCRIPT_DIR}/langflow/src/frontend"
+FRONTEND_DIR="${SCRIPT_DIR}/libs/langflow/src/frontend"
 LANGFLOW_STATIC_DIR="$(python -c "import langflow, pathlib; print(pathlib.Path(langflow.__file__).parent / 'frontend')")"
 
 # Colors for output
@@ -16,7 +16,7 @@ RED='\033[0;31m'
 NC='\033[0m' # No Color
 
 echo -e "${BLUE}========================================${NC}"
-echo -e "${BLUE}  FactorStrategyLLM Langflow Launcher   ${NC}"
+echo -e "${BLUE}  Langflow Launcher   ${NC}"
 echo -e "${BLUE}========================================${NC}"
 echo ""
 
@@ -55,15 +55,11 @@ export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH}"
 # Set FACTOR_STRATEGY_LLM_ROOT for components to find config files
 export FACTOR_STRATEGY_LLM_ROOT="${SCRIPT_DIR}"
 
-# Disable auto-login so the landing page + login/signup flow works
-export LANGFLOW_AUTO_LOGIN=false
-
 echo "PYTHONPATH: ${PYTHONPATH}"
 echo "FACTOR_STRATEGY_LLM_ROOT: ${FACTOR_STRATEGY_LLM_ROOT}"
-echo "LANGFLOW_AUTO_LOGIN: ${LANGFLOW_AUTO_LOGIN}"
 echo ""
 echo -e "${GREEN}Access Langflow at: http://localhost:7860${NC}"
 echo ""
 
 cd "$SCRIPT_DIR"
-LANGFLOW_AUTO_LOGIN=false python -m langflow run --components-path ./langflow_components
+LANGFLOW_SKIP_AUTH_AUTO_LOGIN=true python -m langflow run --components-path ./langflow_components

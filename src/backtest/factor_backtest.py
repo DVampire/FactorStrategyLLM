@@ -34,8 +34,12 @@ class FactorBacktestResult(BaseModel):
     )
     
     # Summary statistics
-    num_samples: int = Field(description="Number of valid samples")
-    num_nan: int = Field(description="Number of NaN values in factor")
+    num_samples: int = Field(default=0, description="Number of valid samples")
+    num_nan: int = Field(default=0, description="Number of NaN values in factor")
+    
+    # Error handling
+    success: bool = Field(default=True, description="Whether the backtest ran successfully")
+    error_message: str = Field(default="", description="Error message if the backtest failed")
 
 
 @BACKTEST.register_module(force=True)
@@ -169,7 +173,14 @@ class FactorBacktest(BaseModel):
             
         except Exception as e:
             logger.error(f"| ❌ Factor calculation error: {e}")
-            raise
+            return FactorBacktestResult(
+                factor_name=self.factor_name or name or "unknown",
+                factor_description="",
+                factor_values=pd.DataFrame(),
+                metrics={},
+                success=False,
+                error_message=str(e),
+            )
         
         # Calculate metrics for each return period
         metrics_dict = {}
