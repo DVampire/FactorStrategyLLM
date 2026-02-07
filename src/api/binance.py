@@ -445,13 +445,35 @@ class OHLCVDatabase:
                     consecutive_losses INTEGER DEFAULT 0,
                     trailing_sl     REAL,
                     status          TEXT    DEFAULT '',
-                    note            TEXT    DEFAULT ''
+                    note            TEXT    DEFAULT '',
+                    agent_active_strategy   TEXT    DEFAULT '',
+                    agent_reasoning         TEXT    DEFAULT '',
+                    agent_hold_bars_remaining INTEGER DEFAULT 0,
+                    agent_period_pnl_pct    REAL    DEFAULT 0,
+                    agent_period_trades     INTEGER DEFAULT 0,
+                    agent_pending_switch    INTEGER DEFAULT 0
                 )
             """)
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_strategy_decisions_symbol_ts
                 ON strategy_decisions (symbol, timestamp DESC)
             """)
+            # ── 兼容旧数据库: 为已有表补充 agent_* 列 ──
+            _agent_cols = [
+                ("agent_active_strategy", "TEXT DEFAULT ''"),
+                ("agent_reasoning", "TEXT DEFAULT ''"),
+                ("agent_hold_bars_remaining", "INTEGER DEFAULT 0"),
+                ("agent_period_pnl_pct", "REAL DEFAULT 0"),
+                ("agent_period_trades", "INTEGER DEFAULT 0"),
+                ("agent_pending_switch", "INTEGER DEFAULT 0"),
+            ]
+            for col_name, col_def in _agent_cols:
+                try:
+                    conn.execute(
+                        f"ALTER TABLE strategy_decisions ADD COLUMN {col_name} {col_def}"
+                    )
+                except Exception:
+                    pass  # 列已存在，忽略
             conn.commit()
 
     @contextmanager
@@ -547,6 +569,10 @@ class OHLCVDatabase:
         "equity", "atr", "leverage", "score", "hold_bars",
         "cooldown", "consecutive_losses", "trailing_sl",
         "status", "note",
+        # Agent 元策略附加字段
+        "agent_active_strategy", "agent_reasoning",
+        "agent_hold_bars_remaining", "agent_period_pnl_pct",
+        "agent_period_trades", "agent_pending_switch",
     ]
 
     def insert_decision(self, record: dict) -> int:
@@ -1383,6 +1409,18 @@ class BinanceFuturesClient:
             params["symbol"] = symbol.upper()
         return self.client.sign_request("GET", "/fapi/v1/algoOrder/openOrders", params)
 
+    def get_funding_rate(self, symbol: str) -> dict:
+        """获取指定交易对的当前资金费率（通过 premiumIndex）。"""
+        data = self.client.mark_price(symbol=symbol.upper())
+        return {
+            "symbol": data.get("symbol", symbol.upper()),
+            "funding_rate": float(data.get("lastFundingRate", 0.0)),
+            "mark_price": float(data.get("markPrice", 0.0)),
+            "index_price": float(data.get("indexPrice", 0.0)),
+            "next_funding_time": data.get("nextFundingTime", 0),
+            "time": data.get("time", 0),
+        }
+
 
 # ===========================================================================
 # FastAPI application factory
@@ -1905,6 +1943,19 @@ def create_app(
         if affected == 0:
             raise HTTPException(status_code=404, detail=f"交易记录 {trade_id} 不存在")
         return {"message": f"交易记录 {trade_id} 已更新", "updated_fields": list(updates.keys())}
+
+    # =======================================================================
+    # Funding Rate
+    # =======================================================================
+
+    @app.get("/api/funding_rate/{symbol}", tags=["Market"])
+    async def get_funding_rate(symbol: str):
+        """获取指定交易对的当前资金费率。"""
+        fc = _require_futures()
+        try:
+            return fc.get_funding_rate(symbol)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"获取资金费率失败: {e}")
 
     # =======================================================================
     # Strategy Decisions

@@ -260,7 +260,29 @@ tailwind.config = {
     </div>
   </div>
 
-  <!-- Row 6: Strategy Decisions (Live) -->
+  <!-- Row 6: Agent Strategy Panel (auto-hidden when not agent_futures) -->
+  <div id="agentPanel" class="card fade-in" style="display:none;">
+    <div class="p-4">
+      <div class="text-sm font-semibold flex items-center gap-2 mb-3">
+        <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" class="text-violet-400"><path d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"/></svg>
+        Agent 策略调度
+        <span id="agentSubStrategy" class="text-xs bg-violet-500/15 text-violet-400 px-2 py-0.5 rounded-full mono">--</span>
+      </div>
+      <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mb-3">
+        <div class="bg-surface-200/50 rounded-lg p-3"><div class="text-[0.65rem] text-slate-400 mb-1">当前子策略</div><div id="agentActive" class="mono text-sm font-semibold text-white">--</div></div>
+        <div class="bg-surface-200/50 rounded-lg p-3"><div class="text-[0.65rem] text-slate-400 mb-1">剩余 Bar</div><div id="agentHoldBars" class="mono text-sm font-semibold text-cyan-400">--</div></div>
+        <div class="bg-surface-200/50 rounded-lg p-3"><div class="text-[0.65rem] text-slate-400 mb-1">周期 PnL</div><div id="agentPeriodPnl" class="mono text-sm font-semibold">--</div></div>
+        <div class="bg-surface-200/50 rounded-lg p-3"><div class="text-[0.65rem] text-slate-400 mb-1">周期交易</div><div id="agentPeriodTrades" class="mono text-sm font-semibold text-white">--</div></div>
+        <div class="bg-surface-200/50 rounded-lg p-3"><div class="text-[0.65rem] text-slate-400 mb-1">待切换</div><div id="agentPending" class="mono text-sm font-semibold">--</div></div>
+        <div class="bg-surface-200/50 rounded-lg p-3"><div class="text-[0.65rem] text-slate-400 mb-1">策略</div><div id="agentStrategyLabel" class="mono text-sm font-semibold text-violet-400">agent_futures</div></div>
+      </div>
+      <div id="agentReasoning" class="text-xs text-slate-300 bg-surface-200/50 rounded-lg p-3" style="display:none;">
+        <span class="text-violet-400 font-semibold mr-1">LLM 选择理由:</span><span id="agentReasoningText"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Row 7: Strategy Decisions (Live) -->
   <div class="card fade-in">
     <div class="p-4 pb-2 flex items-center justify-between">
       <div class="text-sm font-semibold flex items-center gap-2">
@@ -273,10 +295,10 @@ tailwind.config = {
     <div class="overflow-x-auto scrollbar-thin" style="max-height:350px; overflow-y:auto;">
       <table>
         <thead>
-          <tr><th>Time</th><th>Signal</th><th>Price</th><th>Position</th><th>Equity</th><th>ATR</th><th>Lev</th><th>Score</th><th>Hold Bars</th><th>Cooldown</th><th>Losses</th><th>Status</th><th>Note</th></tr>
+          <tr><th>Time</th><th>Sub-Strategy</th><th>Signal</th><th>Price</th><th>Position</th><th>Equity</th><th>ATR</th><th>Lev</th><th>Score</th><th>Hold</th><th>CD</th><th>Losses</th><th>Status</th><th>Note</th></tr>
         </thead>
         <tbody id="decisionsBody">
-          <tr><td colspan="13" class="text-center text-xs text-slate-500 py-8">Loading...</td></tr>
+          <tr><td colspan="14" class="text-center text-xs text-slate-500 py-8">Loading...</td></tr>
         </tbody>
       </table>
     </div>
@@ -662,7 +684,7 @@ async function refreshTradeHistory() {
   } catch(e) { console.error('refreshTradeHistory', e); }
 }
 
-// Strategy Decisions
+// Strategy Decisions + Agent Panel
 async function refreshDecisions() {
   try {
     const res = await fetch(`${API_BASE}/api/decisions?symbol=${currentSymbol}&limit=30`);
@@ -671,14 +693,45 @@ async function refreshDecisions() {
     const body = document.getElementById('decisionsBody');
     document.getElementById('decisionCountBadge').textContent = decisions.length;
 
+    // ── Agent Panel: populate from latest decision with agent data ──
+    const agentPanel = document.getElementById('agentPanel');
+    const latestAgent = decisions.find(d => d.agent_active_strategy);
+    if (latestAgent) {
+      agentPanel.style.display = '';
+      const sub = latestAgent.agent_active_strategy || '--';
+      document.getElementById('agentSubStrategy').textContent = sub;
+      document.getElementById('agentActive').textContent = sub;
+      document.getElementById('agentHoldBars').textContent = latestAgent.agent_hold_bars_remaining ?? '--';
+      const pnl = latestAgent.agent_period_pnl_pct || 0;
+      const pnlEl = document.getElementById('agentPeriodPnl');
+      pnlEl.textContent = (pnl >= 0 ? '+' : '') + pnl.toFixed(2) + '%';
+      pnlEl.className = 'mono text-sm font-semibold ' + (pnl >= 0 ? 'text-emerald-400' : 'text-red-400');
+      document.getElementById('agentPeriodTrades').textContent = latestAgent.agent_period_trades ?? 0;
+      const pending = latestAgent.agent_pending_switch;
+      const pendEl = document.getElementById('agentPending');
+      pendEl.textContent = pending ? '是' : '否';
+      pendEl.className = 'mono text-sm font-semibold ' + (pending ? 'text-amber-400' : 'text-emerald-400');
+      const reasoning = latestAgent.agent_reasoning || '';
+      const reasonDiv = document.getElementById('agentReasoning');
+      if (reasoning) {
+        reasonDiv.style.display = '';
+        document.getElementById('agentReasoningText').textContent = reasoning;
+      } else {
+        reasonDiv.style.display = 'none';
+      }
+    } else {
+      agentPanel.style.display = 'none';
+    }
+
+    // ── Decisions table ──
     if (decisions.length > 0) {
       const latest = decisions[0];
       const secAgo = Math.round((Date.now() - new Date(latest.timestamp + 'Z').getTime()) / 1000);
-      document.getElementById('decisionRunning').textContent = secAgo < 120 ? `(last: ${secAgo}s ago)` : `(last: ${latest.timestamp.slice(11)})`;
+      document.getElementById('decisionRunning').textContent = secAgo < 120 ? '(last: ' + secAgo + 's ago)' : '(last: ' + (latest.timestamp || '').slice(11) + ')';
     }
 
     if (!decisions || decisions.length === 0) {
-      body.innerHTML = '<tr><td colspan="13" class="text-center text-xs text-slate-500 py-6">No decisions yet — strategy may not be running</td></tr>';
+      body.innerHTML = '<tr><td colspan="14" class="text-center text-xs text-slate-500 py-6">No decisions yet — strategy may not be running</td></tr>';
       return;
     }
 
@@ -687,21 +740,24 @@ async function refreshDecisions() {
       const sigColor = sig === 'BUY' ? 'long-chip' : sig === 'SELL' ? 'short-chip' : sig === 'CLOSE' ? 'bg-amber-500/15 text-amber-400' : 'bg-white/5 text-slate-400';
       const pos = d.current_pos || 0;
       const posColor = pos > 0 ? 'text-emerald-400' : pos < 0 ? 'text-red-400' : 'text-slate-500';
-      return `<tr>
-        <td class="mono text-xs text-slate-400">${(d.timestamp || '').slice(11)}</td>
-        <td><span class="symbol-chip ${sigColor}" style="font-size:0.7rem">${sig}</span></td>
-        <td class="mono text-xs">${formatNum(d.price || 0)}</td>
-        <td class="mono text-xs ${posColor}">${pos}</td>
-        <td class="mono text-xs">${formatNum(d.equity || 0)}</td>
-        <td class="mono text-xs">${d.atr ? d.atr.toFixed(2) : '--'}</td>
-        <td class="mono text-xs">${d.leverage || 1}x</td>
-        <td class="mono text-xs">${d.score || 0}</td>
-        <td class="mono text-xs">${d.hold_bars || 0}</td>
-        <td class="mono text-xs ${d.cooldown > 0 ? 'text-amber-400' : 'text-slate-500'}">${d.cooldown || 0}</td>
-        <td class="mono text-xs ${d.consecutive_losses > 0 ? 'text-red-400' : 'text-slate-500'}">${d.consecutive_losses || 0}</td>
-        <td class="text-xs"><span class="px-1.5 py-0.5 rounded text-[0.65rem] ${d.status === 'ORDERED' ? 'bg-emerald-500/15 text-emerald-400' : d.status === 'DRY_RUN' ? 'bg-blue-500/15 text-blue-400' : d.status === 'HOLD' ? 'bg-white/5 text-slate-400' : d.status === 'SKIP' ? 'bg-amber-500/15 text-amber-400' : 'bg-white/5 text-slate-400'}">${d.status || '--'}</span></td>
-        <td class="text-xs text-slate-500 max-w-[150px] truncate" title="${(d.note || '').replace(/"/g, '&quot;')}">${d.note || ''}</td>
-      </tr>`;
+      const sub = d.agent_active_strategy;
+      const subHtml = sub ? '<span class="px-1.5 py-0.5 rounded text-[0.65rem] bg-violet-500/15 text-violet-400">' + sub + '</span>' : '<span class="text-slate-500">--</span>';
+      return '<tr>' +
+        '<td class="mono text-xs text-slate-400">' + (d.timestamp || '').slice(11) + '</td>' +
+        '<td class="text-xs">' + subHtml + '</td>' +
+        '<td><span class="symbol-chip ' + sigColor + '" style="font-size:0.7rem">' + sig + '</span></td>' +
+        '<td class="mono text-xs">' + formatNum(d.price || 0) + '</td>' +
+        '<td class="mono text-xs ' + posColor + '">' + pos + '</td>' +
+        '<td class="mono text-xs">' + formatNum(d.equity || 0) + '</td>' +
+        '<td class="mono text-xs">' + (d.atr ? d.atr.toFixed(2) : '--') + '</td>' +
+        '<td class="mono text-xs">' + (d.leverage || 1) + 'x</td>' +
+        '<td class="mono text-xs">' + (d.score || 0) + '</td>' +
+        '<td class="mono text-xs">' + (d.hold_bars || 0) + '</td>' +
+        '<td class="mono text-xs ' + (d.cooldown > 0 ? 'text-amber-400' : 'text-slate-500') + '">' + (d.cooldown || 0) + '</td>' +
+        '<td class="mono text-xs ' + (d.consecutive_losses > 0 ? 'text-red-400' : 'text-slate-500') + '">' + (d.consecutive_losses || 0) + '</td>' +
+        '<td class="text-xs"><span class="px-1.5 py-0.5 rounded text-[0.65rem] ' + (d.status === 'ORDERED' ? 'bg-emerald-500/15 text-emerald-400' : d.status === 'DRY_RUN' ? 'bg-blue-500/15 text-blue-400' : d.status === 'HOLD' ? 'bg-white/5 text-slate-400' : d.status === 'SKIP' ? 'bg-amber-500/15 text-amber-400' : 'bg-white/5 text-slate-400') + '">' + (d.status || '--') + '</span></td>' +
+        '<td class="text-xs text-slate-500 max-w-[150px] truncate" title="' + ((d.note || '').replace(/"/g, '&amp;quot;')) + '">' + (d.note || '') + '</td>' +
+      '</tr>';
     }).join('');
   } catch(e) { console.error('refreshDecisions', e); }
 }

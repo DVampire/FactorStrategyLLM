@@ -245,7 +245,7 @@ class AgentFuturesStrategy(Strategy):
         description="策略描述",
     )
     factor_names: List[str] = Field(
-        default_factory=list,
+        default=[],
         description="所有子策略因子的并集（__init__ 中动态计算）",
     )
 
@@ -264,7 +264,15 @@ class AgentFuturesStrategy(Strategy):
 
     # ── 子策略配置 ────────────────────────────────────────────
     enabled_strategies: List[str] = Field(
-        default_factory=lambda: list(_STRATEGY_REGISTRY.keys()),
+        default=[
+            "adaptive_trend_fusion",
+            "mean_reversion",
+            "funding_rate_arbitrage",
+            "momentum_breakout",
+            "volatility_grid",
+            "multi_timeframe_confluence",
+            "liquidation_cascade",
+        ],
         description="启用的子策略名称列表（默认全部 7 个）",
     )
 

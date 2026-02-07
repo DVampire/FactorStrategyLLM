@@ -39,6 +39,7 @@ import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any
+from argparse import Namespace
 
 # Get project root from environment variable or fallback to relative path
 ROOT_PATH = os.environ.get(
@@ -204,17 +205,24 @@ class _StrategyRunner:
         from src.factor import factor_manager
         from src.strategy import strategy_manager
         from src.model import model_manager
+        from src.logger import logger
+        
+        # 1. 初始化 logger
+        log_path = os.path.join(ROOT_PATH, "livetrading/strategy.log")
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        config = Namespace(log_path=log_path)
+        logger.initialize(config=config)
 
-        # 1. 初始化 model manager
+        # 2. 初始化 model manager
         await model_manager.initialize()
 
-        # 2. 初始化factor manager
+        # 3. 初始化factor manager
         await factor_manager.initialize(factor_names=AVAILABLE_FACTOR_NAMES)
 
-        # 3. 初始化 strategy_manager
+        # 4. 初始化 strategy_manager
         await strategy_manager.initialize(strategy_names=[self.strategy_name])
 
-        # 4. 获取策略实例
+        # 5. 获取策略实例
         strategy = await strategy_manager.get(self.strategy_name)
         if strategy is None:
             raise ValueError(
@@ -401,6 +409,15 @@ class _StrategyRunner:
                 entry["leverage"] = leverage
                 entry["risk"] = result.get("risk", {})
 
+                # Agent 元策略额外信息（仅 agent_futures 有此字段）
+                agent_meta = result.get("agent_meta")
+                if agent_meta:
+                    entry["agent_meta"] = agent_meta
+                    # 覆盖 strategy 字段为实际运行的子策略，便于日志区分
+                    active_sub = agent_meta.get("active_strategy")
+                    if active_sub:
+                        entry["strategy"] = f"agent→{active_sub}"
+
                 # ── 6. 提交订单 ──────────────────────────────────
                 if order and signal != "HOLD":
                     if self.dry_run:
@@ -514,6 +531,15 @@ class _StrategyRunner:
                     "status": entry.get("status", ""),
                     "note": str(entry.get("note", ""))[:200],
                 }
+                # Agent 元策略附加字段（其他策略无此字段，API 端忽略即可）
+                agent_entry = entry.get("agent_meta")
+                if agent_entry:
+                    decision_record["agent_active_strategy"] = agent_entry.get("active_strategy")
+                    decision_record["agent_reasoning"] = str(agent_entry.get("last_reasoning", ""))
+                    decision_record["agent_hold_bars_remaining"] = agent_entry.get("hold_bars_remaining", 0)
+                    decision_record["agent_period_pnl_pct"] = agent_entry.get("period_pnl_pct", 0)
+                    decision_record["agent_period_trades"] = agent_entry.get("period_trade_count", 0)
+                    decision_record["agent_pending_switch"] = agent_entry.get("pending_switch", False)
                 requests.post(
                     f"{self.api_url}/api/decisions",
                     json=decision_record,
@@ -537,7 +563,7 @@ class _StrategyRunner:
 
     def get_status(self) -> dict:
         """返回当前策略状态摘要。"""
-        return {
+        status = {
             "running": self.is_running,
             "strategy": self.strategy_name,
             "symbol": self.symbol,
@@ -551,6 +577,10 @@ class _StrategyRunner:
             "last_risk": self._last_result.get("risk") if self._last_result else None,
             "recent_log": self._log[-10:] if self._log else [],
         }
+        # Agent 元策略信息（仅 agent_futures 有）
+        if self._last_result and self._last_result.get("agent_meta"):
+            status["agent_meta"] = self._last_result["agent_meta"]
+        return status
 
     def format_status_message(self) -> str:
         """生成格式化的状态信息文本。"""
@@ -578,6 +608,57 @@ class _StrategyRunner:
                 f"连续亏损={risk.get('consecutive_losses', 0)} | "
                 f"暂停={risk.get('loss_pause_bars', 0)}"
             )
+
+        # ── Agent 元策略调度面板（仅 agent_futures 有）─────────
+        agent = status.get("agent_meta")
+        if agent:
+            active_sub = agent.get("active_strategy", "N/A")
+            hold_remain = agent.get("hold_bars_remaining", 0)
+            period_pnl_pct = agent.get("period_pnl_pct", 0)
+            period_bars = agent.get("period_bars_run", 0)
+            period_trades = agent.get("period_trade_count", 0)
+            reasoning = agent.get("last_reasoning", "")
+            pending = agent.get("pending_switch", False)
+
+            lines.append("")
+            lines.append("### Agent 策略调度")
+            lines.append(
+                f"**当前子策略**: {active_sub} | "
+                f"**剩余 bar**: {hold_remain} | "
+                f"**周期 PnL**: {period_pnl_pct:+.2f}%"
+            )
+            lines.append(
+                f"**周期运行**: {period_bars} bar | "
+                f"**交易次数**: {period_trades} | "
+                f"**待切换**: {'是' if pending else '否'}"
+            )
+            if reasoning:
+                lines.append(f"**选择理由**: {reasoning[:120]}")
+
+            # 上一周期总结
+            last_summary = agent.get("last_period_summary")
+            if last_summary:
+                ls_name = last_summary.get("strategy", "?")
+                ls_outcome = last_summary.get("outcome", "?")
+                ls_pnl = last_summary.get("pnl_pct", 0)
+                ls_trades = last_summary.get("trade_count", 0)
+                ls_reason = last_summary.get("stop_reason", "")
+                summary_line = f"**上周期**: {ls_name} → {ls_outcome} (PnL={ls_pnl:+.2f}%, {ls_trades}笔)"
+                if ls_reason:
+                    summary_line += f" | {ls_reason[:60]}"
+                lines.append(summary_line)
+
+            # 切换历史
+            history = agent.get("switch_history", [])
+            if history:
+                lines.append("")
+                lines.append("**近期切换记录**:")
+                for h in history[-3:]:
+                    h_from = h.get("from", "N/A") or "冷启动"
+                    h_to = h.get("to", "?")
+                    h_reason = h.get("reasoning", "")[:60]
+                    h_bars = h.get("hold_bars", 0)
+                    lines.append(f"- {h_from} → {h_to} ({h_bars}bar) — {h_reason}")
 
         # Recent log
         recent = status.get("recent_log", [])
