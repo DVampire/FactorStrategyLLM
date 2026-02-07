@@ -64,7 +64,7 @@ from langflow.schema.message import Message
 
 
 # ---------------------------------------------------------------------------
-# 可用策略列表（与 src/strategy/futures/ 中的 name 字段一致）
+# 可用因子列表
 # ---------------------------------------------------------------------------
 AVAILABLE_FACTOR_NAMES = [
     'adx',
@@ -109,6 +109,9 @@ AVAILABLE_FACTOR_NAMES = [
     'wvma',
     'zscore_price'
 ]
+# ---------------------------------------------------------------------------
+# 可用策略列表（与 src/strategy/futures/ 中的 name 字段一致）
+# ---------------------------------------------------------------------------
 AVAILABLE_STRATEGIES = [
     "adaptive_trend_fusion",
     "mean_reversion",
