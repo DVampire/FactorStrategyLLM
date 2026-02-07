@@ -26,6 +26,7 @@ Live Trading Strategy Component for Langflow
   - volatility_grid: 波动率网格
   - multi_timeframe_confluence: 多时间框架共振
   - liquidation_cascade: 清算猎杀
+  - agent_futures: LLM Agent 元策略（需要 funding_rate + LLM API Key）
 """
 
 import os
@@ -120,11 +121,13 @@ AVAILABLE_STRATEGIES = [
     "volatility_grid",
     "multi_timeframe_confluence",
     "liquidation_cascade",
+    "agent_futures",
 ]
 
 # 需要 funding_rate 入参的策略
 _FUNDING_RATE_STRATEGIES = {
     "funding_rate_arbitrage",
+    "agent_futures", 
 }
 
 
@@ -200,14 +203,18 @@ class _StrategyRunner:
         """
         from src.factor import factor_manager
         from src.strategy import strategy_manager
-        
-        # 1. 初始化factor manager
+        from src.model import model_manager
+
+        # 1. 初始化 model manager
+        await model_manager.initialize()
+
+        # 2. 初始化factor manager
         await factor_manager.initialize(factor_names=AVAILABLE_FACTOR_NAMES)
 
-        # 2. 初始化 strategy_manager
+        # 3. 初始化 strategy_manager
         await strategy_manager.initialize(strategy_names=[self.strategy_name])
 
-        # 3. 获取策略实例
+        # 4. 获取策略实例
         strategy = await strategy_manager.get(self.strategy_name)
         if strategy is None:
             raise ValueError(

@@ -15,6 +15,7 @@ execute real trades, unlike the backtesting strategies in single_trading/.
   │ VolatilityGrid (波动率网格)     │ 平衡     │ 2-3x     │ 震荡/弱趋势 (ADX<25) │
   │ MultiTimeframeConfluence (多TF) │ 平衡     │ 5-7x     │ 多TF方向一致         │
   │ LiquidationCascade (清算猎杀)   │ 适度激进 │ 5-8x     │ 成交量爆发+价格加速  │
+  │ AgentFutures (LLM Agent)        │ 自适应   │ 动态     │ LLM 智能调度上述策略 │
   └─────────────────────────────────┴──────────┴──────────┴──────────────────────┘
 
 组合建议:
@@ -31,6 +32,7 @@ from src.strategy.futures.momentum_breakout import MomentumBreakoutStrategy
 from src.strategy.futures.volatility_grid import VolatilityGridStrategy
 from src.strategy.futures.multi_timeframe_confluence import MultiTimeframeConfluenceStrategy
 from src.strategy.futures.liquidation_cascade import LiquidationCascadeStrategy
+from src.strategy.futures.agent_futures import AgentFuturesStrategy
 
 __all__ = [
     "AdaptiveTrendFusionStrategy",
@@ -40,4 +42,5 @@ __all__ = [
     "VolatilityGridStrategy",
     "MultiTimeframeConfluenceStrategy",
     "LiquidationCascadeStrategy",
+    "AgentFuturesStrategy",
 ]
