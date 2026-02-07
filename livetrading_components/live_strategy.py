@@ -2,7 +2,7 @@
 Live Trading Strategy Component for Langflow
 
 持续后台循环组件：从 Live Data 的 API 获取实时 OHLCV 数据，
-运行 AdaptiveTrendFusionStrategy 策略，根据信号自动提交订单。
+通过 strategy_manager 按名称获取策略并执行，根据信号自动提交订单。
 
 工作流:
   Live Data → [api_url] → Live Trading Strategy → [strategy_status] → Chat Output
@@ -11,11 +11,21 @@ Live Trading Strategy Component for Langflow
   1. GET /api/ohlcv/{symbol}?window={ohlcv_window} → DataFrame
   2. GET /api/account/positions → current_pos
   3. GET /api/account/balance → equity
-  4. result = strategy(df, current_pos, equity)
-  5. 如果有订单且非 dry_run → POST /api/order/tpsl
-  6. 追踪止损更新 → POST /api/order/tpsl
-  7. 记录日志，更新状态
-  8. 等待 interval_seconds 后重复
+  4. (funding_rate_arbitrage) GET /api/funding_rate/{symbol} → funding_rate
+  5. result = strategy(df, current_pos, equity, [funding_rate])
+  6. 如果有订单且非 dry_run → POST /api/order/tpsl
+  7. 追踪止损更新 → POST /api/order/tpsl
+  8. 记录日志，更新状态
+  9. 等待 interval_seconds 后重复
+
+支持的策略（通过 strategy_name 参数选择）:
+  - adaptive_trend_fusion: 保守趋势跟踪
+  - mean_reversion: 均值回归
+  - funding_rate_arbitrage: 资金费率套利（需要 funding_rate 入参）
+  - momentum_breakout: 动量突破
+  - volatility_grid: 波动率网格
+  - multi_timeframe_confluence: 多时间框架共振
+  - liquidation_cascade: 清算猎杀
 """
 
 import os
@@ -46,10 +56,73 @@ from langflow.io import (
     IntInput,
     FloatInput,
     BoolInput,
+    DropdownInput,
     Output,
 )
 from langflow.schema import Data
 from langflow.schema.message import Message
+
+
+# ---------------------------------------------------------------------------
+# 可用策略列表（与 src/strategy/futures/ 中的 name 字段一致）
+# ---------------------------------------------------------------------------
+AVAILABLE_FACTOR_NAMES = [
+    'adx',
+    'atr',
+    'bb_width',
+    'bb',
+    'beta',
+    'cci',
+    'cnt',
+    'cord',
+    'corr',
+    'ema',
+    'imax',
+    'imin',
+    'imxd',
+    'kdj',
+    'klen',
+    'klow',
+    'kmid',
+    'kup',
+    'ksft',
+    'logvol',
+    'ma',
+    'macd',
+    'max',
+    'mfi',
+    'min',
+    'obv',
+    'qtld',
+    'qtlu',
+    'rank',
+    'roc',
+    'rsi',
+    'rsv',
+    'sma',
+    'std',
+    'sum',
+    'vsum',
+    'vma',
+    'vstd',
+    'vwap',
+    'wvma',
+    'zscore_price'
+]
+AVAILABLE_STRATEGIES = [
+    "adaptive_trend_fusion",
+    "mean_reversion",
+    "funding_rate_arbitrage",
+    "momentum_breakout",
+    "volatility_grid",
+    "multi_timeframe_confluence",
+    "liquidation_cascade",
+]
+
+# 需要 funding_rate 入参的策略
+_FUNDING_RATE_STRATEGIES = {
+    "funding_rate_arbitrage",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +135,7 @@ class _StrategyRunner:
     def __init__(
         self,
         api_url: str,
+        strategy_name: str,
         symbol: str,
         interval_seconds: int,
         ohlcv_window: int,
@@ -70,6 +144,7 @@ class _StrategyRunner:
         max_log_entries: int = 50,
     ):
         self.api_url = api_url.rstrip("/")
+        self.strategy_name = strategy_name
         self.symbol = symbol.upper()
         self.interval_seconds = interval_seconds
         self.ohlcv_window = ohlcv_window
@@ -80,6 +155,7 @@ class _StrategyRunner:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._strategy = None
+        self._managers_initialized = False
         self._log: List[Dict[str, Any]] = []
         self._last_result: Optional[Dict[str, Any]] = None
         self._total_decisions = 0
@@ -96,7 +172,7 @@ class _StrategyRunner:
         self._thread = threading.Thread(
             target=self._run_loop,
             daemon=True,
-            name=f"strategy-{self.symbol}",
+            name=f"strategy-{self.strategy_name}-{self.symbol}",
         )
         self._thread.start()
 
@@ -109,24 +185,114 @@ class _StrategyRunner:
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    # ------------------------------------------------------------------
+    # Manager 初始化
+    # ------------------------------------------------------------------
+
+    async def _init_managers(self):
+        """初始化 factor_manager 和 strategy_manager。
+
+        参考 examples/run_strategy_backtest.py 的初始化流程，
+        但只初始化当前策略所需的因子和策略。
+        """
+        from src.factor import factor_manager
+        from src.strategy import strategy_manager
+        
+        # 1. 初始化factor manager
+        await factor_manager.initialize(factor_names=AVAILABLE_FACTOR_NAMES)
+
+        # 2. 初始化 strategy_manager
+        await strategy_manager.initialize(strategy_names=[self.strategy_name])
+
+        # 3. 获取策略实例
+        strategy = await strategy_manager.get(self.strategy_name)
+        if strategy is None:
+            raise ValueError(
+                f"策略 '{self.strategy_name}' 未找到。"
+                f"可用策略: {await strategy_manager.list()}"
+            )
+
+        self._strategy = strategy
+        self._managers_initialized = True
+
+    # ------------------------------------------------------------------
+    # 资金费率获取
+    # ------------------------------------------------------------------
+
+    def _fetch_funding_rate(self, requests_mod) -> float:
+        """从 API 获取当前资金费率。
+
+        尝试顺序:
+          1. {api_url}/api/funding_rate/{symbol}
+          2. Binance fapi premiumIndex（公开接口）
+          3. 返回 0.0
+        """
+        # 尝试从 live data API 获取
+        try:
+            resp = requests_mod.get(
+                f"{self.api_url}/api/funding_rate/{self.symbol}",
+                timeout=5,
+            )
+            if resp.ok:
+                data = resp.json()
+                rate = data.get("funding_rate") or data.get("lastFundingRate") or data.get("rate")
+                if rate is not None:
+                    return float(rate)
+        except Exception:
+            pass
+
+        # 回退: 直接从 Binance 获取
+        try:
+            resp = requests_mod.get(
+                "https://fapi.binance.com/fapi/v1/premiumIndex",
+                params={"symbol": self.symbol},
+                timeout=5,
+            )
+            if resp.ok:
+                data = resp.json()
+                return float(data.get("lastFundingRate", 0.0))
+        except Exception:
+            pass
+
+        return 0.0
+
+    # ------------------------------------------------------------------
+    # 主循环
+    # ------------------------------------------------------------------
+
     def _run_loop(self):
-        """主循环：获取数据 → 执行策略 → 提交订单。"""
+        """主循环：初始化 manager → 获取数据 → 执行策略 → 提交订单。"""
         import requests
         import pandas as pd
 
-        # 延迟导入策略（避免启动时路径问题）
-        from src.strategy.futures.adaptive_trend_fusion import AdaptiveTrendFusionStrategy
-
-        if self._strategy is None:
-            self._strategy = AdaptiveTrendFusionStrategy(symbol=self.symbol)
-
         loop = asyncio.new_event_loop()
+
+        # ── 延迟初始化 manager（只执行一次）─────────────────────
+        if not self._managers_initialized:
+            try:
+                loop.run_until_complete(self._init_managers())
+            except Exception as e:
+                entry = {
+                    "timestamp": datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                    "symbol": self.symbol,
+                    "status": "INIT_ERROR",
+                    "note": f"Manager 初始化失败: {e}",
+                }
+                self._append_log(entry)
+                self._errors += 1
+                traceback.print_exc()
+                self._running = False
+                loop.close()
+                return
+
+        needs_funding_rate = self.strategy_name in _FUNDING_RATE_STRATEGIES
 
         while not self._stop_event.is_set():
             tick_start = time.time()
             entry: Dict[str, Any] = {
                 "timestamp": datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                 "symbol": self.symbol,
+                "strategy": self.strategy_name,
             }
 
             try:
@@ -193,9 +359,21 @@ class _StrategyRunner:
                     self._stop_event.wait(self.interval_seconds)
                     continue
 
-                # ── 4. 执行策略 ──────────────────────────────────
+                # ── 4. 构建策略调用参数 ──────────────────────────
+                call_kwargs: Dict[str, Any] = {
+                    "current_pos": current_pos,
+                    "equity": equity,
+                }
+
+                # 资金费率策略需要额外的 funding_rate 参数
+                if needs_funding_rate:
+                    funding_rate = self._fetch_funding_rate(requests)
+                    call_kwargs["funding_rate"] = funding_rate
+                    entry["funding_rate"] = funding_rate
+
+                # ── 5. 执行策略 ──────────────────────────────────
                 result = loop.run_until_complete(
-                    self._strategy(df, current_pos=current_pos, equity=equity)
+                    self._strategy(df, **call_kwargs)
                 )
                 self._last_result = result
                 self._total_decisions += 1
@@ -213,7 +391,7 @@ class _StrategyRunner:
                 entry["leverage"] = leverage
                 entry["risk"] = result.get("risk", {})
 
-                # ── 5. 提交订单 ──────────────────────────────────
+                # ── 6. 提交订单 ──────────────────────────────────
                 if order and signal != "HOLD":
                     if self.dry_run:
                         entry["status"] = "DRY_RUN"
@@ -237,7 +415,7 @@ class _StrategyRunner:
                                 f"{self.api_url}/api/order/tpsl",
                                 json=order,
                                 params={
-                                    "strategy_name": "AdaptiveTrendFusion",
+                                    "strategy_name": self.strategy_name,
                                     "signal": signal,
                                     "atr": atr,
                                     "position_before": current_pos,
@@ -260,7 +438,7 @@ class _StrategyRunner:
                 else:
                     entry["status"] = "HOLD"
 
-                # ── 6. 追踪止损更新 ──────────────────────────────
+                # ── 7. 追踪止损更新 ──────────────────────────────
                 trailing = result.get("trailing_stop", {})
                 if (
                     trailing.get("should_update")
@@ -285,7 +463,7 @@ class _StrategyRunner:
                             f"{self.api_url}/api/order/tpsl",
                             json=ts_order,
                             params={
-                                "strategy_name": "AdaptiveTrendFusion",
+                                "strategy_name": self.strategy_name,
                                 "signal": "TRAILING_STOP_UPDATE",
                             },
                             timeout=10,
@@ -305,12 +483,13 @@ class _StrategyRunner:
             entry["elapsed_ms"] = round(elapsed * 1000, 1)
             self._append_log(entry)
 
-            # ── 7. 上报决策记录到 API ─────────────────────────
+            # ── 8. 上报决策记录到 API ─────────────────────────
             try:
                 risk = entry.get("risk", {})
                 decision_record = {
                     "timestamp": entry.get("timestamp", ""),
                     "symbol": self.symbol,
+                    "strategy": self.strategy_name,
                     "signal": entry.get("signal", entry.get("status", "UNKNOWN")),
                     "price": entry.get("price", 0),
                     "current_pos": entry.get("current_pos", 0),
@@ -350,6 +529,7 @@ class _StrategyRunner:
         """返回当前策略状态摘要。"""
         return {
             "running": self.is_running,
+            "strategy": self.strategy_name,
             "symbol": self.symbol,
             "dry_run": self.dry_run,
             "interval_seconds": self.interval_seconds,
@@ -366,7 +546,7 @@ class _StrategyRunner:
         """生成格式化的状态信息文本。"""
         status = self.get_status()
         lines = [
-            f"## Live Trading Strategy — {self.symbol}",
+            f"## Live Trading — {self.strategy_name} @ {self.symbol}",
             f"**状态**: {'运行中' if status['running'] else '已停止'} | "
             f"**模式**: {'模拟' if self.dry_run else '实盘'} | "
             f"**间隔**: {self.interval_seconds}s",
@@ -394,16 +574,17 @@ class _StrategyRunner:
         if recent:
             lines.append("")
             lines.append("### 最近决策记录")
-            lines.append("| 时间 | 信号 | 价格 | 仓位 | 状态 | 备注 |")
-            lines.append("|------|------|------|------|------|------|")
+            lines.append("| 时间 | 策略 | 信号 | 价格 | 仓位 | 状态 | 备注 |")
+            lines.append("|------|------|------|------|------|------|------|")
             for entry in reversed(recent[-10:]):
                 ts = entry.get("timestamp", "")[-8:]  # HH:MM:SS
+                strat = entry.get("strategy", "-")
                 sig = entry.get("signal", "-")
                 price = f"{entry.get('price', 0):.2f}" if entry.get("price") else "-"
                 pos = f"{entry.get('current_pos', 0)}"
                 st = entry.get("status", "-")
                 note = entry.get("note", "")[:30]
-                lines.append(f"| {ts} | {sig} | {price} | {pos} | {st} | {note} |")
+                lines.append(f"| {ts} | {strat} | {sig} | {price} | {pos} | {st} | {note} |")
 
         return "\n".join(lines)
 
@@ -416,14 +597,14 @@ class LiveTradingStrategyComponent(Component):
     """
     Live Trading Strategy Component
 
-    持续后台运行 AdaptiveTrendFusionStrategy 策略：
+    从 strategy_manager 按名称获取策略并持续后台运行：
     从 API 获取实时数据 → 生成交易信号 → 自动提交订单。
 
     连接 Live Data 的 API URL 输出即可启动。
     """
 
     display_name = "Live Trading Strategy"
-    description = "持续运行交易策略：自动获取数据、生成信号、提交订单"
+    description = "持续运行交易策略：自动获取数据、生成信号、提交订单（支持所有 futures 策略）"
     icon = "trending-up"
     name = "LiveTradingStrategy"
 
@@ -440,6 +621,13 @@ class LiveTradingStrategyComponent(Component):
             display_name="API URL",
             info="手动输入 API 地址（未连接 Live Data 时使用），如 http://localhost:8000",
             value="",
+        ),
+        DropdownInput(
+            name="strategy_name",
+            display_name="Strategy",
+            info="选择交易策略",
+            options=AVAILABLE_STRATEGIES,
+            value="adaptive_trend_fusion",
         ),
         SecretStrInput(
             name="openrouter_api_key",
@@ -513,11 +701,17 @@ class LiveTradingStrategyComponent(Component):
         if not api_url:
             raise ValueError("未提供 API URL。请连接 Live Data 组件或手动输入 API 地址。")
 
+        strategy_name = getattr(self, "strategy_name", "adaptive_trend_fusion")
+        if strategy_name not in AVAILABLE_STRATEGIES:
+            raise ValueError(
+                f"未知策略 '{strategy_name}'。可用策略: {AVAILABLE_STRATEGIES}"
+            )
+
         # 如果用户填写了 OpenRouter API Key，注入到环境变量
         if hasattr(self, "openrouter_api_key") and self.openrouter_api_key and self.openrouter_api_key.strip():
             os.environ["OPENROUTER_API_KEY"] = self.openrouter_api_key.strip()
 
-        key = f"{self.symbol.upper()}_{api_url}"
+        key = f"{strategy_name}_{self.symbol.upper()}_{api_url}"
 
         # Check if runner exists and is still alive
         if key in LiveTradingStrategyComponent._runners:
@@ -529,6 +723,7 @@ class LiveTradingStrategyComponent(Component):
 
         runner = _StrategyRunner(
             api_url=api_url,
+            strategy_name=strategy_name,
             symbol=self.symbol,
             interval_seconds=self.interval_seconds,
             ohlcv_window=self.ohlcv_window,

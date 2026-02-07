@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 from pydantic import Field
-from typing import List
+from typing import List, Optional
 
 from src.operator import divide
 from src.factor.types import Factor
@@ -30,19 +30,25 @@ class CNT(Factor):
             names.extend([f"cntp_{window}", f"cntn_{window}", f"cntd_{window}"])
         self.names = names
 
-    async def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, df: pd.DataFrame, windows: Optional[List[int]] = None) -> pd.DataFrame:
         """
         Calculate the CNT factors.
         
         Args:
             df (pd.DataFrame): The input DataFrame containing the price data
+            windows (Optional[List[int]]): Dynamic windows override. If None, uses self.windows.
             
         Returns:
             pd.DataFrame: The DataFrame containing the CNT indicators
         """
+        _windows = windows if windows is not None else self.windows
+        _names = []
+        for window in _windows:
+            _names.extend([f"cntp_{window}", f"cntn_{window}", f"cntd_{window}"])
+
         ret1 = df["close"].pct_change(1)
         
-        for window in self.windows:
+        for window in _windows:
             cntp = ret1.gt(0).rolling(window=window).sum() / float(window)
             cntn = ret1.lt(0).rolling(window=window).sum() / float(window)
             
@@ -50,4 +56,4 @@ class CNT(Factor):
             df[f"cntn_{window}"] = cntn
             df[f"cntd_{window}"] = cntp - cntn
             
-        return df[self.names]
+        return df[_names]

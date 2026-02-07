@@ -58,6 +58,7 @@ import numpy as np
 import pandas as pd
 
 from src.strategy.types import Strategy
+from src.factor import factor_manager
 
 
 # ---------------------------------------------------------------------------
@@ -369,64 +370,6 @@ class AdaptiveTrendFusionStrategy(Strategy):
         self._entry_price: Optional[float] = None  # 入场价格
         self._best_price: Optional[float] = None   # 持仓以来最佳价格
 
-    # ==================================================================
-    # 指标计算工具
-    # ==================================================================
-
-    @staticmethod
-    def _calc_ema(series: pd.Series, period: int) -> pd.Series:
-        """计算指数移动平均线 (EMA)。"""
-        return series.ewm(span=period, adjust=False).mean()
-
-    @staticmethod
-    def _calc_sma(series: pd.Series, period: int) -> pd.Series:
-        """计算简单移动平均线 (SMA)。"""
-        return series.rolling(window=period).mean()
-
-    @staticmethod
-    def _calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
-        """计算相对强弱指标 (RSI)。"""
-        delta = series.diff()
-        gain = delta.where(delta > 0, 0.0).rolling(window=period).mean()
-        loss = (-delta.where(delta < 0, 0.0)).rolling(window=period).mean()
-        rs = gain / loss
-        return 100 - (100 / (1 + rs))
-
-    @staticmethod
-    def _calc_atr(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> pd.Series:
-        """计算平均真实波幅 (ATR)。"""
-        hl = high - low
-        hc = np.abs(high - close.shift())
-        lc = np.abs(low - close.shift())
-        tr = pd.concat([hl, hc, lc], axis=1).max(axis=1)
-        return tr.rolling(window=period).mean()
-
-    @staticmethod
-    def _calc_adx(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> pd.Series:
-        """计算平均趋向指标 (ADX)。
-
-        注: 标准 ADX 使用 Wilder 平滑（EMA alpha=1/period）。
-        此处使用 SMA 近似，响应速度略快。阈值已针对此实现进行校准。
-        """
-        plus_dm = high.diff()
-        minus_dm = -low.diff()
-        plus_dm[plus_dm < 0] = 0
-        minus_dm[minus_dm < 0] = 0
-
-        tr1 = high - low
-        tr2 = np.abs(high - close.shift())
-        tr3 = np.abs(low - close.shift())
-        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-
-        atr = tr.rolling(window=period).mean()
-        atr_safe = atr.replace(0, np.nan)
-        plus_di = 100 * (plus_dm.rolling(window=period).mean() / atr_safe)
-        minus_di = 100 * (minus_dm.rolling(window=period).mean() / atr_safe)
-
-        di_sum = (plus_di + minus_di).replace(0, np.nan)
-        dx = 100 * np.abs(plus_di - minus_di) / di_sum
-        return dx.rolling(window=period).mean()
-
     @staticmethod
     def _find_swing_points(
         high: pd.Series, low: pd.Series, lookback: int = 20,
@@ -571,7 +514,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 # 仍在暂停: 持有现有仓位，不开新仓
                 return float(curr_side) if curr_side != 0 else 0.0
 
-        # ── 计算指标 ─────────────────────────────────────────
+        # ── 读取因子值（由 __call__ 中 factor_manager 预计算）──
         closes = df[PRICE_COL].astype(float)
         highs = df["high"].astype(float) if "high" in df.columns else closes
         lows = df["low"].astype(float) if "low" in df.columns else closes
@@ -580,12 +523,12 @@ class AdaptiveTrendFusionStrategy(Strategy):
         current_price = closes.iloc[-1]
         current_vol = volumes.iloc[-1]
 
-        ema_trend = self._calc_ema(closes, self.ema_trend_period).iloc[-1]
-        ema_fast_val = self._calc_ema(closes, self.ema_fast).iloc[-1]
-        ema_slow_val = self._calc_ema(closes, self.ema_slow).iloc[-1]
-        rsi = self._calc_rsi(closes, self.rsi_period).iloc[-1]
-        rsi_prev = self._calc_rsi(closes, self.rsi_period).iloc[-2] if len(closes) > 1 else rsi
-        adx = self._calc_adx(highs, lows, closes, self.adx_period).iloc[-1]
+        ema_trend = float(df[f"ema_{self.ema_trend_period}"].iloc[-1])
+        ema_fast_val = float(df[f"ema_{self.ema_fast}"].iloc[-1])
+        ema_slow_val = float(df[f"ema_{self.ema_slow}"].iloc[-1])
+        rsi = float(df[f"rsi_{self.rsi_period}"].iloc[-1])
+        rsi_prev = float(df[f"rsi_{self.rsi_period}"].iloc[-2]) if len(df) > 1 else rsi
+        adx = float(df[f"adx_{self.adx_period}"].iloc[-1])
 
         # NaN 安全处理 → 保持现有仓位
         if any(np.isnan(v) for v in [ema_trend, ema_fast_val, ema_slow_val, rsi, adx]):
@@ -803,10 +746,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
             raw = PositionSizer.fixed(self.quantity, self.leverage, price)
             return self._clamp_sizing(raw, price, equity)
 
-        highs = df["high"].astype(float) if "high" in df.columns else closes
-        lows = df["low"].astype(float) if "low" in df.columns else closes
-        atr_series = self._calc_atr(highs, lows, closes, self.atr_period)
-        atr = atr_series.iloc[-1]
+        atr_col = f"atr_{self.atr_period}"
+        atr = float(df[atr_col].iloc[-1]) if atr_col in df.columns else 0.0
         if np.isnan(atr) or atr <= 0:
             raw = PositionSizer.fixed(self.quantity, self.leverage, price)
             return self._clamp_sizing(raw, price, equity)
@@ -1082,6 +1023,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
         df: pd.DataFrame,
         current_pos: float = 0.0,
         equity: float = 0.0,
+        **kwargs: Any,
     ) -> Dict[str, Any]:
         """根据输入 K 线数据生成 Binance 合约订单。
 
@@ -1107,7 +1049,18 @@ class AdaptiveTrendFusionStrategy(Strategy):
             risk           : dict — 冷却剩余、连续亏损次数、暂停已等待 bar 数
             trailing_stop  : dict — 追踪止损状态（是否激活、是否需更新、止损价、最佳价）
         """
-        # 0. 提前获取当前价格（风控状态推断需要）
+        # 0. 通过 factor_manager 计算因子
+        await factor_manager("ema", df)      # ema_20, ema_50
+        await factor_manager("rsi", df)      # rsi_14
+        await factor_manager("atr", df)      # atr_14
+        await factor_manager("adx", df)      # adx_14
+
+        # 确保所有需要的 EMA 周期都存在（处理非默认周期，如 ema_100）
+        for period in [self.ema_trend_period, self.ema_fast, self.ema_slow]:
+            col = f"ema_{period}"
+            if col not in df.columns:
+                df[col] = df["close"].ewm(span=period, adjust=False).mean()
+
         price = float(df["close"].iloc[-1])
 
         # 1. 更新风控状态（自动根据入场价推断盈亏）
@@ -1120,12 +1073,9 @@ class AdaptiveTrendFusionStrategy(Strategy):
         # 3. 计算仓位大小和杠杆
         sizing = self._calculate_sizing(df, equity)
 
-        # 4. 获取 ATR（用于动态止盈止损）
-        closes = df["close"].astype(float)
-        highs = df["high"].astype(float) if "high" in df.columns else closes
-        lows = df["low"].astype(float) if "low" in df.columns else closes
-        atr_series = self._calc_atr(highs, lows, closes, self.atr_period)
-        current_atr = float(atr_series.iloc[-1]) if len(atr_series) > 0 and not np.isnan(atr_series.iloc[-1]) else 0.0
+        # 4. 获取 ATR（已由 factor_manager 预计算）
+        atr_col = f"atr_{self.atr_period}"
+        current_atr = float(df[atr_col].iloc[-1]) if atr_col in df.columns and not np.isnan(df[atr_col].iloc[-1]) else 0.0
 
         # 5. 构建订单
         result = self._build_order(sig_int, current_pos, sizing, price, current_atr)

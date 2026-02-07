@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 from pydantic import Field
-from typing import List
+from typing import List, Optional
 
 from src.operator import divide, ts_sum
 from src.factor.types import Factor
@@ -30,26 +30,32 @@ class SUM(Factor):
             names.extend([f"sump_{window}", f"sumn_{window}", f"sumd_{window}"])
         self.names = names
 
-    async def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, df: pd.DataFrame, windows: Optional[List[int]] = None) -> pd.DataFrame:
         """
         Calculate the SUM factors.
         
         Args:
             df (pd.DataFrame): The input DataFrame containing the price data
+            windows (Optional[List[int]]): Dynamic windows override. If None, uses self.windows.
             
         Returns:
             pd.DataFrame: The DataFrame containing the SUM indicators
         """
+        _windows = windows if windows is not None else self.windows
+        _names = []
+        for window in _windows:
+            _names.extend([f"sump_{window}", f"sumn_{window}", f"sumd_{window}"])
+
         ret1 = df["close"].pct_change(1)
         abs_ret1 = ret1.abs()
         pos_ret1 = np.where(ret1 < 0, 0, ret1)
         pos_ret1 = pd.Series(pos_ret1, index=df.index)
         
-        for window in self.windows:
+        for window in _windows:
             sump = divide(ts_sum(pos_ret1, window), ts_sum(abs_ret1, window) + EPS)
             
             df[f"sump_{window}"] = sump
             df[f"sumn_{window}"] = 1.0 - sump
             df[f"sumd_{window}"] = 2.0 * sump - 1.0
             
-        return df[self.names]
+        return df[_names]
