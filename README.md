@@ -60,17 +60,18 @@ sh examples/run_process.sh
 conda create -n fs python=3.12
 conda activate fs
 
-# 2. 安装factor strategy环境
-pip install -r requirements.txt
-
-# 3. 安装langflow环境
-cd langflow
+# 2. 安装langflow环境
+cd libs/langflow
 pip install poetry
 poetry install
 pip install -e .
 
+# 3. 安装factor strategy环境
+cd /your/path/FactorStrategyLLM
+pip install -r requirements.txt
+
 # 启动服务
 cd /your/path/FactorStrategyLLM
 export FACTOR_STRATEGY_LLM_ROOT=/your/path/FactorStrategyLLM
-python -m langflow run --components-path ./langflow_components
+LANGFLOW_AUTO_LOGIN=false python -m langflow run --components-path ./langflow_components
 ```

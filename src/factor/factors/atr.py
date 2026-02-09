@@ -1,6 +1,6 @@
 import pandas as pd
 from pydantic import Field
-from typing import List
+from typing import List, Optional
 
 from src.operator import abs, delay, max, ts_mean
 from src.factor.types import Factor
@@ -18,19 +18,21 @@ class ATR(Factor):
         self.periods = periods
         self.names = [f"atr_{period}" for period in periods]
 
-    async def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, df: pd.DataFrame, periods: Optional[List[int]] = None) -> pd.DataFrame:
         """
         Calculate the Average True Range (ATR) indicator.
         
         Args:
             df (pd.DataFrame): The input DataFrame containing the price data
+            periods (Optional[List[int]]): Dynamic periods override. If None, uses self.periods.
         
         Returns:
             pd.DataFrame: The DataFrame containing the ATR indicator
         """
+        _periods = periods if periods is not None else self.periods
+        _names = [f"atr_{period}" for period in _periods]
         
-        for period in self.periods:
+        for period in _periods:
             df[f"atr_{period}"] = ts_mean(max(df["high"] - df["low"], abs(df["high"] - delay(df["close"], 1)), abs(df["low"] - delay(df["close"], 1))), period)
         
-        return df[self.names]
-        
+        return df[_names]

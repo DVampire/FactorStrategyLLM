@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 from pydantic import Field
-from typing import List
+from typing import List, Optional
 
 from src.operator import divide, ts_std_dev
 from src.factor.types import Factor
@@ -21,17 +21,21 @@ class VSTD(Factor):
         self.windows = windows
         self.names = [f"vstd_{window}" for window in windows]
 
-    async def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, df: pd.DataFrame, windows: Optional[List[int]] = None) -> pd.DataFrame:
         """
         Calculate the VSTD factor.
         
         Args:
             df (pd.DataFrame): The input DataFrame containing the price data
+            windows (Optional[List[int]]): Dynamic windows override. If None, uses self.windows.
             
         Returns:
             pd.DataFrame: The DataFrame containing the VSTD indicators
         """
-        for window in self.windows:
+        _windows = windows if windows is not None else self.windows
+        _names = [f"vstd_{window}" for window in _windows]
+
+        for window in _windows:
             df[f"vstd_{window}"] = divide(ts_std_dev(df["volume"], window), df["volume"] + EPS)
             
-        return df[self.names]
+        return df[_names]

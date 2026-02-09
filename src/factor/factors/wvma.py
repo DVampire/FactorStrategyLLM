@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 from pydantic import Field
-from typing import List
+from typing import List, Optional
 
 from src.operator import divide, ts_std_dev, ts_mean, ts_delay
 from src.factor.types import Factor
@@ -21,21 +21,25 @@ class WVMA(Factor):
         self.windows = windows
         self.names = [f"wvma_{window}" for window in windows]
 
-    async def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, df: pd.DataFrame, windows: Optional[List[int]] = None) -> pd.DataFrame:
         """
         Calculate the WVMA factor.
         
         Args:
             df (pd.DataFrame): The input DataFrame containing the price data
+            windows (Optional[List[int]]): Dynamic windows override. If None, uses self.windows.
             
         Returns:
             pd.DataFrame: The DataFrame containing the WVMA indicators
         """
+        _windows = windows if windows is not None else self.windows
+        _names = [f"wvma_{window}" for window in _windows]
+
         ret_vol = np.abs(divide(df["close"], ts_delay(df["close"], 1) + EPS) - 1) * df["volume"]
         
-        for window in self.windows:
+        for window in _windows:
             std = ts_std_dev(ret_vol, window)
             mean = ts_mean(ret_vol, window)
             df[f"wvma_{window}"] = divide(std, mean + EPS).fillna(0)
             
-        return df[self.names]
+        return df[_names]

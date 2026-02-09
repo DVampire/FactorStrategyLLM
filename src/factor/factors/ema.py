@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 from pydantic import Field
-from typing import List
+from typing import List, Optional
 
 from src.operator import ts_mean, multiply, divide, add
 from src.factor.types import Factor
@@ -19,18 +19,21 @@ class EMA(Factor):
         self.periods = periods
         self.names = [f"ema_{period}" for period in periods]
 
-    async def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, df: pd.DataFrame, periods: Optional[List[int]] = None) -> pd.DataFrame:
         """
         Calculate the Exponential Moving Average (EMA) indicator.
         
         Args:
             df (pd.DataFrame): The input DataFrame containing the price data
+            periods (Optional[List[int]]): Dynamic periods override. If None, uses self.periods.
         
         Returns:
             pd.DataFrame: The DataFrame containing the EMA indicator
         """
+        _periods = periods if periods is not None else self.periods
+        _names = [f"ema_{period}" for period in _periods]
         
-        for period in self.periods:
+        for period in _periods:
             # EMA calculation: EMA = (close - prev_EMA) * multiplier + prev_EMA
             # multiplier = 2 / (period + 1)
             multiplier = 2.0 / (period + 1)
@@ -42,4 +45,4 @@ class EMA(Factor):
             
             df[f"ema_{period}"] = ema
         
-        return df[self.names]
+        return df[_names]

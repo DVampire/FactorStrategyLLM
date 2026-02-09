@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 from pydantic import Field
-from typing import List
+from typing import List, Optional
 
 from src.operator import ts_mean, delta
 from src.factor.types import Factor
@@ -32,26 +32,38 @@ class MACD(Factor):
         
         return ema
 
-    async def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(
+        self,
+        df: pd.DataFrame,
+        fastperiod: Optional[int] = None,
+        slowperiod: Optional[int] = None,
+        signalperiod: Optional[int] = None,
+    ) -> pd.DataFrame:
         """
         Calculate the Moving Average Convergence Divergence (MACD) indicator.
         
         Args:
             df (pd.DataFrame): The input DataFrame containing the price data
+            fastperiod (Optional[int]): Dynamic fast period override. If None, uses self.fastperiod.
+            slowperiod (Optional[int]): Dynamic slow period override. If None, uses self.slowperiod.
+            signalperiod (Optional[int]): Dynamic signal period override. If None, uses self.signalperiod.
         
         Returns:
             pd.DataFrame: The DataFrame containing the MACD indicator (macd, macd_signal, macd_hist)
         """
+        _fast = fastperiod if fastperiod is not None else self.fastperiod
+        _slow = slowperiod if slowperiod is not None else self.slowperiod
+        _signal = signalperiod if signalperiod is not None else self.signalperiod
         
         # Calculate fast and slow EMA
-        ema_fast = self._ema(df["close"], self.fastperiod)
-        ema_slow = self._ema(df["close"], self.slowperiod)
+        ema_fast = self._ema(df["close"], _fast)
+        ema_slow = self._ema(df["close"], _slow)
         
         # Calculate MACD line
         macd = ema_fast - ema_slow
         
         # Calculate signal line (EMA of MACD)
-        macd_signal = self._ema(macd, self.signalperiod)
+        macd_signal = self._ema(macd, _signal)
         
         # Calculate histogram
         macd_hist = macd - macd_signal

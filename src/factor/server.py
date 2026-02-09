@@ -301,12 +301,14 @@ class FactorManager(BaseModel):
             self._registered_configs[factor_config.type] = factor_config
         return factor_config
     
-    async def __call__(self, factor_name: str, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, factor_name: str, df: pd.DataFrame, **kwargs) -> pd.DataFrame:
         """Call a factor by name
         
         Args:
             factor_name: Factor name (type)
             df: Input DataFrame containing price data
+            **kwargs: Additional keyword arguments passed to the factor's __call__
+                      (e.g., periods=[10, 20, 50] to override default periods)
             
         Returns:
             pd.DataFrame: DataFrame containing the calculated factor values
@@ -314,7 +316,7 @@ class FactorManager(BaseModel):
         factor = await self.get(factor_name)
         if factor is None:
             raise ValueError(f"Factor {factor_name} not found")
-        return await factor(df)
+        return await factor(df, **kwargs)
 
 
 # Global Factor manager instance

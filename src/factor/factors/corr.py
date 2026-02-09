@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 from pydantic import Field
-from typing import List
+from typing import List, Optional
 
 from src.operator import ts_corr, log
 from src.factor.types import Factor
@@ -21,18 +21,22 @@ class CORR(Factor):
         self.windows = windows
         self.names = [f"corr_{window}" for window in windows]
 
-    async def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, df: pd.DataFrame, windows: Optional[List[int]] = None) -> pd.DataFrame:
         """
         Calculate the CORR factor.
         
         Args:
             df (pd.DataFrame): The input DataFrame containing the price data
+            windows (Optional[List[int]]): Dynamic windows override. If None, uses self.windows.
             
         Returns:
             pd.DataFrame: The DataFrame containing the CORR indicators
         """
+        _windows = windows if windows is not None else self.windows
+        _names = [f"corr_{window}" for window in _windows]
+
         log_vol = log(df["volume"] + 1)
-        for window in self.windows:
+        for window in _windows:
             df[f"corr_{window}"] = ts_corr(df["close"], log_vol, window)
             
-        return df[self.names]
+        return df[_names]
