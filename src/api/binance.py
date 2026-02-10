@@ -137,6 +137,8 @@ import os
 import sqlite3
 import threading
 import argparse
+import json
+import time
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional
 from contextlib import contextmanager
@@ -164,6 +166,11 @@ try:
 except ImportError:
     # UMFutures lives in a *separate* package: pip install binance-futures-connector
     UMFutures = None  # futures features will be disabled
+
+try:
+    import websocket as _ws_module
+except ImportError:
+    _ws_module = None  # WebSocket unavailable → fall back to REST polling
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -828,18 +835,35 @@ class OHLCVDatabase:
 # ===========================================================================
 
 class OHLCVCollector:
-    """Background thread that polls Binance REST API every ~60 s for 1m klines
-    and writes them into the local SQLite database."""
+    """Background collector that uses Binance WebSocket streams for real-time
+    1-minute kline data, with automatic reconnection and gap detection.
+
+    - On startup, back-fills any data gaps via the REST API (handles first-run
+      and restart-after-downtime scenarios).
+    - Subscribes to combined WebSocket kline streams for all configured symbols.
+    - On each kline close event (``k.x == true``), immediately upserts the bar
+      into the local SQLite database — no polling delay.
+    - Automatic reconnection with exponential back-off (5 s → 5 min cap).
+    - Periodic health-check thread detects and fills gaps caused by transient
+      network issues.
+    - Falls back to REST polling if the ``websocket-client`` library is missing.
+    """
 
     def __init__(self, symbols: List[str], db: OHLCVDatabase, poll_interval: int = 60):
         self.symbols = [s.upper() for s in symbols]
         self.db = db
-        self.poll_interval = poll_interval
-        self.client = Spot()
+        self.poll_interval = poll_interval  # also used as REST fallback interval
+        self.client = Spot()  # REST client for backfill & health-check
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._health_thread: Optional[threading.Thread] = None
+        self._ws: Optional[object] = None  # WebSocketApp instance
+        self._reconnect_delay = 5        # current back-off (seconds)
+        self._reconnect_delay_init = 5
+        self._reconnect_delay_max = 300  # 5 minutes cap
+        self._health_check_interval = 300  # 5 minutes
 
-    # ---- internal helpers ----
+    # ---- internal helpers (REST, used for backfill) -----------------------
 
     @staticmethod
     def _parse_klines(raw: list) -> List[dict]:
@@ -860,7 +884,7 @@ class OHLCVCollector:
         return bars
 
     def _fetch_recent_klines(self, symbol: str, limit: int = 5) -> List[dict]:
-        """Fetch the last *limit* closed 1-minute klines from Binance."""
+        """Fetch the last *limit* closed 1-minute klines from Binance REST API."""
         try:
             raw = self.client.klines(symbol=symbol, interval="1m", limit=limit)
         except Exception as e:
@@ -899,20 +923,18 @@ class OHLCVCollector:
             # Advance past the last bar's open_time
             last_open_ms = raw[-1][0]
             if last_open_ms <= current_start:
-                # Safety: avoid infinite loop
-                break
+                break  # Safety: avoid infinite loop
             current_start = last_open_ms + 60_000  # next minute
 
             if len(raw) < 1000:
-                # Less than a full page ⇒ we've reached the end
-                break
+                break  # Less than a full page ⇒ reached the end
 
         return all_bars
 
-    # ---- gap detection & back-fill ----
+    # ---- gap detection & back-fill (REST) ---------------------------------
 
     def _backfill(self, symbol: str):
-        """Detect data gaps and fetch missing bars from Binance.
+        """Detect data gaps and fetch missing bars from Binance REST API.
 
         1. If the DB has no data for this symbol → fetch last 1000 bars (first run).
         2. If the DB has data → compute gap between latest DB timestamp and now,
@@ -955,7 +977,7 @@ class OHLCVCollector:
         else:
             logger.info(f"[Collector] {symbol}: no new bars to back-fill")
 
-    # ---- polling ----
+    # ---- REST polling (fallback when WebSocket unavailable) ---------------
 
     def _poll_once(self):
         for symbol in self.symbols:
@@ -963,37 +985,673 @@ class OHLCVCollector:
             if bars:
                 self.db.upsert_bars(symbol, bars)
                 logger.info(
-                    f"[Collector] {symbol}: upserted {len(bars)} bars, latest={bars[-1]['timestamp']}"
+                    f"[Collector] {symbol}: upserted {len(bars)} bars, "
+                    f"latest={bars[-1]['timestamp']}"
                 )
 
-    def _run(self):
-        logger.info(f"[Collector] Started – symbols={self.symbols}, interval={self.poll_interval}s")
+    # ---- WebSocket callbacks ----------------------------------------------
 
-        # Back-fill any gaps (handles first-run AND restart-after-downtime)
+    def _on_ws_message(self, ws, message: str):
+        """Process incoming WebSocket kline message.
+
+        Only acts on *closed* candles (``k.x == true``) to avoid partial writes.
+        """
+        try:
+            data = json.loads(message)
+            # Combined stream wraps the payload in {"stream": ..., "data": ...}
+            if "data" in data:
+                data = data["data"]
+            if data.get("e") != "kline":
+                return
+
+            kline = data["k"]
+            if not kline.get("x"):  # candle not yet closed
+                return
+
+            symbol = kline["s"].upper()
+            bar = {
+                "timestamp": datetime.fromtimestamp(
+                    kline["t"] / 1000, tz=timezone.utc
+                ).strftime("%Y-%m-%d %H:%M:%S"),
+                "open": float(kline["o"]),
+                "high": float(kline["h"]),
+                "low": float(kline["l"]),
+                "close": float(kline["c"]),
+                "volume": float(kline["v"]),
+            }
+            self.db.upsert_bars(symbol, [bar])
+            logger.info(
+                f"[WS] {symbol}: bar closed {bar['timestamp']} "
+                f"O={bar['open']} H={bar['high']} L={bar['low']} "
+                f"C={bar['close']} V={bar['volume']}"
+            )
+        except Exception as e:
+            logger.error(f"[WS] Error processing message: {e}")
+
+    def _on_ws_error(self, ws, error):
+        logger.error(f"[WS] Error: {error}")
+
+    def _on_ws_close(self, ws, *args, **kwargs):
+        logger.warning("[WS] Connection closed")
+
+    def _on_ws_open(self, ws):
+        logger.info(f"[WS] Connected – streaming {len(self.symbols)} symbol(s)")
+        # Reset reconnect back-off on successful connection
+        self._reconnect_delay = self._reconnect_delay_init
+        # Mini-backfill in a separate thread to cover any gap during (re)connect
+        threading.Thread(
+            target=self._mini_backfill, daemon=True, name="ws-mini-backfill"
+        ).start()
+
+    def _mini_backfill(self):
+        """Fetch the last few bars via REST to cover gaps during (re)connection."""
+        for symbol in self.symbols:
+            try:
+                bars = self._fetch_recent_klines(symbol, limit=5)
+                if bars:
+                    self.db.upsert_bars(symbol, bars)
+                    logger.info(f"[WS] {symbol}: mini-backfill {len(bars)} bars")
+            except Exception as e:
+                logger.error(f"[WS] Mini-backfill failed for {symbol}: {e}")
+
+    # ---- WebSocket URL builder --------------------------------------------
+
+    def _build_ws_url(self) -> str:
+        """Build a Binance combined-stream WebSocket URL for all symbols."""
+        streams = "/".join(f"{s.lower()}@kline_1m" for s in self.symbols)
+        return f"wss://stream.binance.com:9443/stream?streams={streams}"
+
+    # ---- health check (periodic gap detection) ----------------------------
+
+    def _health_check_loop(self):
+        """Periodically verify data continuity and fill gaps via REST API."""
+        while not self._stop_event.is_set():
+            self._stop_event.wait(timeout=self._health_check_interval)
+            if self._stop_event.is_set():
+                break
+            for symbol in self.symbols:
+                try:
+                    latest_ts = self.db.get_latest_timestamp(symbol)
+                    if latest_ts is None:
+                        continue
+                    db_latest = datetime.strptime(
+                        latest_ts, "%Y-%m-%d %H:%M:%S"
+                    ).replace(tzinfo=timezone.utc)
+                    now_utc = datetime.now(tz=timezone.utc)
+                    gap_minutes = (now_utc - db_latest).total_seconds() / 60.0
+                    if gap_minutes > 3:
+                        logger.warning(
+                            f"[HealthCheck] {symbol}: {int(gap_minutes)}min gap "
+                            f"detected, backfilling"
+                        )
+                        limit = min(int(gap_minutes) + 2, 1000)
+                        bars = self._fetch_recent_klines(symbol, limit=limit)
+                        if bars:
+                            self.db.upsert_bars(symbol, bars)
+                            logger.info(
+                                f"[HealthCheck] {symbol}: filled {len(bars)} bars"
+                            )
+                    else:
+                        logger.debug(
+                            f"[HealthCheck] {symbol}: OK (latest={latest_ts})"
+                        )
+                except Exception as e:
+                    logger.error(f"[HealthCheck] {symbol}: error: {e}")
+
+    # ---- main run loops ---------------------------------------------------
+
+    def _run_websocket(self):
+        """WebSocket streaming mode with automatic reconnection."""
+        while not self._stop_event.is_set():
+            try:
+                url = self._build_ws_url()
+                logger.info(f"[WS] Connecting to {url}")
+
+                self._ws = _ws_module.WebSocketApp(
+                    url,
+                    on_message=self._on_ws_message,
+                    on_error=self._on_ws_error,
+                    on_close=self._on_ws_close,
+                    on_open=self._on_ws_open,
+                )
+                # run_forever blocks until the connection drops
+                self._ws.run_forever(ping_interval=30, ping_timeout=10)
+
+                if self._stop_event.is_set():
+                    break
+
+                logger.warning(
+                    f"[WS] Disconnected – reconnecting in "
+                    f"{self._reconnect_delay}s ..."
+                )
+                self._stop_event.wait(timeout=self._reconnect_delay)
+                self._reconnect_delay = min(
+                    self._reconnect_delay * 2, self._reconnect_delay_max
+                )
+
+            except Exception as e:
+                logger.error(f"[WS] Unexpected error: {e}")
+                if self._stop_event.is_set():
+                    break
+                self._stop_event.wait(timeout=self._reconnect_delay)
+                self._reconnect_delay = min(
+                    self._reconnect_delay * 2, self._reconnect_delay_max
+                )
+
+    def _run_polling(self):
+        """Fallback REST polling mode (used when websocket-client is missing)."""
+        logger.warning(
+            "[Collector] Running in REST polling mode "
+            "(install websocket-client for WebSocket streaming)"
+        )
+        while not self._stop_event.is_set():
+            self._poll_once()
+            self._stop_event.wait(timeout=self.poll_interval)
+
+    def _run(self):
+        logger.info(
+            f"[Collector] Started – symbols={self.symbols}, "
+            f"mode={'WebSocket' if _ws_module else 'REST polling'}"
+        )
+
+        # 1. Back-fill any data gaps via REST API
         for symbol in self.symbols:
             try:
                 self._backfill(symbol)
             except Exception as e:
                 logger.error(f"[Collector] {symbol}: back-fill failed: {e}")
 
-        while not self._stop_event.is_set():
-            self._poll_once()
-            self._stop_event.wait(timeout=self.poll_interval)
+        # 2. Start periodic health-check thread
+        self._health_thread = threading.Thread(
+            target=self._health_check_loop, daemon=True, name="ohlcv-health-check"
+        )
+        self._health_thread.start()
+
+        # 3. Stream data (WebSocket preferred, REST polling as fallback)
+        if _ws_module is not None:
+            self._run_websocket()
+        else:
+            self._run_polling()
 
         logger.info("[Collector] Stopped")
 
-    # ---- public ----
+    # ---- public API -------------------------------------------------------
+
     def start(self):
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True, name="ohlcv-collector")
+        self._thread = threading.Thread(
+            target=self._run, daemon=True, name="ohlcv-collector"
+        )
         self._thread.start()
 
     def stop(self):
         self._stop_event.set()
+        if self._ws:
+            try:
+                self._ws.close()
+            except Exception:
+                pass
         if self._thread:
             self._thread.join(timeout=10)
+
+
+# ===========================================================================
+# Futures WebSocket Manager (User Data Stream + markPrice)
+# ===========================================================================
+
+class FuturesWebSocketManager:
+    """Manages WebSocket connections for Binance USDT-M Futures real-time data.
+
+    Two independent streams:
+      1. **User Data Stream** — account updates (positions, balances, order fills).
+         Requires a listen-key that must be renewed every 30 min.
+      2. **Market Data Stream** — ``<symbol>@markPrice@1s`` for real-time mark
+         price and funding rate.
+
+    Thread-safe caches are populated on startup via REST and then kept current
+    through WebSocket events.  ``BinanceFuturesClient`` reads from these caches
+    instead of issuing REST calls on every request.
+    """
+
+    # -- WebSocket → REST field mappings ------------------------------------
+    _POS_FIELD_MAP = {
+        "s": "symbol",
+        "pa": "positionAmt",
+        "ep": "entryPrice",
+        "up": "unRealizedProfit",
+        "mt": "marginType",
+        "iw": "isolatedWallet",
+        "ps": "positionSide",
+    }
+    _BAL_FIELD_MAP = {
+        "a": "asset",
+        "wb": "balance",
+        "cw": "crossWalletBalance",
+    }
+
+    def __init__(self, client, symbols: List[str]):
+        """
+        Parameters
+        ----------
+        client : UMFutures
+            An authenticated ``UMFutures`` instance (used for listen-key
+            management and the initial REST data load).
+        symbols : list[str]
+            Symbols to subscribe to (e.g. ``["BTCUSDT", "ETHUSDT"]``).
+        """
+        self._client = client
+        self._symbols = [s.upper() for s in symbols]
+        self._stop_event = threading.Event()
+
+        # ---- caches (guarded by _lock) ------------------------------------
+        self._lock = threading.Lock()
+        self._positions: dict = {}      # symbol → full position dict
+        self._balances: dict = {}       # asset  → full balance dict
+        self._mark_prices: dict = {}    # symbol → mark-price dict
+        self._cache_ready = False
+
+        # ---- listen key ---------------------------------------------------
+        self._listen_key: Optional[str] = None
+
+        # ---- threads & ws handles -----------------------------------------
+        self._user_ws_thread: Optional[threading.Thread] = None
+        self._market_ws_thread: Optional[threading.Thread] = None
+        self._keepalive_thread: Optional[threading.Thread] = None
+        self._user_ws = None
+        self._market_ws = None
+
+        # ---- reconnection -------------------------------------------------
+        self._reconnect_delay_init = 5
+        self._reconnect_delay_max = 300
+
+    # =====================================================================
+    # Listen-key lifecycle
+    # =====================================================================
+
+    def _create_listen_key(self) -> Optional[str]:
+        try:
+            resp = self._client.new_listen_key()
+            key = resp.get("listenKey")
+            if key:
+                logger.info(f"[FuturesWS] Listen key created: {key[:10]}…")
+            return key
+        except Exception as e:
+            logger.error(f"[FuturesWS] Failed to create listen key: {e}")
+            return None
+
+    def _renew_listen_key(self):
+        try:
+            self._client.renew_listen_key()
+            logger.debug("[FuturesWS] Listen key renewed")
+        except Exception as e:
+            logger.warning(f"[FuturesWS] Listen key renewal failed: {e}")
+            new_key = self._create_listen_key()
+            if new_key and new_key != self._listen_key:
+                self._listen_key = new_key
+                # Force user-data WS reconnect so it uses the new key
+                if self._user_ws:
+                    try:
+                        self._user_ws.close()
+                    except Exception:
+                        pass
+
+    def _keepalive_loop(self):
+        """Renew the listen key every 25 minutes."""
+        while not self._stop_event.is_set():
+            self._stop_event.wait(timeout=25 * 60)
+            if self._stop_event.is_set():
+                break
+            self._renew_listen_key()
+
+    # =====================================================================
+    # Initial REST data load
+    # =====================================================================
+
+    def _load_initial_data(self):
+        """Populate caches via REST so that reads work before the first WS event."""
+        # -- positions --
+        try:
+            positions = self._client.get_position_risk()
+            with self._lock:
+                for p in positions:
+                    sym = p.get("symbol", "")
+                    if sym:
+                        self._positions[sym] = p
+            logger.info(
+                f"[FuturesWS] Initial load: {len(positions)} position records"
+            )
+        except Exception as e:
+            logger.error(f"[FuturesWS] Failed to load initial positions: {e}")
+
+        # -- balances --
+        try:
+            balances = self._client.balance()
+            with self._lock:
+                for b in balances:
+                    asset = b.get("asset", "")
+                    if asset:
+                        self._balances[asset] = b
+            logger.info(
+                f"[FuturesWS] Initial load: {len(balances)} balance records"
+            )
+        except Exception as e:
+            logger.error(f"[FuturesWS] Failed to load initial balances: {e}")
+
+        self._cache_ready = True
+
+    # =====================================================================
+    # User Data Stream callbacks
+    # =====================================================================
+
+    def _on_user_message(self, ws, message: str):
+        try:
+            data = json.loads(message)
+            event = data.get("e")
+
+            if event == "ACCOUNT_UPDATE":
+                acct = data.get("a", {})
+                # -- balances --
+                for b in acct.get("B", []):
+                    asset = b.get("a", "")
+                    if not asset:
+                        continue
+                    with self._lock:
+                        existing = self._balances.get(asset, {})
+                        for ws_key, rest_key in self._BAL_FIELD_MAP.items():
+                            if ws_key in b:
+                                existing[rest_key] = b[ws_key]
+                        self._balances[asset] = existing
+                # -- positions --
+                for p in acct.get("P", []):
+                    sym = p.get("s", "")
+                    if not sym:
+                        continue
+                    with self._lock:
+                        existing = self._positions.get(sym, {})
+                        for ws_key, rest_key in self._POS_FIELD_MAP.items():
+                            if ws_key in p:
+                                existing[rest_key] = p[ws_key]
+                        self._positions[sym] = existing
+
+                n_bal = len(acct.get("B", []))
+                n_pos = len(acct.get("P", []))
+                logger.info(
+                    f"[FuturesWS] ACCOUNT_UPDATE: "
+                    f"{n_bal} balance(s), {n_pos} position(s) updated"
+                )
+
+            elif event == "ORDER_TRADE_UPDATE":
+                o = data.get("o", {})
+                logger.info(
+                    f"[FuturesWS] ORDER_UPDATE: {o.get('s')} "
+                    f"{o.get('S')} {o.get('o')} → {o.get('X')}"
+                )
+
+            elif event == "listenKeyExpired":
+                logger.warning(
+                    "[FuturesWS] Listen key expired, will reconnect"
+                )
+                self._listen_key = self._create_listen_key()
+                if self._user_ws:
+                    try:
+                        self._user_ws.close()
+                    except Exception:
+                        pass
+
+        except Exception as e:
+            logger.error(f"[FuturesWS] User-stream message error: {e}")
+
+    def _on_user_open(self, ws):
+        logger.info("[FuturesWS] User data stream connected")
+
+    def _on_user_close(self, ws, *args, **kwargs):
+        logger.warning("[FuturesWS] User data stream closed")
+
+    def _on_user_error(self, ws, error):
+        logger.error(f"[FuturesWS] User data stream error: {error}")
+
+    # =====================================================================
+    # Market Data Stream callbacks  (<symbol>@markPrice@1s)
+    # =====================================================================
+
+    def _on_market_message(self, ws, message: str):
+        try:
+            data = json.loads(message)
+            if "data" in data:
+                data = data["data"]
+            if data.get("e") != "markPriceUpdate":
+                return
+            sym = data.get("s", "")
+            with self._lock:
+                self._mark_prices[sym] = {
+                    "symbol": sym,
+                    "markPrice": float(data.get("p", 0)),
+                    "indexPrice": float(data.get("i", 0)),
+                    "estimatedSettlePrice": float(data.get("P", 0)),
+                    "lastFundingRate": float(data.get("r", 0)),
+                    "nextFundingTime": data.get("T", 0),
+                    "time": data.get("E", 0),
+                }
+        except Exception as e:
+            logger.error(f"[FuturesWS] Market-stream message error: {e}")
+
+    def _on_market_open(self, ws):
+        logger.info(
+            f"[FuturesWS] Market data stream connected "
+            f"({len(self._symbols)} symbol(s))"
+        )
+
+    def _on_market_close(self, ws, *args, **kwargs):
+        logger.warning("[FuturesWS] Market data stream closed")
+
+    def _on_market_error(self, ws, error):
+        logger.error(f"[FuturesWS] Market data stream error: {error}")
+
+    # =====================================================================
+    # WebSocket run loops (with auto-reconnect)
+    # =====================================================================
+
+    def _run_user_ws(self):
+        """User Data Stream with auto-reconnection."""
+        reconnect_delay = self._reconnect_delay_init
+        while not self._stop_event.is_set():
+            # Ensure we have a listen key
+            if not self._listen_key:
+                self._listen_key = self._create_listen_key()
+            if not self._listen_key:
+                logger.error(
+                    "[FuturesWS] No listen key available, retrying in "
+                    f"{reconnect_delay}s …"
+                )
+                self._stop_event.wait(timeout=reconnect_delay)
+                reconnect_delay = min(
+                    reconnect_delay * 2, self._reconnect_delay_max
+                )
+                continue
+
+            try:
+                url = f"wss://fstream.binance.com/ws/{self._listen_key}"
+                logger.info("[FuturesWS] Connecting user data stream …")
+                self._user_ws = _ws_module.WebSocketApp(
+                    url,
+                    on_message=self._on_user_message,
+                    on_error=self._on_user_error,
+                    on_close=self._on_user_close,
+                    on_open=self._on_user_open,
+                )
+                self._user_ws.run_forever(ping_interval=30, ping_timeout=10)
+
+                if self._stop_event.is_set():
+                    break
+                reconnect_delay = self._reconnect_delay_init
+                logger.warning(
+                    f"[FuturesWS] User stream reconnecting in "
+                    f"{reconnect_delay}s …"
+                )
+                self._stop_event.wait(timeout=reconnect_delay)
+            except Exception as e:
+                logger.error(f"[FuturesWS] User stream error: {e}")
+                if self._stop_event.is_set():
+                    break
+                self._stop_event.wait(timeout=reconnect_delay)
+                reconnect_delay = min(
+                    reconnect_delay * 2, self._reconnect_delay_max
+                )
+
+    def _run_market_ws(self):
+        """markPrice stream with auto-reconnection."""
+        reconnect_delay = self._reconnect_delay_init
+        while not self._stop_event.is_set():
+            try:
+                streams = "/".join(
+                    f"{s.lower()}@markPrice@1s" for s in self._symbols
+                )
+                url = f"wss://fstream.binance.com/stream?streams={streams}"
+                logger.info("[FuturesWS] Connecting market data stream …")
+                self._market_ws = _ws_module.WebSocketApp(
+                    url,
+                    on_message=self._on_market_message,
+                    on_error=self._on_market_error,
+                    on_close=self._on_market_close,
+                    on_open=self._on_market_open,
+                )
+                self._market_ws.run_forever(ping_interval=30, ping_timeout=10)
+
+                if self._stop_event.is_set():
+                    break
+                reconnect_delay = self._reconnect_delay_init
+                logger.warning(
+                    f"[FuturesWS] Market stream reconnecting in "
+                    f"{reconnect_delay}s …"
+                )
+                self._stop_event.wait(timeout=reconnect_delay)
+            except Exception as e:
+                logger.error(f"[FuturesWS] Market stream error: {e}")
+                if self._stop_event.is_set():
+                    break
+                self._stop_event.wait(timeout=reconnect_delay)
+                reconnect_delay = min(
+                    reconnect_delay * 2, self._reconnect_delay_max
+                )
+
+    # =====================================================================
+    # Thread-safe cache accessors
+    # =====================================================================
+
+    def get_cached_positions(self) -> Optional[List[dict]]:
+        """Return cached active (non-zero) positions, or *None* if cache
+        is not yet ready (caller should fall back to REST)."""
+        if not self._cache_ready:
+            return None
+        with self._lock:
+            return [
+                dict(p) for p in self._positions.values()
+                if float(p.get("positionAmt", 0)) != 0
+            ]
+
+    def get_cached_balance(self) -> Optional[List[dict]]:
+        """Return cached balances, or *None* if cache is not yet ready."""
+        if not self._cache_ready:
+            return None
+        with self._lock:
+            return [dict(b) for b in self._balances.values()]
+
+    def get_cached_mark_price(self, symbol: str) -> Optional[dict]:
+        """Return cached mark-price data for *symbol*, or *None*."""
+        with self._lock:
+            data = self._mark_prices.get(symbol.upper())
+            return dict(data) if data else None
+
+    def get_cached_leverage(self, symbol: str) -> Optional[dict]:
+        """Derive leverage info from the cached position data."""
+        if not self._cache_ready:
+            return None
+        with self._lock:
+            p = self._positions.get(symbol.upper())
+            if p is None:
+                return None
+            lev = int(p.get("leverage", 0))
+            if lev == 0:
+                try:
+                    notional = abs(float(p.get("notional", 0)))
+                    init_margin = float(
+                        p.get("initialMargin", 0)
+                        or p.get("positionInitialMargin", 0)
+                    )
+                    if init_margin > 0:
+                        lev = round(notional / init_margin)
+                except (ValueError, ZeroDivisionError):
+                    lev = 1
+            return {
+                "symbol": symbol.upper(),
+                "leverage": lev or 1,
+                "marginType": p.get("marginType", "cross"),
+                "isolated": p.get("isolated", False),
+            }
+
+    # =====================================================================
+    # Lifecycle
+    # =====================================================================
+
+    def start(self):
+        """Start all WebSocket streams + listen-key keep-alive."""
+        if _ws_module is None:
+            logger.warning(
+                "[FuturesWS] websocket-client not installed, "
+                "skipping WebSocket streams"
+            )
+            return
+
+        self._stop_event.clear()
+
+        # 1. Initial REST data load (populates cache before WS connects)
+        self._load_initial_data()
+
+        # 2. Listen-key keep-alive thread
+        self._keepalive_thread = threading.Thread(
+            target=self._keepalive_loop, daemon=True,
+            name="futures-ws-keepalive",
+        )
+        self._keepalive_thread.start()
+
+        # 3. User Data Stream thread
+        self._user_ws_thread = threading.Thread(
+            target=self._run_user_ws, daemon=True,
+            name="futures-user-ws",
+        )
+        self._user_ws_thread.start()
+
+        # 4. Market Data Stream thread
+        self._market_ws_thread = threading.Thread(
+            target=self._run_market_ws, daemon=True,
+            name="futures-market-ws",
+        )
+        self._market_ws_thread.start()
+
+        logger.info("[FuturesWS] All streams started")
+
+    def stop(self):
+        """Gracefully shut down all WebSocket streams."""
+        self._stop_event.set()
+        for ws in (self._user_ws, self._market_ws):
+            if ws:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+        # Close listen key on Binance side
+        if self._listen_key:
+            try:
+                self._client.close_listen_key()
+            except Exception:
+                pass
+        for t in (self._user_ws_thread, self._market_ws_thread,
+                  self._keepalive_thread):
+            if t:
+                t.join(timeout=5)
+        logger.info("[FuturesWS] All streams stopped")
 
 
 # ===========================================================================
@@ -1001,7 +1659,14 @@ class OHLCVCollector:
 # ===========================================================================
 
 class BinanceFuturesClient:
-    """Thin wrapper around binance-connector UMFutures client."""
+    """Thin wrapper around binance-connector UMFutures client.
+
+    When ``start_websocket(symbols)`` is called, high-frequency read methods
+    (``get_positions``, ``get_balance``, ``get_funding_rate``, ``get_leverage``)
+    will read from a local WebSocket cache instead of issuing REST API calls,
+    eliminating rate-limit pressure.  All methods still fall back to REST if
+    the cache is unavailable.
+    """
 
     def __init__(self):
         api_key = os.getenv("BINANCE_API_KEY", "")
@@ -1017,45 +1682,85 @@ class BinanceFuturesClient:
                 "Install with: pip install binance-connector>=3.6"
             )
         self.client = UMFutures(key=api_key, secret=api_secret)
+        self._ws_manager: Optional[FuturesWebSocketManager] = None
+
+    # ---- WebSocket lifecycle ----
+
+    def start_websocket(self, symbols: List[str]):
+        """Start WebSocket streams for real-time position / balance / price data."""
+        if self._ws_manager:
+            self._ws_manager.stop()
+        self._ws_manager = FuturesWebSocketManager(self.client, symbols)
+        self._ws_manager.start()
+
+    def stop_websocket(self):
+        """Stop WebSocket streams."""
+        if self._ws_manager:
+            self._ws_manager.stop()
+            self._ws_manager = None
 
     # ---- account info ----
     def get_account_info(self) -> dict:
-        """Return full futures account information."""
+        """Return full futures account information (always REST)."""
         return self.client.account()
 
     def get_balance(self) -> list:
-        """Return futures account balances."""
+        """Return futures account balances.
+
+        Reads from WebSocket cache when available; falls back to REST.
+        """
+        if self._ws_manager:
+            cached = self._ws_manager.get_cached_balance()
+            if cached is not None:
+                logger.debug("[Futures] get_balance → WebSocket cache")
+                return cached
         return self.client.balance()
 
     def get_positions(self) -> list:
         """Return active positions with full real-time data.
 
-        Uses the positionRisk endpoint which returns entryPrice, markPrice,
-        liquidationPrice, etc.  If the response doesn't include a ``leverage``
-        field (v3 API), we compute it from notional / initialMargin.
+        Reads from WebSocket cache when available; falls back to REST.
+        If the response doesn't include a ``leverage`` field (v3 API),
+        we compute it from notional / initialMargin.
         """
-        try:
-            positions = self.client.get_position_risk()
-            active = [
-                p for p in positions
-                if float(p.get("positionAmt", 0)) != 0
-            ]
-        except Exception as e:
-            # Fallback: try account endpoint
-            logger.warning(f"[Futures] get_position_risk failed ({e}), falling back to account()")
-            account = self.client.account()
-            positions = account.get("positions", [])
-            active = [
-                p for p in positions
-                if float(p.get("positionAmt", 0)) != 0
-            ]
+        active: Optional[list] = None
+
+        # --- try WebSocket cache first ---
+        if self._ws_manager:
+            cached = self._ws_manager.get_cached_positions()
+            if cached is not None:
+                logger.debug("[Futures] get_positions → WebSocket cache")
+                active = cached
+
+        # --- REST fallback ---
+        if active is None:
+            try:
+                positions = self.client.get_position_risk()
+                active = [
+                    p for p in positions
+                    if float(p.get("positionAmt", 0)) != 0
+                ]
+            except Exception as e:
+                logger.warning(
+                    f"[Futures] get_position_risk failed ({e}), "
+                    f"falling back to account()"
+                )
+                account = self.client.account()
+                positions = account.get("positions", [])
+                active = [
+                    p for p in positions
+                    if float(p.get("positionAmt", 0)) != 0
+                ]
 
         # 补充 leverage 字段（v3 positionRisk 可能不返回该字段）
         for p in active:
             if "leverage" not in p or not p["leverage"]:
                 try:
                     notional = abs(float(p.get("notional", 0)))
-                    initial_margin = float(p.get("initialMargin", 0) or p.get("positionInitialMargin", 0))
+                    initial_margin = float(
+                        p.get("initialMargin", 0)
+                        or p.get("positionInitialMargin", 0)
+                    )
                     if initial_margin > 0:
                         p["leverage"] = str(round(notional / initial_margin))
                     else:
@@ -1066,17 +1771,30 @@ class BinanceFuturesClient:
 
     # ---- leverage & margin ----
     def get_leverage(self, symbol: str) -> dict:
-        """Return current leverage and margin type for a symbol."""
+        """Return current leverage and margin type for a symbol.
+
+        Reads from WebSocket cache when available; falls back to REST.
+        """
+        # --- try WebSocket cache first ---
+        if self._ws_manager:
+            cached = self._ws_manager.get_cached_leverage(symbol)
+            if cached is not None:
+                logger.debug(f"[Futures] get_leverage({symbol}) → WebSocket cache")
+                return cached
+
+        # --- REST ---
         try:
             positions = self.client.get_position_risk(symbol=symbol.upper())
             for p in positions:
                 if p["symbol"] == symbol.upper():
                     lev = int(p.get("leverage", 0))
-                    # v3 positionRisk 可能不返回 leverage，从 notional/initialMargin 推算
                     if lev == 0:
                         try:
                             notional = abs(float(p.get("notional", 0)))
-                            initial_margin = float(p.get("initialMargin", 0) or p.get("positionInitialMargin", 0))
+                            initial_margin = float(
+                                p.get("initialMargin", 0)
+                                or p.get("positionInitialMargin", 0)
+                            )
                             if initial_margin > 0:
                                 lev = round(notional / initial_margin)
                         except (ValueError, ZeroDivisionError):
@@ -1410,7 +2128,28 @@ class BinanceFuturesClient:
         return self.client.sign_request("GET", "/fapi/v1/algoOrder/openOrders", params)
 
     def get_funding_rate(self, symbol: str) -> dict:
-        """获取指定交易对的当前资金费率（通过 premiumIndex）。"""
+        """获取指定交易对的当前资金费率。
+
+        Reads from WebSocket markPrice cache (updated every 1 s) when
+        available; falls back to REST premiumIndex.
+        """
+        # --- try WebSocket cache first ---
+        if self._ws_manager:
+            cached = self._ws_manager.get_cached_mark_price(symbol)
+            if cached:
+                logger.debug(
+                    f"[Futures] get_funding_rate({symbol}) → WebSocket cache"
+                )
+                return {
+                    "symbol": cached.get("symbol", symbol.upper()),
+                    "funding_rate": cached.get("lastFundingRate", 0.0),
+                    "mark_price": cached.get("markPrice", 0.0),
+                    "index_price": cached.get("indexPrice", 0.0),
+                    "next_funding_time": cached.get("nextFundingTime", 0),
+                    "time": cached.get("time", 0),
+                }
+
+        # --- REST fallback ---
         data = self.client.mark_price(symbol=symbol.upper())
         return {
             "symbol": data.get("symbol", symbol.upper()),
@@ -1477,12 +2216,26 @@ def create_app(
     @app.on_event("startup")
     async def _startup():
         collector.start()
+        if futures_client:
+            try:
+                futures_client.start_websocket(symbols)
+                logger.info(
+                    "[App] Futures WebSocket streams started "
+                    "(User Data + markPrice)"
+                )
+            except Exception as e:
+                logger.warning(
+                    f"[App] Futures WebSocket failed to start: {e} "
+                    f"(will use REST fallback)"
+                )
         logger.info("[App] Background OHLCV collector started")
 
     @app.on_event("shutdown")
     async def _shutdown():
         collector.stop()
-        logger.info("[App] Background OHLCV collector stopped")
+        if futures_client:
+            futures_client.stop_websocket()
+        logger.info("[App] All background services stopped")
 
     # =======================================================================
     # OHLCV endpoints
@@ -1535,6 +2288,51 @@ def create_app(
             "poll_interval_seconds": collector.poll_interval,
             "latest_timestamps": latest,
         }
+
+    @app.get("/api/ws/status", tags=["System"])
+    async def ws_status():
+        """Return status of all WebSocket streams (OHLCV + Futures)."""
+        result: dict = {"ohlcv_ws": {}, "futures_ws": {}}
+
+        # OHLCV collector
+        ohlcv_alive = collector._thread is not None and collector._thread.is_alive()
+        result["ohlcv_ws"] = {
+            "running": ohlcv_alive,
+            "mode": "WebSocket" if _ws_module else "REST polling",
+            "symbols": collector.symbols,
+        }
+
+        # Futures WebSocket
+        if futures_client and futures_client._ws_manager:
+            mgr = futures_client._ws_manager
+            user_alive = (
+                mgr._user_ws_thread is not None
+                and mgr._user_ws_thread.is_alive()
+            )
+            market_alive = (
+                mgr._market_ws_thread is not None
+                and mgr._market_ws_thread.is_alive()
+            )
+            result["futures_ws"] = {
+                "user_data_stream": user_alive,
+                "market_data_stream": market_alive,
+                "listen_key_active": mgr._listen_key is not None,
+                "cache_ready": mgr._cache_ready,
+                "cached_symbols": list(mgr._mark_prices.keys()),
+                "cached_positions": len([
+                    1 for p in mgr._positions.values()
+                    if float(p.get("positionAmt", 0)) != 0
+                ]),
+                "cached_balances": len(mgr._balances),
+            }
+        else:
+            result["futures_ws"] = {
+                "user_data_stream": False,
+                "market_data_stream": False,
+                "note": "Futures client not available or WS not started",
+            }
+
+        return result
 
     # =======================================================================
     # Account / Position endpoints
