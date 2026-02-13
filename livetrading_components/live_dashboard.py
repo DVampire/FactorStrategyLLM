@@ -81,7 +81,7 @@ class LiveDashboardComponent(Component):
             name="enable_ngrok",
             display_name="Enable ngrok",
             info="启用 ngrok 公网隧道，将 localhost URL 转为远程可访问的公网地址（需要 pip install pyngrok）",
-            value=False,
+            value=True,
         ),
         SecretStrInput(
             name="ngrok_auth_token",
