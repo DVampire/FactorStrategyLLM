@@ -85,6 +85,10 @@ tailwind.config = {
   .scrollbar-thin::-webkit-scrollbar-track { background: transparent; }
   .scrollbar-thin::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
   #chart-container { width: 100%; height: 420px; border-radius: 12px; overflow: hidden; }
+  #returns-chart, #price-trades-chart { width: 100%; }
+  .trade-tooltip-row { display: flex; justify-content: space-between; gap: 12px; }
+  .trade-tooltip-label { color: #64748b; font-size: 0.72rem; }
+  .trade-tooltip-value { font-family: 'JetBrains Mono', monospace; color: #e2e8f0; font-weight: 500; }
   .stat-value { font-size: 1.5rem; font-weight: 700; line-height: 1.2; }
   .tab-btn { padding: 6px 16px; border-radius: 8px; font-size: 0.8rem; font-weight: 500; transition: all 0.2s; cursor: pointer; border: 1px solid transparent; }
   .tab-btn.active { background: rgba(34,211,238,0.12); color: #22d3ee; border-color: rgba(34,211,238,0.3); }
@@ -176,6 +180,39 @@ tailwind.config = {
       <div id="balanceList" class="space-y-2 max-h-[380px] overflow-y-auto scrollbar-thin">
         <div class="text-xs text-slate-500 text-center py-8">Loading...</div>
       </div>
+    </div>
+  </div>
+
+  <!-- Row 2.5: Performance Charts (Returns + Price with Trade Markers) -->
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-5 fade-in">
+    <!-- Cumulative Returns Chart -->
+    <div class="card p-4">
+      <div class="flex items-center justify-between mb-3">
+        <div class="flex items-center gap-2">
+          <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" class="text-emerald-400"><path d="M16 3h5v5"/><path d="M8 3H3v5"/><path d="M12 22V8"/><path d="M21 3l-9 9"/><path d="M3 3l9 9"/></svg>
+          <span class="text-sm font-semibold">Cumulative Returns</span>
+        </div>
+        <div id="returnsLatest" class="flex items-center gap-2">
+          <span class="mono text-sm font-bold text-slate-400">--</span>
+        </div>
+      </div>
+      <div id="returns-chart" style="height: 320px; border-radius: 8px; overflow: hidden;"></div>
+    </div>
+
+    <!-- Price + Trade Markers Chart -->
+    <div class="card p-4" style="position: relative;">
+      <div class="flex items-center justify-between mb-3">
+        <div class="flex items-center gap-2">
+          <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" class="text-cyan-400"><path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/></svg>
+          <span class="text-sm font-semibold">Price &amp; Trade Signals</span>
+        </div>
+        <div id="priceTradesLatest" class="flex items-center gap-2">
+          <span class="mono text-sm font-bold text-slate-400">--</span>
+        </div>
+      </div>
+      <div id="price-trades-chart" style="height: 320px; border-radius: 8px; overflow: hidden;"></div>
+      <!-- Trade info tooltip -->
+      <div id="tradeTooltip" style="display:none; position:absolute; z-index:30; pointer-events:none; min-width:200px; padding:12px 16px; border-radius:12px; background:rgba(15,20,25,0.92); backdrop-filter:blur(16px); border:1px solid rgba(255,255,255,0.08); box-shadow:0 8px 32px rgba(0,0,0,0.5); font-size:0.78rem; line-height:1.7; transition:opacity 0.15s ease;"></div>
     </div>
   </div>
 
@@ -337,6 +374,11 @@ let volumeSeries = null;
 let currentOrderTab = 'regular';
 let refreshTimer = null;
 const REFRESH_MS = 5000;
+let returnsChart = null;
+let returnsSeries = null;
+let priceTradesChart = null;
+let priceTradesSeries = null;
+let tradeMarkersData = [];
 
 // Init
 document.addEventListener('DOMContentLoaded', async () => {
@@ -344,6 +386,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   setInterval(updateClock, 1000);
   await loadSymbols();
   initChart();
+  initReturnsChart();
+  initPriceTradesChart();
   await refreshAll();
   refreshTimer = setInterval(refreshAll, REFRESH_MS);
 });
@@ -774,6 +818,202 @@ function setStatusOk() {
   document.getElementById('statusText').textContent = 'Connected';
 }
 
+// ── Performance Charts (Returns + Price with Trade Markers) ──
+
+function initReturnsChart() {
+  const container = document.getElementById('returns-chart');
+  returnsChart = LightweightCharts.createChart(container, {
+    layout: { background: { color: '#151b23' }, textColor: '#64748b', fontSize: 11, fontFamily: "'Inter', sans-serif" },
+    grid: { vertLines: { color: 'rgba(255,255,255,0.03)' }, horzLines: { color: 'rgba(255,255,255,0.03)' } },
+    crosshair: { mode: LightweightCharts.CrosshairMode.Normal, vertLine: { color: 'rgba(16,185,129,0.3)', labelBackgroundColor: '#1c2432' }, horzLine: { color: 'rgba(16,185,129,0.3)', labelBackgroundColor: '#1c2432' } },
+    rightPriceScale: { borderColor: 'rgba(255,255,255,0.06)' },
+    timeScale: { borderColor: 'rgba(255,255,255,0.06)', timeVisible: true, secondsVisible: false },
+    handleScroll: { vertTouchDrag: false },
+  });
+  returnsSeries = returnsChart.addAreaSeries({
+    topColor: 'rgba(16, 185, 129, 0.28)',
+    bottomColor: 'rgba(16, 185, 129, 0.01)',
+    lineColor: '#10b981',
+    lineWidth: 2,
+    crosshairMarkerRadius: 4,
+    priceFormat: { type: 'custom', formatter: v => (v >= 0 ? '+' : '') + v.toFixed(2) + '%' },
+  });
+  // zero baseline
+  returnsSeries.createPriceLine({ price: 0, color: 'rgba(255,255,255,0.08)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false });
+  new ResizeObserver(entries => {
+    const { width, height } = entries[0].contentRect;
+    returnsChart.applyOptions({ width, height });
+  }).observe(container);
+}
+
+function initPriceTradesChart() {
+  const container = document.getElementById('price-trades-chart');
+  priceTradesChart = LightweightCharts.createChart(container, {
+    layout: { background: { color: '#151b23' }, textColor: '#64748b', fontSize: 11, fontFamily: "'Inter', sans-serif" },
+    grid: { vertLines: { color: 'rgba(255,255,255,0.03)' }, horzLines: { color: 'rgba(255,255,255,0.03)' } },
+    crosshair: { mode: LightweightCharts.CrosshairMode.Normal, vertLine: { color: 'rgba(34,211,238,0.3)', labelBackgroundColor: '#1c2432' }, horzLine: { color: 'rgba(34,211,238,0.3)', labelBackgroundColor: '#1c2432' } },
+    rightPriceScale: { borderColor: 'rgba(255,255,255,0.06)' },
+    timeScale: { borderColor: 'rgba(255,255,255,0.06)', timeVisible: true, secondsVisible: false },
+    handleScroll: { vertTouchDrag: false },
+  });
+  priceTradesSeries = priceTradesChart.addLineSeries({
+    color: '#22d3ee',
+    lineWidth: 2,
+    crosshairMarkerRadius: 4,
+    lastValueVisible: true,
+    priceLineVisible: false,
+  });
+
+  // Tooltip on crosshair hover
+  const tooltip = document.getElementById('tradeTooltip');
+  priceTradesChart.subscribeCrosshairMove(param => {
+    if (!param || !param.time || !param.point || tradeMarkersData.length === 0) {
+      tooltip.style.display = 'none';
+      return;
+    }
+    // Find trade within 60s of crosshair time
+    const trade = tradeMarkersData.find(t => Math.abs(t.time - param.time) <= 60);
+    if (trade) {
+      tooltip.style.opacity = '1';
+      tooltip.style.display = 'block';
+      const sideIcon = trade.isLong ? '<span style="color:#10b981;font-size:1rem;">&#9650;</span>' : '<span style="color:#ef4444;font-size:1rem;">&#9660;</span>';
+      const sideLabel = trade.isLong ? 'LONG' : 'SHORT';
+      const sideColor = trade.isLong ? '#10b981' : '#ef4444';
+      tooltip.innerHTML =
+        '<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;padding-bottom:6px;border-bottom:1px solid rgba(255,255,255,0.06);">' +
+          sideIcon +
+          '<span style="color:' + sideColor + ';font-weight:700;font-size:0.9rem;">' + sideLabel + '</span>' +
+          '<span style="margin-left:auto;color:#64748b;font-size:0.7rem;">' + new Date(trade.time * 1000).toLocaleString('en-US', {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false}) + '</span>' +
+        '</div>' +
+        '<div class="trade-tooltip-row"><span class="trade-tooltip-label">Price</span><span class="trade-tooltip-value">' + formatNum(trade.price) + '</span></div>' +
+        '<div class="trade-tooltip-row"><span class="trade-tooltip-label">Quantity</span><span class="trade-tooltip-value">' + trade.quantity + '</span></div>' +
+        '<div class="trade-tooltip-row"><span class="trade-tooltip-label">Leverage</span><span class="trade-tooltip-value" style="color:#fbbf24;">' + trade.leverage + 'x</span></div>' +
+        '<div class="trade-tooltip-row"><span class="trade-tooltip-label">Margin</span><span class="trade-tooltip-value" style="color:#22d3ee;">' + formatNum(trade.margin) + ' USDT</span></div>' +
+        (trade.pnl != null ? '<div class="trade-tooltip-row" style="margin-top:4px;padding-top:4px;border-top:1px solid rgba(255,255,255,0.06);"><span class="trade-tooltip-label">Realized PnL</span><span class="trade-tooltip-value" style="color:' + (trade.pnl >= 0 ? '#10b981' : '#ef4444') + ';">' + (trade.pnl >= 0 ? '+' : '') + formatNum(trade.pnl) + '</span></div>' : '');
+
+      // Position tooltip near the crosshair
+      const chartBox = container.getBoundingClientRect();
+      let left = param.point.x + 16;
+      let top = param.point.y - 20;
+      if (left + 220 > chartBox.width) left = param.point.x - 220;
+      if (top + 180 > chartBox.height) top = Math.max(4, chartBox.height - 180);
+      if (top < 0) top = 4;
+      tooltip.style.left = left + 'px';
+      tooltip.style.top = (top + 44) + 'px';  // +44 for card header
+    } else {
+      tooltip.style.display = 'none';
+    }
+  });
+
+  new ResizeObserver(entries => {
+    const { width, height } = entries[0].contentRect;
+    priceTradesChart.applyOptions({ width, height });
+  }).observe(container);
+}
+
+async function refreshPerformanceCharts() {
+  try {
+    const [ohlcvRes, tradesRes] = await Promise.all([
+      fetch(`${API_BASE}/api/ohlcv/${currentSymbol}?window=${currentWindow}`).then(r => r.ok ? r.json() : null).catch(() => null),
+      fetch(`${API_BASE}/api/trades?symbol=${currentSymbol}&limit=200`).then(r => r.ok ? r.json() : null).catch(() => null),
+    ]);
+
+    // ── Price Line ──
+    if (ohlcvRes && ohlcvRes.data && ohlcvRes.data.length > 0) {
+      const priceData = ohlcvRes.data.map(d => ({
+        time: Math.floor(new Date(d.timestamp + 'Z').getTime() / 1000),
+        value: d.close,
+      }));
+      priceTradesSeries.setData(priceData);
+
+      const last = ohlcvRes.data[ohlcvRes.data.length - 1];
+      const first = ohlcvRes.data[0];
+      const chg = ((last.close - first.close) / first.close * 100);
+      const latestEl = document.getElementById('priceTradesLatest');
+      latestEl.innerHTML =
+        '<span class="mono text-lg font-bold text-white">' + formatNum(last.close) + '</span>' +
+        '<span class="mono text-xs px-2 py-0.5 rounded-md ' + (chg >= 0 ? 'bg-emerald-500/15 text-emerald-400' : 'bg-red-500/15 text-red-400') + '">' + (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%</span>';
+    }
+
+    // ── Trade Markers + Returns ──
+    if (tradesRes && Array.isArray(tradesRes) && tradesRes.length > 0) {
+      const sortedTrades = [...tradesRes].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+
+      // Build markers
+      tradeMarkersData = [];
+      const markers = [];
+      sortedTrades.forEach(t => {
+        if (!t.timestamp || !t.price) return;
+        const ts = t.timestamp + (t.timestamp.includes('Z') || t.timestamp.includes('+') ? '' : 'Z');
+        const time = Math.floor(new Date(ts).getTime() / 60000) * 60; // snap to minute
+        const isLong = (t.signal === 'BUY' || t.side === 'BUY');
+        const qty = parseFloat(t.quantity || 0);
+        const lev = parseInt(t.leverage || 1);
+        const price = parseFloat(t.price || 0);
+        const margin = lev > 0 ? (price * qty / lev) : 0;
+        const pnl = t.realized_pnl != null ? parseFloat(t.realized_pnl) : null;
+
+        tradeMarkersData.push({ time, isLong, price, quantity: qty, leverage: lev, margin, pnl });
+
+        markers.push({
+          time,
+          position: isLong ? 'belowBar' : 'aboveBar',
+          color: isLong ? '#10b981' : '#ef4444',
+          shape: isLong ? 'arrowUp' : 'arrowDown',
+          text: (isLong ? 'L' : 'S') + ' ' + lev + 'x \u00b7 ' + qty,
+        });
+      });
+
+      // Deduplicate by time (keep last entry per timestamp)
+      const mMap = new Map();
+      markers.forEach(m => mMap.set(m.time, m));
+      const uniqueMarkers = [...mMap.values()].sort((a, b) => a.time - b.time);
+      priceTradesSeries.setMarkers(uniqueMarkers);
+
+      // ── Cumulative Returns ──
+      let cumReturn = 0;
+      const returnsData = [];
+      sortedTrades.forEach(t => {
+        if (t.pnl_pct != null) {
+          cumReturn += parseFloat(t.pnl_pct || 0);
+          const ts = t.timestamp + (t.timestamp.includes('Z') || t.timestamp.includes('+') ? '' : 'Z');
+          const time = Math.floor(new Date(ts).getTime() / 60000) * 60;
+          returnsData.push({ time, value: cumReturn });
+        }
+      });
+
+      // Deduplicate
+      const rMap = new Map();
+      returnsData.forEach(r => rMap.set(r.time, r));
+      const uniqueReturns = [...rMap.values()].sort((a, b) => a.time - b.time);
+
+      if (uniqueReturns.length > 0) {
+        returnsSeries.setData(uniqueReturns);
+        const latestRet = uniqueReturns[uniqueReturns.length - 1].value;
+        const retEl = document.getElementById('returnsLatest');
+        retEl.innerHTML =
+          '<span class="mono text-sm font-bold ' + (latestRet >= 0 ? 'text-emerald-400' : 'text-red-400') + '">' +
+          (latestRet >= 0 ? '+' : '') + latestRet.toFixed(2) + '%</span>';
+
+        // Dynamic color: green if positive, red if negative
+        returnsSeries.applyOptions({
+          topColor: latestRet >= 0 ? 'rgba(16,185,129,0.28)' : 'rgba(239,68,68,0.28)',
+          bottomColor: latestRet >= 0 ? 'rgba(16,185,129,0.01)' : 'rgba(239,68,68,0.01)',
+          lineColor: latestRet >= 0 ? '#10b981' : '#ef4444',
+        });
+      } else {
+        returnsSeries.setData([]);
+        document.getElementById('returnsLatest').innerHTML = '<span class="mono text-sm font-bold text-slate-400">No data</span>';
+      }
+    } else {
+      priceTradesSeries.setMarkers([]);
+      tradeMarkersData = [];
+      returnsSeries.setData([]);
+      document.getElementById('returnsLatest').innerHTML = '<span class="mono text-sm font-bold text-slate-400">No trades</span>';
+    }
+  } catch(e) { console.error('refreshPerformanceCharts', e); }
+}
+
 // Refresh All
 async function refreshAll() {
   try {
@@ -786,6 +1026,7 @@ async function refreshAll() {
       refreshTradeHistory(),
       refreshDecisions(),
       refreshCollector(),
+      refreshPerformanceCharts(),
     ]);
     setStatusOk();
   } catch(e) {

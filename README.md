@@ -69,6 +69,7 @@ pip install -e .
 # 3. 安装factor strategy环境
 cd /your/path/FactorStrategyLLM
 pip install -r requirements.txt
+pip install -U firecrawl-py
 
 # 启动服务
 cd /your/path/FactorStrategyLLM
