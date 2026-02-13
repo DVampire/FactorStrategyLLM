@@ -31,11 +31,6 @@ import json
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
-try:
-    from urllib.request import urlopen, Request
-    from urllib.error import URLError
-except ImportError:
-    urlopen = None
 
 # Get project root from environment variable or fallback to relative path
 ROOT_PATH = os.environ.get(
@@ -66,10 +61,8 @@ def _query_ngrok_tunnel(port):
     Returns:
         公网 URL (str) 或 None
     """
-    if urlopen is None:
-        return None
-
     try:
+        from urllib.request import urlopen, Request
         req = Request("http://localhost:4040/api/tunnels")
         resp = urlopen(req, timeout=3)
         data = json.loads(resp.read().decode())
