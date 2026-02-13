@@ -65,6 +65,4 @@ echo ""
 # python -m langflow api-key
 
 cd "$SCRIPT_DIR"
-# python -m langflow run --env-file "${SCRIPT_DIR}/.env" --components-path ./livetrading_components
-
-LANGFLOW_SKIP_AUTH_AUTO_LOGIN=true python -m langflow run --components-path ./livetrading_components
+python -m langflow run --env-file "${SCRIPT_DIR}/.env" --components-path ./livetrading_components
