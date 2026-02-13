@@ -38,6 +38,81 @@ from langflow.schema import Data
 from langflow.schema.message import Message
 
 
+# ---------------------------------------------------------------------------
+# ngrok 隧道管理（独立函数，避免 Langflow exec 沙箱的作用域问题）
+# ---------------------------------------------------------------------------
+
+def _is_local(url):
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    return host in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
+
+
+def _get_port(url):
+    parsed = urlparse(url)
+    if parsed.port:
+        return parsed.port
+    return 443 if parsed.scheme == "https" else 80
+
+
+def _replace_base(original_url, new_base):
+    """替换 URL 的 scheme+host+port，保留 path/query/fragment。"""
+    orig = urlparse(original_url)
+    base = urlparse(new_base)
+    return urlunparse(orig._replace(scheme=base.scheme, netloc=base.netloc))
+
+
+# 隧道缓存放在函数属性上，exec 沙箱中也可访问
+def _get_or_create_tunnel(port, auth_token=""):
+    """获取或创建 ngrok 隧道，返回公网 URL。失败返回 None。"""
+    if not hasattr(_get_or_create_tunnel, "_cache"):
+        _get_or_create_tunnel._cache = {}
+
+    if port in _get_or_create_tunnel._cache:
+        return _get_or_create_tunnel._cache[port]
+
+    try:
+        from pyngrok import ngrok, conf
+
+        if auth_token:
+            conf.get_default().auth_token = auth_token
+
+        tunnel = ngrok.connect(port, "http")
+        public_url = tunnel.public_url
+        if public_url.startswith("http://"):
+            public_url = public_url.replace("http://", "https://", 1)
+
+        _get_or_create_tunnel._cache[port] = public_url
+        print(f"[Live Dashboard] ngrok tunnel: {public_url} -> localhost:{port}")
+        return public_url
+
+    except ImportError:
+        print("[Live Dashboard] pyngrok not installed. Run: pip install pyngrok")
+        return None
+    except Exception as e:
+        print(f"[Live Dashboard] Failed to start ngrok: {e}")
+        return None
+
+
+def _to_public_url(local_url, enable, auth_token=""):
+    """将 localhost URL 转公网 URL。不启用或非 localhost 则原样返回。"""
+    if not enable or not _is_local(local_url):
+        return local_url
+
+    port = _get_port(local_url)
+    if port is None:
+        return local_url
+
+    public_base = _get_or_create_tunnel(port, auth_token)
+    if public_base:
+        return _replace_base(local_url, public_base)
+    return local_url
+
+
+# ---------------------------------------------------------------------------
+# Langflow Component
+# ---------------------------------------------------------------------------
+
 class LiveDashboardComponent(Component):
     """
     Live Dashboard Component
@@ -46,10 +121,6 @@ class LiveDashboardComponent(Component):
     输出给 Live Web View 展示，或直接输出 iframe Message。
     支持 ngrok 公网隧道，让远程浏览器可访问服务器上的页面。
     """
-
-    # Class-level cache: port → ngrok public URL
-    # Prevents duplicate tunnels when component is rebuilt
-    _ngrok_tunnels: dict = {}
 
     display_name = "Live Dashboard"
     description = "构造实时交易看板 URL 并转发给 Web View 展示（支持 ngrok 公网隧道）"
@@ -97,7 +168,6 @@ class LiveDashboardComponent(Component):
 
     def _resolve_api_url(self) -> str:
         """从 HandleInput 连接或手动输入中解析 API URL（原始 localhost URL）。"""
-        # Priority 1: connected Data from Live Data component
         if hasattr(self, "api_data") and self.api_data is not None:
             data = self.api_data
             if hasattr(data, "data") and isinstance(data.data, dict):
@@ -117,92 +187,20 @@ class LiveDashboardComponent(Component):
             if isinstance(data, str) and data.strip():
                 return f"{data.strip().rstrip('/')}/dashboard"
 
-        # Priority 2: manual URL text input
         if hasattr(self, "api_url") and self.api_url and self.api_url.strip():
             base = self.api_url.strip().rstrip("/")
             return f"{base}/dashboard"
 
         return ""
 
-    # ------------------------------------------------------------------
-    # ngrok 隧道管理
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _is_local_url(url: str) -> bool:
-        """判断 URL 是否指向本地服务。"""
-        parsed = urlparse(url)
-        host = parsed.hostname or ""
-        return host in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
-
-    @staticmethod
-    def _get_port_from_url(url: str) -> int | None:
-        """从 URL 中提取端口号。"""
-        parsed = urlparse(url)
-        if parsed.port:
-            return parsed.port
-        return 443 if parsed.scheme == "https" else 80
-
-    @staticmethod
-    def _replace_base_url(original_url: str, new_base: str) -> str:
-        """替换 URL 的 scheme+host+port，保留 path/query/fragment。
-
-        Example:
-            original: http://localhost:8000/dashboard
-            new_base: https://abcd1234.ngrok-free.app
-            result:   https://abcd1234.ngrok-free.app/dashboard
-        """
-        orig = urlparse(original_url)
-        base = urlparse(new_base)
-        return urlunparse(orig._replace(scheme=base.scheme, netloc=base.netloc))
-
-    def _to_public_url(self, local_url: str) -> str:
-        """如果启用了 ngrok，将 localhost URL 转为公网 URL；否则原样返回。"""
-        if not self.enable_ngrok:
-            return local_url
-
-        if not self._is_local_url(local_url):
-            return local_url  # 已经是公网地址
-
-        port = self._get_port_from_url(local_url)
-        if port is None:
-            return local_url
-
-        # 复用已有隧道
-        if port in LiveDashboardComponent._ngrok_tunnels:
-            return self._replace_base_url(local_url, LiveDashboardComponent._ngrok_tunnels[port])
-
-        # 创建新隧道
-        try:
-            from pyngrok import ngrok, conf
-
-            auth_token = ""
-            if hasattr(self, "ngrok_auth_token") and self.ngrok_auth_token:
-                auth_token = self.ngrok_auth_token.strip()
-            if not auth_token:
-                auth_token = os.environ.get("NGROK_AUTHTOKEN", "")
-            if auth_token:
-                conf.get_default().auth_token = auth_token
-
-            tunnel = ngrok.connect(port, "http")
-            public_url = tunnel.public_url
-            if public_url.startswith("http://"):
-                public_url = public_url.replace("http://", "https://", 1)
-
-            LiveDashboardComponent._ngrok_tunnels[port] = public_url
-            print(f"[Live Dashboard] ngrok tunnel established: {public_url} -> localhost:{port}")
-            return self._replace_base_url(local_url, public_url)
-
-        except ImportError:
-            print("[Live Dashboard] pyngrok not installed. Run: pip install pyngrok")
-            return local_url
-        except Exception as e:
-            print(f"[Live Dashboard] Failed to start ngrok: {e}")
-            return local_url
-
-    # ------------------------------------------------------------------
-    # 输出
-    # ------------------------------------------------------------------
+    def _get_auth_token(self) -> str:
+        """获取 ngrok auth token。"""
+        token = ""
+        if hasattr(self, "ngrok_auth_token") and self.ngrok_auth_token:
+            token = self.ngrok_auth_token.strip()
+        if not token:
+            token = os.environ.get("NGROK_AUTHTOKEN", "")
+        return token
 
     def get_dashboard_url(self) -> Data:
         """输出 Dashboard URL 为 Data（供 Live Web View 连接）。
@@ -217,7 +215,7 @@ class LiveDashboardComponent(Component):
                 "error": "未提供 API URL，请连接 Live Data 或手动输入 API 地址",
             })
 
-        public_url = self._to_public_url(url)
+        public_url = _to_public_url(url, self.enable_ngrok, self._get_auth_token())
         return Data(data={
             "url": public_url,
             "title": "Live Trading Dashboard",
@@ -231,7 +229,7 @@ class LiveDashboardComponent(Component):
                 text="**Error:** 未提供 API URL。请连接 Live Data 组件或手动输入 API 地址。"
             )
 
-        public_url = self._to_public_url(url)
+        public_url = _to_public_url(url, self.enable_ngrok, self._get_auth_token())
         height = self.height or 750
         html = f'<iframe src="{public_url}" title="Live Trading Dashboard" height="{height}" width="100%"></iframe>'
         return Message(text=html)
