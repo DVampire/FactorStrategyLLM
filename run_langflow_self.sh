@@ -21,28 +21,28 @@ echo -e "${BLUE}========================================${NC}"
 echo ""
 
 # ── Step 1: Build frontend ──────────────────────────────
-echo -e "${YELLOW}[1/3] Building frontend...${NC}"
-cd "$FRONTEND_DIR"
-npm run build
-if [ $? -ne 0 ]; then
-    echo -e "${RED}Frontend build failed! Aborting.${NC}"
-    exit 1
-fi
-echo -e "${GREEN}Frontend build complete.${NC}"
-echo ""
+# echo -e "${YELLOW}[1/3] Building frontend...${NC}"
+# cd "$FRONTEND_DIR"
+# npm run build
+# if [ $? -ne 0 ]; then
+#     echo -e "${RED}Frontend build failed! Aborting.${NC}"
+#     exit 1
+# fi
+# echo -e "${GREEN}Frontend build complete.${NC}"
+# echo ""
 
 # ── Step 2: Deploy to langflow package ──────────────────
-echo -e "${YELLOW}[2/3] Deploying frontend to langflow package...${NC}"
-echo "  Source: ${FRONTEND_DIR}/build/"
-echo "  Target: ${LANGFLOW_STATIC_DIR}/"
-mkdir -p "${LANGFLOW_STATIC_DIR}"
-cp -r "${FRONTEND_DIR}/build/"* "${LANGFLOW_STATIC_DIR}/"
-if [ $? -ne 0 ]; then
-    echo -e "${RED}Failed to copy frontend build files! Aborting.${NC}"
-    exit 1
-fi
-echo -e "${GREEN}Frontend deployed.${NC}"
-echo ""
+# echo -e "${YELLOW}[2/3] Deploying frontend to langflow package...${NC}"
+# echo "  Source: ${FRONTEND_DIR}/build/"
+# echo "  Target: ${LANGFLOW_STATIC_DIR}/"
+# mkdir -p "${LANGFLOW_STATIC_DIR}"
+# cp -r "${FRONTEND_DIR}/build/"* "${LANGFLOW_STATIC_DIR}/"
+# if [ $? -ne 0 ]; then
+#     echo -e "${RED}Failed to copy frontend build files! Aborting.${NC}"
+#     exit 1
+# fi
+# echo -e "${GREEN}Frontend deployed.${NC}"
+# echo ""
 
 # ── Step 3: Start Langflow ──────────────────────────────
 echo -e "${YELLOW}[3/3] Starting Langflow...${NC}"
