@@ -64,9 +64,16 @@ conda activate fs
 cd libs/langflow
 pip install poetry
 poetry install
-pip install -e .
+# 安装前端
 cd src/frontend
 npm install
+# 安装后端和lfx
+cd ../..
+# conda run -n fs pip install --no-deps -e src/lfx 2>&1
+# conda run -n fs pip install --no-deps -e src/backend/base 2>&1
+# 安装langflow
+pip install -e .
+
 
 # 3. 安装factor strategy环境
 cd /your/path/FactorStrategyLLM

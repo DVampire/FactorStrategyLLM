@@ -35,6 +35,7 @@ echo ""
 echo -e "${YELLOW}[2/3] Deploying frontend to langflow package...${NC}"
 echo "  Source: ${FRONTEND_DIR}/build/"
 echo "  Target: ${LANGFLOW_STATIC_DIR}/"
+mkdir -p "${LANGFLOW_STATIC_DIR}"
 cp -r "${FRONTEND_DIR}/build/"* "${LANGFLOW_STATIC_DIR}/"
 if [ $? -ne 0 ]; then
     echo -e "${RED}Failed to copy frontend build files! Aborting.${NC}"
