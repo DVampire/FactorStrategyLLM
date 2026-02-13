@@ -38,11 +38,6 @@ from langflow.schema import Data
 from langflow.schema.message import Message
 
 
-# Module-level cache: port → ngrok public URL
-# Prevents duplicate tunnels when component is rebuilt
-_ngrok_tunnels: dict[int, str] = {}
-
-
 class LiveDashboardComponent(Component):
     """
     Live Dashboard Component
@@ -51,6 +46,10 @@ class LiveDashboardComponent(Component):
     输出给 Live Web View 展示，或直接输出 iframe Message。
     支持 ngrok 公网隧道，让远程浏览器可访问服务器上的页面。
     """
+
+    # Class-level cache: port → ngrok public URL
+    # Prevents duplicate tunnels when component is rebuilt
+    _ngrok_tunnels: dict = {}
 
     display_name = "Live Dashboard"
     description = "构造实时交易看板 URL 并转发给 Web View 展示（支持 ngrok 公网隧道）"
@@ -170,8 +169,8 @@ class LiveDashboardComponent(Component):
             return local_url
 
         # 复用已有隧道
-        if port in _ngrok_tunnels:
-            return self._replace_base_url(local_url, _ngrok_tunnels[port])
+        if port in LiveDashboardComponent._ngrok_tunnels:
+            return self._replace_base_url(local_url, LiveDashboardComponent._ngrok_tunnels[port])
 
         # 创建新隧道
         try:
@@ -190,7 +189,7 @@ class LiveDashboardComponent(Component):
             if public_url.startswith("http://"):
                 public_url = public_url.replace("http://", "https://", 1)
 
-            _ngrok_tunnels[port] = public_url
+            LiveDashboardComponent._ngrok_tunnels[port] = public_url
             print(f"[Live Dashboard] ngrok tunnel established: {public_url} -> localhost:{port}")
             return self._replace_base_url(local_url, public_url)
 
