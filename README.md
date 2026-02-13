@@ -65,6 +65,8 @@ cd libs/langflow
 pip install poetry
 poetry install
 pip install -e .
+cd src/frontend
+npm install
 
 # 3. 安装factor strategy环境
 cd /your/path/FactorStrategyLLM
