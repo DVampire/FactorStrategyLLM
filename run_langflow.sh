@@ -61,5 +61,10 @@ echo ""
 echo -e "${GREEN}Access Langflow at: http://localhost:7860${NC}"
 echo ""
 
+# Get secret key
+# python -m langflow api-key
+
 cd "$SCRIPT_DIR"
-LANGFLOW_SKIP_AUTH_AUTO_LOGIN=true python -m langflow run --components-path ./livetrading_components
+# python -m langflow run --env-file "${SCRIPT_DIR}/.env" --components-path ./livetrading_components
+
+LANGFLOW_AUTO_LOGIN=false python -m langflow run --components-path ./livetrading_components
