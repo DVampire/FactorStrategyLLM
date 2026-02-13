@@ -76,5 +76,5 @@ pip install -U firecrawl-py
 # 启动服务
 cd /your/path/FactorStrategyLLM
 export FACTOR_STRATEGY_LLM_ROOT=/your/path/FactorStrategyLLM
-LANGFLOW_AUTO_LOGIN=false python -m langflow run --components-path ./langflow_components
+bash run_langflow_autologin.sh
 ```
