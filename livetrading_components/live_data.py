@@ -115,6 +115,7 @@ tailwind.config = {
       </div>
       <span class="text-base font-semibold tracking-tight">Live Trading</span>
       <span class="text-xs text-slate-500 font-medium ml-1">Dashboard</span>
+      <span class="text-[0.6rem] text-slate-600 font-mono ml-2 px-1.5 py-0.5 rounded bg-white/[0.03] border border-white/[0.04]">v1.0.0</span>
     </div>
     <div class="flex items-center gap-4">
       <div class="flex items-center gap-2">
