@@ -883,17 +883,23 @@ function initPriceTradesChart() {
       const sideLabel = sig;
       const sideColor = isClose ? '#fbbf24' : trade.isLong ? '#10b981' : '#ef4444';
       const statusBadge = trade.status ? '<span style="margin-left:6px;font-size:0.65rem;padding:1px 6px;border-radius:4px;background:' + (trade.status === 'ORDERED' || trade.status === 'EXECUTED' ? 'rgba(16,185,129,0.15);color:#10b981' : trade.status === 'DRY_RUN' ? 'rgba(59,130,246,0.15);color:#60a5fa' : 'rgba(255,255,255,0.05);color:#64748b') + ';">' + trade.status + '</span>' : '';
+      const strategyLine = trade.strategy_name ? '<div class="trade-tooltip-row"><span class="trade-tooltip-label">Strategy</span><span class="trade-tooltip-value" style="color:#a78bfa;">' + trade.strategy_name + '</span></div>' : '';
+      const tpLine = trade.take_profit != null ? '<div class="trade-tooltip-row"><span class="trade-tooltip-label">Take Profit</span><span class="trade-tooltip-value" style="color:#10b981;">' + formatNum(trade.take_profit) + '</span></div>' : '';
+      const slLine = trade.stop_loss != null ? '<div class="trade-tooltip-row"><span class="trade-tooltip-label">Stop Loss</span><span class="trade-tooltip-value" style="color:#ef4444;">' + formatNum(trade.stop_loss) + '</span></div>' : '';
+      const sourceBadge = trade.source ? '<span style="margin-left:4px;font-size:0.6rem;padding:1px 4px;border-radius:3px;background:rgba(255,255,255,0.04);color:#64748b;">' + trade.source + '</span>' : '';
       tooltip.innerHTML =
         '<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;padding-bottom:6px;border-bottom:1px solid rgba(255,255,255,0.06);">' +
           sideIcon +
           '<span style="color:' + sideColor + ';font-weight:700;font-size:0.9rem;">' + sideLabel + '</span>' +
-          statusBadge +
+          statusBadge + sourceBadge +
           '<span style="margin-left:auto;color:#64748b;font-size:0.7rem;">' + new Date(trade.time * 1000).toLocaleString('en-US', {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false}) + '</span>' +
         '</div>' +
+        strategyLine +
         '<div class="trade-tooltip-row"><span class="trade-tooltip-label">Price</span><span class="trade-tooltip-value">' + formatNum(trade.price) + '</span></div>' +
         '<div class="trade-tooltip-row"><span class="trade-tooltip-label">Quantity</span><span class="trade-tooltip-value">' + trade.quantity + '</span></div>' +
         '<div class="trade-tooltip-row"><span class="trade-tooltip-label">Leverage</span><span class="trade-tooltip-value" style="color:#fbbf24;">' + trade.leverage + 'x</span></div>' +
         '<div class="trade-tooltip-row"><span class="trade-tooltip-label">Margin</span><span class="trade-tooltip-value" style="color:#22d3ee;">' + formatNum(trade.margin) + ' USDT</span></div>' +
+        tpLine + slLine +
         (trade.pnl != null ? '<div class="trade-tooltip-row" style="margin-top:4px;padding-top:4px;border-top:1px solid rgba(255,255,255,0.06);"><span class="trade-tooltip-label">Realized PnL</span><span class="trade-tooltip-value" style="color:' + (trade.pnl >= 0 ? '#10b981' : '#ef4444') + ';">' + (trade.pnl >= 0 ? '+' : '') + formatNum(trade.pnl) + '</span></div>' : '');
 
       // Position tooltip near the crosshair
@@ -918,97 +924,103 @@ function initPriceTradesChart() {
 
 async function refreshPerformanceCharts() {
   try {
-    const [ohlcvRes, decisionsRes, tradesRes] = await Promise.all([
-      fetch(`${API_BASE}/api/ohlcv/${currentSymbol}?window=${currentWindow}`).then(r => r.ok ? r.json() : null).catch(() => null),
-      fetch(`${API_BASE}/api/decisions?symbol=${currentSymbol}&limit=500`).then(r => r.ok ? r.json() : null).catch(() => null),
-      fetch(`${API_BASE}/api/trades?symbol=${currentSymbol}&limit=200`).then(r => r.ok ? r.json() : null).catch(() => null),
-    ]);
+    // ── 单一端点获取全部 dashboard 数据 ──
+    const perfRes = await fetch(
+      `${API_BASE}/api/dashboard/performance?symbol=${currentSymbol}&window=${currentWindow}`
+    ).then(r => r.ok ? r.json() : null).catch(() => null);
 
-    // ── Price Line + Cumulative Returns from OHLCV ──
-    if (ohlcvRes && ohlcvRes.data && ohlcvRes.data.length > 0) {
-      const priceData = ohlcvRes.data.map(d => ({
+    if (!perfRes) return;
+
+    const { equity_curve, signals, ohlcv } = perfRes;
+
+    // ══════════════════════════════════════════════════════
+    // 1. Price Line (from ohlcv)
+    // ══════════════════════════════════════════════════════
+    if (ohlcv && ohlcv.length > 0) {
+      const priceData = ohlcv.map(d => ({
         time: Math.floor(new Date(d.timestamp + 'Z').getTime() / 1000),
         value: d.close,
       }));
       priceTradesSeries.setData(priceData);
 
-      const last = ohlcvRes.data[ohlcvRes.data.length - 1];
-      const first = ohlcvRes.data[0];
+      const last = ohlcv[ohlcv.length - 1];
+      const first = ohlcv[0];
       const chg = ((last.close - first.close) / first.close * 100);
       const latestEl = document.getElementById('priceTradesLatest');
       latestEl.innerHTML =
         '<span class="mono text-lg font-bold text-white">' + formatNum(last.close) + '</span>' +
         '<span class="mono text-xs px-2 py-0.5 rounded-md ' + (chg >= 0 ? 'bg-emerald-500/15 text-emerald-400' : 'bg-red-500/15 text-red-400') + '">' + (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%</span>';
+    }
 
-      // ── Cumulative Returns: price-based % change from start ──
-      const basePrice = first.close;
-      const returnsData = ohlcvRes.data.map(d => ({
-        time: Math.floor(new Date(d.timestamp + 'Z').getTime() / 1000),
-        value: ((d.close - basePrice) / basePrice) * 100,
-      }));
-      // Deduplicate
+    // ══════════════════════════════════════════════════════
+    // 2. Cumulative Returns (from equity_curve)
+    // ══════════════════════════════════════════════════════
+    if (equity_curve && equity_curve.length > 0) {
       const rMap = new Map();
-      returnsData.forEach(r => rMap.set(r.time, r));
+      equity_curve.forEach(e => {
+        const ts = e.timestamp + (e.timestamp.includes('Z') || e.timestamp.includes('+') ? '' : 'Z');
+        const t = Math.floor(new Date(ts).getTime() / 1000);
+        rMap.set(t, { time: t, value: e.return_pct });
+      });
       const uniqueReturns = [...rMap.values()].sort((a, b) => a.time - b.time);
 
-      if (uniqueReturns.length > 0) {
-        returnsSeries.setData(uniqueReturns);
-        const latestRet = uniqueReturns[uniqueReturns.length - 1].value;
-        const retEl = document.getElementById('returnsLatest');
-        retEl.innerHTML =
-          '<span class="mono text-sm font-bold ' + (latestRet >= 0 ? 'text-emerald-400' : 'text-red-400') + '">' +
-          (latestRet >= 0 ? '+' : '') + latestRet.toFixed(2) + '%</span>';
-        returnsSeries.applyOptions({
-          topColor: latestRet >= 0 ? 'rgba(16,185,129,0.28)' : 'rgba(239,68,68,0.28)',
-          bottomColor: latestRet >= 0 ? 'rgba(16,185,129,0.01)' : 'rgba(239,68,68,0.01)',
-          lineColor: latestRet >= 0 ? '#10b981' : '#ef4444',
-        });
-      } else {
-        returnsSeries.setData([]);
-        document.getElementById('returnsLatest').innerHTML = '<span class="mono text-sm font-bold text-slate-400">No data</span>';
-      }
+      returnsSeries.setData(uniqueReturns);
+      const latestRet = uniqueReturns[uniqueReturns.length - 1].value;
+      const retEl = document.getElementById('returnsLatest');
+      retEl.innerHTML =
+        '<span class="mono text-sm font-bold ' + (latestRet >= 0 ? 'text-emerald-400' : 'text-red-400') + '">' +
+        (latestRet >= 0 ? '+' : '') + latestRet.toFixed(2) + '%</span>';
+      returnsSeries.applyOptions({
+        topColor: latestRet >= 0 ? 'rgba(16,185,129,0.28)' : 'rgba(239,68,68,0.28)',
+        bottomColor: latestRet >= 0 ? 'rgba(16,185,129,0.01)' : 'rgba(239,68,68,0.01)',
+        lineColor: latestRet >= 0 ? '#10b981' : '#ef4444',
+      });
     } else {
       returnsSeries.setData([]);
       document.getElementById('returnsLatest').innerHTML = '<span class="mono text-sm font-bold text-slate-400">No data</span>';
     }
 
-    // ── BUY/SELL Signal Markers from strategy decisions ──
+    // ══════════════════════════════════════════════════════
+    // 3. BUY/SELL/CLOSE Signal Markers (from merged signals)
+    // ══════════════════════════════════════════════════════
     tradeMarkersData = [];
     const markers = [];
 
-    // Source 1: strategy decisions (BUY/SELL/CLOSE signals)
-    if (decisionsRes && Array.isArray(decisionsRes) && decisionsRes.length > 0) {
-      const sortedDecisions = [...decisionsRes].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
-      sortedDecisions.forEach(d => {
-        const sig = (d.signal || '').toUpperCase();
-        if (sig === 'HOLD' || sig === '') return; // skip HOLD
-        if (!d.timestamp || !d.price) return;
-        const ts = d.timestamp + (d.timestamp.includes('Z') || d.timestamp.includes('+') ? '' : 'Z');
+    if (signals && signals.length > 0) {
+      signals.forEach(s => {
+        const sig = (s.signal || '').toUpperCase();
+        if (sig === 'HOLD' || sig === '' || sig === 'TRAILING_STOP_UPDATE') return;
+        if (!s.timestamp || !s.price) return;
+
+        const ts = s.timestamp + (s.timestamp.includes('Z') || s.timestamp.includes('+') ? '' : 'Z');
         const time = Math.floor(new Date(ts).getTime() / 60000) * 60; // snap to minute
         const isLong = (sig === 'BUY');
         const isClose = (sig === 'CLOSE');
-        const price = parseFloat(d.price || 0);
-        const lev = parseInt(d.leverage || 1);
-        const equity = parseFloat(d.equity || 0);
-        const qty = lev > 0 && price > 0 ? parseFloat(((equity / price) * lev * 0.2).toFixed(3)) : 0;
-        // Use current_pos to estimate qty if available
-        const posQty = Math.abs(parseFloat(d.current_pos || 0));
-        const displayQty = posQty > 0 ? posQty : qty;
-        const margin = lev > 0 && price > 0 ? (price * displayQty / lev) : 0;
-        const status = d.status || '';
+        const price = parseFloat(s.price || 0);
+        const qty = parseFloat(s.quantity || 0);
+        const lev = parseInt(s.leverage || 1);
+        const margin = lev > 0 && price > 0 ? (price * qty / lev) : 0;
+        const pnl = s.realized_pnl != null ? parseFloat(s.realized_pnl) : null;
+        const status = s.status || '';
+        const source = s.source || '';
 
         tradeMarkersData.push({
-          time, isLong, price, quantity: displayQty, leverage: lev,
-          margin, pnl: null, signal: sig, status,
+          time, isLong, price, quantity: qty, leverage: lev,
+          margin, pnl, signal: sig, status, source,
+          strategy_name: s.strategy_name || '',
+          take_profit: s.take_profit,
+          stop_loss: s.stop_loss,
         });
 
+        // Build chart markers
+        const qtyLabel = qty > 0 ? (' \u00b7 ' + qty) : '';
         if (isClose) {
           markers.push({
             time,
             position: 'aboveBar',
             color: '#fbbf24',
             shape: 'circle',
-            text: 'CLOSE',
+            text: 'CLOSE' + qtyLabel,
           });
         } else {
           markers.push({
@@ -1016,44 +1028,18 @@ async function refreshPerformanceCharts() {
             position: isLong ? 'belowBar' : 'aboveBar',
             color: isLong ? '#10b981' : '#ef4444',
             shape: isLong ? 'arrowUp' : 'arrowDown',
-            text: (isLong ? 'BUY' : 'SELL') + ' ' + lev + 'x',
+            text: (isLong ? 'BUY' : 'SELL') + ' ' + lev + 'x' + qtyLabel,
           });
         }
       });
     }
 
-    // Source 2: trade log (has actual executed qty)
-    if (tradesRes && Array.isArray(tradesRes) && tradesRes.length > 0) {
-      tradesRes.forEach(t => {
-        if (!t.timestamp || !t.price) return;
-        const ts = t.timestamp + (t.timestamp.includes('Z') || t.timestamp.includes('+') ? '' : 'Z');
-        const time = Math.floor(new Date(ts).getTime() / 60000) * 60;
-        const isLong = (t.signal === 'BUY' || t.side === 'BUY');
-        const qty = parseFloat(t.quantity || 0);
-        const lev = parseInt(t.leverage || 1);
-        const price = parseFloat(t.price || 0);
-        const margin = lev > 0 ? (price * qty / lev) : 0;
-        const pnl = t.realized_pnl != null ? parseFloat(t.realized_pnl) : null;
-
-        // Override decision markers with actual trade data (same timestamp)
-        tradeMarkersData.push({ time, isLong, price, quantity: qty, leverage: lev, margin, pnl, signal: isLong ? 'BUY' : 'SELL', status: 'EXECUTED' });
-        markers.push({
-          time,
-          position: isLong ? 'belowBar' : 'aboveBar',
-          color: isLong ? '#10b981' : '#ef4444',
-          shape: isLong ? 'arrowUp' : 'arrowDown',
-          text: (isLong ? 'BUY' : 'SELL') + ' ' + lev + 'x \u00b7 ' + qty,
-        });
-      });
-    }
-
-    // Deduplicate by time (trade log overrides decisions)
+    // Deduplicate by time (keep last)
     const mMap = new Map();
     markers.forEach(m => mMap.set(m.time, m));
     const uniqueMarkers = [...mMap.values()].sort((a, b) => a.time - b.time);
     priceTradesSeries.setMarkers(uniqueMarkers);
 
-    // Deduplicate tradeMarkersData for tooltip (keep last per time)
     const tdMap = new Map();
     tradeMarkersData.forEach(t => tdMap.set(t.time, t));
     tradeMarkersData = [...tdMap.values()].sort((a, b) => a.time - b.time);

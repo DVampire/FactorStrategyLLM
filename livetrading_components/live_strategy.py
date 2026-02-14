@@ -409,6 +409,16 @@ class _StrategyRunner:
                 entry["leverage"] = leverage
                 entry["risk"] = result.get("risk", {})
 
+                # 提取订单中的 quantity / tp / sl 供决策记录使用
+                if order:
+                    entry["order_quantity"] = order.get("quantity", 0.0)
+                    entry["order_take_profit"] = order.get("take_profit")
+                    entry["order_stop_loss"] = order.get("stop_loss")
+                else:
+                    entry["order_quantity"] = 0.0
+                    entry["order_take_profit"] = None
+                    entry["order_stop_loss"] = None
+
                 # Agent 元策略额外信息（仅 agent_futures 有此字段）
                 agent_meta = result.get("agent_meta")
                 if agent_meta:
@@ -513,16 +523,22 @@ class _StrategyRunner:
             # ── 8. 上报决策记录到 API ─────────────────────────
             try:
                 risk = entry.get("risk", {})
+                order_qty = entry.get("order_quantity", 0.0)
+                order_price = entry.get("price", 0)
                 decision_record = {
                     "timestamp": entry.get("timestamp", ""),
                     "symbol": self.symbol,
-                    "strategy": self.strategy_name,
+                    "strategy_name": self.strategy_name,
                     "signal": entry.get("signal", entry.get("status", "UNKNOWN")),
-                    "price": entry.get("price", 0),
+                    "price": order_price,
                     "current_pos": entry.get("current_pos", 0),
                     "equity": entry.get("equity", 0),
                     "atr": entry.get("atr", 0),
                     "leverage": entry.get("leverage", 1),
+                    "quantity": order_qty,
+                    "notional": round(order_price * order_qty, 4) if order_qty else 0,
+                    "take_profit": entry.get("order_take_profit"),
+                    "stop_loss": entry.get("order_stop_loss"),
                     "score": risk.get("score", 0) if isinstance(risk, dict) else 0,
                     "hold_bars": risk.get("hold_bars", 0) if isinstance(risk, dict) else 0,
                     "cooldown": risk.get("cooldown_remaining", 0) if isinstance(risk, dict) else 0,

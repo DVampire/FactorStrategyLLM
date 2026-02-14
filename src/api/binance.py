@@ -446,6 +446,11 @@ class OHLCVDatabase:
                     equity          REAL    DEFAULT 0,
                     atr             REAL    DEFAULT 0,
                     leverage        INTEGER DEFAULT 1,
+                    quantity        REAL    DEFAULT 0,
+                    notional        REAL    DEFAULT 0,
+                    strategy_name   TEXT    DEFAULT '',
+                    take_profit     REAL,
+                    stop_loss       REAL,
                     score           REAL    DEFAULT 0,
                     hold_bars       INTEGER DEFAULT 0,
                     cooldown        INTEGER DEFAULT 0,
@@ -465,22 +470,6 @@ class OHLCVDatabase:
                 CREATE INDEX IF NOT EXISTS idx_strategy_decisions_symbol_ts
                 ON strategy_decisions (symbol, timestamp DESC)
             """)
-            # ── 兼容旧数据库: 为已有表补充 agent_* 列 ──
-            _agent_cols = [
-                ("agent_active_strategy", "TEXT DEFAULT ''"),
-                ("agent_reasoning", "TEXT DEFAULT ''"),
-                ("agent_hold_bars_remaining", "INTEGER DEFAULT 0"),
-                ("agent_period_pnl_pct", "REAL DEFAULT 0"),
-                ("agent_period_trades", "INTEGER DEFAULT 0"),
-                ("agent_pending_switch", "INTEGER DEFAULT 0"),
-            ]
-            for col_name, col_def in _agent_cols:
-                try:
-                    conn.execute(
-                        f"ALTER TABLE strategy_decisions ADD COLUMN {col_name} {col_def}"
-                    )
-                except Exception:
-                    pass  # 列已存在，忽略
             conn.commit()
 
     @contextmanager
@@ -573,7 +562,9 @@ class OHLCVDatabase:
 
     _DECISION_COLS = [
         "timestamp", "symbol", "signal", "price", "current_pos",
-        "equity", "atr", "leverage", "score", "hold_bars",
+        "equity", "atr", "leverage",
+        "quantity", "notional", "strategy_name", "take_profit", "stop_loss",
+        "score", "hold_bars",
         "cooldown", "consecutive_losses", "trailing_sl",
         "status", "note",
         # Agent 元策略附加字段
@@ -630,6 +621,172 @@ class OHLCVDatabase:
                 (keep_count,),
             )
             conn.commit()
+
+    # ==================================================================
+    # Dashboard 聚合查询
+    # ==================================================================
+
+    def get_dashboard_performance(
+        self,
+        symbol: Optional[str] = None,
+        window_minutes: int = 60,
+    ) -> dict:
+        """为 dashboard 返回合并后的数据: equity_curve + signals + ohlcv.
+
+        - equity_curve: 从 strategy_decisions 取 (timestamp, equity)，计算 return_pct
+        - signals: 合并 strategy_decisions(非 HOLD 信号) 和 trade_log，
+          trade_log 的执行记录会覆盖同时间窗口内的决策记录
+        - ohlcv: 最近 window_minutes 分钟的 K 线数据
+        """
+        cutoff = (
+            datetime.now(tz=timezone.utc) - timedelta(minutes=window_minutes)
+        ).strftime("%Y-%m-%d %H:%M:%S")
+
+        sym_clause = "AND symbol = ?" if symbol else ""
+        sym_params: list = [symbol] if symbol else []
+
+        with self._connect() as conn:
+            # ── 1. Equity curve from strategy_decisions ──
+            cur = conn.execute(
+                f"""
+                SELECT timestamp, equity
+                FROM strategy_decisions
+                WHERE timestamp >= ? {sym_clause}
+                ORDER BY timestamp ASC
+                """,
+                [cutoff] + sym_params,
+            )
+            eq_rows = cur.fetchall()
+            equity_curve: list = []
+            if eq_rows:
+                first_equity = eq_rows[0][1] if eq_rows[0][1] else 0
+                for ts, eq in eq_rows:
+                    ret_pct = (
+                        ((eq - first_equity) / first_equity * 100)
+                        if first_equity > 0
+                        else 0.0
+                    )
+                    equity_curve.append({
+                        "timestamp": ts,
+                        "equity": eq,
+                        "return_pct": round(ret_pct, 4),
+                    })
+
+            # ── 2. Signals: non-HOLD decisions ──
+            cur = conn.execute(
+                f"""
+                SELECT timestamp, symbol, signal, price, current_pos,
+                       equity, leverage, quantity, notional,
+                       strategy_name, take_profit, stop_loss, status, note
+                FROM strategy_decisions
+                WHERE timestamp >= ? {sym_clause}
+                  AND signal != 'HOLD' AND signal != ''
+                ORDER BY timestamp ASC
+                """,
+                [cutoff] + sym_params,
+            )
+            dec_cols = [d[0] for d in cur.description]
+            decisions = [dict(zip(dec_cols, row)) for row in cur.fetchall()]
+
+            # ── 3. Executed trades from trade_log ──
+            cur = conn.execute(
+                f"""
+                SELECT timestamp, symbol, side, signal, quantity, price,
+                       leverage, notional, take_profit, stop_loss,
+                       realized_pnl, pnl_pct, fee, strategy_name, status
+                FROM trade_log
+                WHERE timestamp >= ? {sym_clause}
+                ORDER BY timestamp ASC
+                """,
+                [cutoff] + sym_params,
+            )
+            trade_cols = [d[0] for d in cur.description]
+            trades = [dict(zip(trade_cols, row)) for row in cur.fetchall()]
+
+            # ── 4. Merge: build unified signals list ──
+            # Use trade_log as the authoritative source for executed trades.
+            # For each trade, try to match a decision within ±120s.
+            # Unmatched decisions are kept as "signal-only" entries.
+            matched_decision_ts: set = set()
+            merged_signals: list = []
+
+            for t in trades:
+                t_ts = t["timestamp"]
+                # Try to find matching decision
+                best_match = None
+                for d in decisions:
+                    d_ts = d["timestamp"]
+                    try:
+                        diff = abs(
+                            (datetime.strptime(t_ts, "%Y-%m-%d %H:%M:%S")
+                             - datetime.strptime(d_ts, "%Y-%m-%d %H:%M:%S")).total_seconds()
+                        )
+                        if diff <= 120 and d_ts not in matched_decision_ts:
+                            if best_match is None or diff < best_match[1]:
+                                best_match = (d, diff)
+                    except Exception:
+                        continue
+
+                entry = {
+                    "timestamp": t_ts,
+                    "symbol": t.get("symbol", ""),
+                    "signal": t.get("signal") or t.get("side", ""),
+                    "price": t.get("price", 0),
+                    "quantity": t.get("quantity", 0),
+                    "leverage": t.get("leverage", 1),
+                    "notional": t.get("notional", 0),
+                    "take_profit": t.get("take_profit"),
+                    "stop_loss": t.get("stop_loss"),
+                    "realized_pnl": t.get("realized_pnl"),
+                    "pnl_pct": t.get("pnl_pct"),
+                    "fee": t.get("fee"),
+                    "strategy_name": t.get("strategy_name", ""),
+                    "status": "EXECUTED",
+                    "source": "trade_log",
+                }
+                if best_match:
+                    matched_decision_ts.add(best_match[0]["timestamp"])
+                    # Enrich with decision data if trade is missing info
+                    d = best_match[0]
+                    if not entry["strategy_name"]:
+                        entry["strategy_name"] = d.get("strategy_name", "")
+                merged_signals.append(entry)
+
+            # Add unmatched decisions (signals that weren't executed)
+            for d in decisions:
+                if d["timestamp"] in matched_decision_ts:
+                    continue
+                merged_signals.append({
+                    "timestamp": d["timestamp"],
+                    "symbol": d.get("symbol", ""),
+                    "signal": d.get("signal", ""),
+                    "price": d.get("price", 0),
+                    "quantity": d.get("quantity", 0),
+                    "leverage": d.get("leverage", 1),
+                    "notional": d.get("notional", 0),
+                    "take_profit": d.get("take_profit"),
+                    "stop_loss": d.get("stop_loss"),
+                    "realized_pnl": None,
+                    "pnl_pct": None,
+                    "fee": None,
+                    "strategy_name": d.get("strategy_name", ""),
+                    "status": d.get("status", ""),
+                    "source": "decision",
+                })
+
+            # Sort merged signals by timestamp
+            merged_signals.sort(key=lambda x: x["timestamp"])
+
+            # ── 5. OHLCV data ──
+            ohlcv_rows = self.query_latest(
+                symbol or "", window_minutes=window_minutes
+            ) if symbol else []
+
+        return {
+            "equity_curve": equity_curve,
+            "signals": merged_signals,
+            "ohlcv": ohlcv_rows,
+        }
 
     # ==================================================================
     # 交易记录 (trade_log) — 写入 / 查询 / 统计
@@ -2784,6 +2941,26 @@ def create_app(
             symbol=symbol.upper() if symbol else None,
             limit=limit,
             offset=offset,
+        )
+
+    # =======================================================================
+    # Dashboard (聚合)
+    # =======================================================================
+
+    @app.get("/api/dashboard/performance", tags=["Dashboard"])
+    async def dashboard_performance(
+        symbol: Optional[str] = Query(None, description="交易对 (如 BTCUSDT)"),
+        window: int = Query(60, ge=1, le=43200, description="最近 N 分钟的数据窗口"),
+    ):
+        """返回 dashboard 所需的聚合数据: equity_curve + signals + ohlcv.
+
+        - **equity_curve**: 从 strategy_decisions 提取权益曲线及累计收益率
+        - **signals**: 合并 strategy_decisions 与 trade_log，以 trade_log 为准
+        - **ohlcv**: 最近 window 分钟的 K 线数据
+        """
+        return db.get_dashboard_performance(
+            symbol=symbol.upper() if symbol else None,
+            window_minutes=window,
         )
 
     # =======================================================================
