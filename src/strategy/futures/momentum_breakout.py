@@ -83,8 +83,8 @@ class MomentumBreakoutStrategy(Strategy):
     trailing_atr_mult: float = Field(default=1.5, description="追踪止损间距 = 1.5× ATR")
     min_leverage: int = Field(default=5, description="最小杠杆 5 倍")
     max_leverage: int = Field(default=8, description="最大杠杆 8 倍")
-    min_notional_pct: float = Field(default=0.10, description="最小名义价值 10% 权益")
-    max_notional_pct: float = Field(default=0.20, description="最大名义价值 20% 权益")
+    min_notional_pct: float = Field(default=0.50, description="最小名义价值 50% 权益")
+    max_notional_pct: float = Field(default=1.0, description="最大名义价值 100% 权益")
     fee_rate: float = Field(default=DEFAULT_TAKER_FEE, description="单边手续费率")
 
     # ── 信号参数 ──────────────────────────────────────────────

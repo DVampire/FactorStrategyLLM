@@ -72,8 +72,8 @@ class MeanReversionStrategy(Strategy):
     atr_sl_multiplier: float = Field(default=2.0, description="止损 = 2× ATR")
     min_leverage: int = Field(default=3, description="最小杠杆")
     max_leverage: int = Field(default=5, description="最大杠杆 5 倍")
-    min_notional_pct: float = Field(default=0.05, description="最小名义价值 5%")
-    max_notional_pct: float = Field(default=0.15, description="最大名义价值 15%")
+    min_notional_pct: float = Field(default=0.50, description="最小名义价值 50%")
+    max_notional_pct: float = Field(default=1.0, description="最大名义价值 100%")
 
     # ── 手续费 ────────────────────────────────────────────────
     fee_rate: float = Field(default=DEFAULT_TAKER_FEE, description="单边手续费率")

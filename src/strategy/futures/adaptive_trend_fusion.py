@@ -272,8 +272,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
     # ── 硬性限制（约束所有动态仓位模式） ──────────────────────
     min_leverage: int = Field(default=5, description="最小杠杆倍数")
     max_leverage: int = Field(default=10, description="最大杠杆倍数（10 倍封顶控制风险）")
-    min_notional_pct: float = Field(default=0.10, description="最小名义价值占权益比例（10%）")
-    max_notional_pct: float = Field(default=0.20, description="最大名义价值占权益比例（20%）")
+    min_notional_pct: float = Field(default=0.50, description="最小名义价值占权益比例（50%）")
+    max_notional_pct: float = Field(default=1.0, description="最大名义价值占权益比例（100%）")
 
     # ── 止盈 / 止损 ──────────────────────────────────────────
     #   追踪止损（默认）: 止损跟随最佳价格，间距 = atr_sl_multiplier × ATR。

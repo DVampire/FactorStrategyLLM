@@ -84,8 +84,8 @@ class VolatilityGridStrategy(Strategy):
     risk_per_grid: float = Field(default=0.01, description="每层网格风险 1% 权益")
     min_leverage: int = Field(default=2, description="最小杠杆 2 倍")
     max_leverage: int = Field(default=3, description="最大杠杆 3 倍")
-    per_grid_notional_pct: float = Field(default=0.05, description="每层名义价值 5% 权益")
-    max_total_notional_pct: float = Field(default=0.15, description="总名义价值 15% 权益上限")
+    per_grid_notional_pct: float = Field(default=0.15, description="每层名义价值 15% 权益")
+    max_total_notional_pct: float = Field(default=1.0, description="总名义价值 100% 权益上限")
     fee_rate: float = Field(default=DEFAULT_TAKER_FEE, description="单边手续费率")
 
     # ── 风控 ──────────────────────────────────────────────────

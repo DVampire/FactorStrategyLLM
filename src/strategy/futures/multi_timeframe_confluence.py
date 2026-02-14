@@ -89,8 +89,8 @@ class MultiTimeframeConfluenceStrategy(Strategy):
     trailing_atr_mult: float = Field(default=1.5, description="追踪止损间距 = 1.5× ATR")
     min_leverage: int = Field(default=5, description="最小杠杆")
     max_leverage: int = Field(default=7, description="最大杠杆 7 倍")
-    min_notional_pct: float = Field(default=0.10, description="最小名义价值 10%")
-    max_notional_pct: float = Field(default=0.20, description="最大名义价值 20%")
+    min_notional_pct: float = Field(default=0.50, description="最小名义价值 50%")
+    max_notional_pct: float = Field(default=1.0, description="最大名义价值 100%")
     fee_rate: float = Field(default=DEFAULT_TAKER_FEE, description="单边手续费率")
 
     # ── 多时间框架参数 ────────────────────────────────────────

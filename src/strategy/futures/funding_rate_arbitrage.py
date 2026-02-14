@@ -78,10 +78,10 @@ class FundingRateArbitrageStrategy(Strategy):
     )
     min_leverage: int = Field(default=2, description="最小杠杆 2 倍")
     max_leverage: int = Field(default=3, description="最大杠杆 3 倍")
-    min_notional_pct: float = Field(default=0.05, description="最小名义价值 5% 权益")
+    min_notional_pct: float = Field(default=0.50, description="最小名义价值 50% 权益")
     max_notional_pct: float = Field(
-        default=0.15,
-        description="最大名义价值 15% 权益（适度放大以获取更多费率收入）",
+        default=1.0,
+        description="最大名义价值 100% 权益",
     )
     fee_rate: float = Field(default=DEFAULT_TAKER_FEE, description="单边手续费率")
 

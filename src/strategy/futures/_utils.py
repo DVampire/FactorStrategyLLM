@@ -87,8 +87,8 @@ def calc_position_size(
     atr_sl_mult: float = 2.0,
     min_leverage: int = 3,
     max_leverage: int = 10,
-    min_notional_pct: float = 0.05,
-    max_notional_pct: float = 0.20,
+    min_notional_pct: float = 0.50,
+    max_notional_pct: float = 1.0,
     min_quantity: float = 0.001,
     quantity_precision: int = 3,
 ) -> Dict[str, float]:
