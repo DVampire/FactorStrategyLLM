@@ -785,7 +785,7 @@ async function refreshDecisions() {
       const sigColor = sig === 'BUY' ? 'long-chip' : sig === 'SELL' ? 'short-chip' : sig === 'CLOSE' ? 'bg-amber-500/15 text-amber-400' : 'bg-white/5 text-slate-400';
       const pos = d.current_pos || 0;
       const posColor = pos > 0 ? 'text-emerald-400' : pos < 0 ? 'text-red-400' : 'text-slate-500';
-      const sub = d.agent_active_strategy;
+      const sub = d.agent_active_strategy || d.strategy_name || '';
       const subHtml = sub ? '<span class="px-1.5 py-0.5 rounded text-[0.65rem] bg-violet-500/15 text-violet-400">' + sub + '</span>' : '<span class="text-slate-500">--</span>';
       return '<tr>' +
         '<td class="mono text-xs text-slate-400">' + (d.timestamp || '').slice(11) + '</td>' +
@@ -883,7 +883,8 @@ function initPriceTradesChart() {
       const sideLabel = sig;
       const sideColor = isClose ? '#fbbf24' : trade.isLong ? '#10b981' : '#ef4444';
       const statusBadge = trade.status ? '<span style="margin-left:6px;font-size:0.65rem;padding:1px 6px;border-radius:4px;background:' + (trade.status === 'ORDERED' || trade.status === 'EXECUTED' ? 'rgba(16,185,129,0.15);color:#10b981' : trade.status === 'DRY_RUN' ? 'rgba(59,130,246,0.15);color:#60a5fa' : 'rgba(255,255,255,0.05);color:#64748b') + ';">' + trade.status + '</span>' : '';
-      const strategyLine = trade.strategy_name ? '<div class="trade-tooltip-row"><span class="trade-tooltip-label">Strategy</span><span class="trade-tooltip-value" style="color:#a78bfa;">' + trade.strategy_name + '</span></div>' : '';
+      const displayStrategy = trade.agent_active_strategy ? (trade.strategy_name ? trade.strategy_name + ' \u2192 ' + trade.agent_active_strategy : trade.agent_active_strategy) : (trade.strategy_name || '');
+      const strategyLine = displayStrategy ? '<div class="trade-tooltip-row"><span class="trade-tooltip-label">Strategy</span><span class="trade-tooltip-value" style="color:#a78bfa;">' + displayStrategy + '</span></div>' : '';
       const tpLine = trade.take_profit != null ? '<div class="trade-tooltip-row"><span class="trade-tooltip-label">Take Profit</span><span class="trade-tooltip-value" style="color:#10b981;">' + formatNum(trade.take_profit) + '</span></div>' : '';
       const slLine = trade.stop_loss != null ? '<div class="trade-tooltip-row"><span class="trade-tooltip-label">Stop Loss</span><span class="trade-tooltip-value" style="color:#ef4444;">' + formatNum(trade.stop_loss) + '</span></div>' : '';
       const sourceBadge = trade.source ? '<span style="margin-left:4px;font-size:0.6rem;padding:1px 4px;border-radius:3px;background:rgba(255,255,255,0.04);color:#64748b;">' + trade.source + '</span>' : '';
@@ -1008,6 +1009,7 @@ async function refreshPerformanceCharts() {
           time, isLong, price, quantity: qty, leverage: lev,
           margin, pnl, signal: sig, status, source,
           strategy_name: s.strategy_name || '',
+          agent_active_strategy: s.agent_active_strategy || '',
           take_profit: s.take_profit,
           stop_loss: s.stop_loss,
         });

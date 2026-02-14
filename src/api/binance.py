@@ -677,7 +677,8 @@ class OHLCVDatabase:
                 f"""
                 SELECT timestamp, symbol, signal, price, current_pos,
                        equity, leverage, quantity, notional,
-                       strategy_name, take_profit, stop_loss, status, note
+                       strategy_name, take_profit, stop_loss, status, note,
+                       agent_active_strategy
                 FROM strategy_decisions
                 WHERE timestamp >= ? {sym_clause}
                   AND signal != 'HOLD' AND signal != ''
@@ -741,6 +742,7 @@ class OHLCVDatabase:
                     "pnl_pct": t.get("pnl_pct"),
                     "fee": t.get("fee"),
                     "strategy_name": t.get("strategy_name", ""),
+                    "agent_active_strategy": "",
                     "status": "EXECUTED",
                     "source": "trade_log",
                 }
@@ -750,6 +752,7 @@ class OHLCVDatabase:
                     d = best_match[0]
                     if not entry["strategy_name"]:
                         entry["strategy_name"] = d.get("strategy_name", "")
+                    entry["agent_active_strategy"] = d.get("agent_active_strategy", "")
                 merged_signals.append(entry)
 
             # Add unmatched decisions (signals that weren't executed)
@@ -770,6 +773,7 @@ class OHLCVDatabase:
                     "pnl_pct": None,
                     "fee": None,
                     "strategy_name": d.get("strategy_name", ""),
+                    "agent_active_strategy": d.get("agent_active_strategy", ""),
                     "status": d.get("status", ""),
                     "source": "decision",
                 })
