@@ -1239,15 +1239,33 @@ class LiveDashboardComponent(Component):
             allow_headers=["*"],
         )
 
-        # 前端 HTML: API_BASE 为空 = 同源请求，走反向代理
-        html = DASHBOARD_HTML.replace("__API_BASE__", "")
-        html = html.replace("__SESSION_ID__", session_id)
+        # 动态读取 HTML: 每次请求从文件重新加载，开发时无需重启即可看到更改
+        _dashboard_py_path = str(Path(__file__).resolve())
+        _sid = session_id
         backend_base = api_internal_url.rstrip("/")
+
+        def _load_html() -> str:
+            """从磁盘重新读取 DASHBOARD_HTML 并替换占位符。"""
+            import re as _re
+            try:
+                with open(_dashboard_py_path, "r", encoding="utf-8") as fh:
+                    src = fh.read()
+                # 提取 DASHBOARD_HTML = r"""..."""  之间的内容
+                m = _re.search(r'DASHBOARD_HTML\s*=\s*r"""(.*?)"""', src, _re.DOTALL)
+                if m:
+                    raw = m.group(1)
+                else:
+                    raw = DASHBOARD_HTML  # fallback 到模块常量
+            except Exception:
+                raw = DASHBOARD_HTML  # fallback
+            h = raw.replace("__API_BASE__", "")
+            h = h.replace("__SESSION_ID__", _sid)
+            return h
 
         @app.get("/", response_class=HTMLResponse)
         @app.get("/dashboard", response_class=HTMLResponse)
         async def serve_dashboard():
-            return HTMLResponse(content=html)
+            return HTMLResponse(content=_load_html())
 
         # 反向代理: /api/* → localhost:8000/api/*
         @app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])

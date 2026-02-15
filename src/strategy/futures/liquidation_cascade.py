@@ -453,7 +453,7 @@ class LiquidationCascadeStrategy(Strategy):
             # 冷却期间清除未处理的瀑布信号
             if self._cascade_direction != 0:
                 self._cascade_direction = 0
-            return float(curr_side) if curr_side != 0 else 0.0
+            return 0.0
 
         if self._consecutive_losses >= self.max_consecutive_losses:
             self._loss_pause_bars += 1
@@ -463,7 +463,7 @@ class LiquidationCascadeStrategy(Strategy):
             else:
                 if self._cascade_direction != 0:
                     self._cascade_direction = 0
-                return float(curr_side) if curr_side != 0 else 0.0
+                return 0.0
 
         # ── 持仓管理 ──────────────────────────────────────────
         if curr_side != 0:
@@ -476,7 +476,7 @@ class LiquidationCascadeStrategy(Strategy):
             if self._hold_bars >= self.max_hold_bars:
                 return 0.0
 
-            return float(curr_side)
+            return 0.0
 
         # ── Phase 2: 回调入场（如果已有瀑布信号）─────────────
         if self._cascade_direction != 0:

@@ -379,7 +379,7 @@ class MultiTimeframeConfluenceStrategy(Strategy):
         # ── 冷却/暂停 ────────────────────────────────────────
         if self._cooldown_remaining > 0:
             self._cooldown_remaining -= 1
-            return float(curr_side)
+            return 0.0
 
         if self._consecutive_losses >= self.max_consecutive_losses:
             self._loss_pause_bars += 1
@@ -387,7 +387,7 @@ class MultiTimeframeConfluenceStrategy(Strategy):
                 self._consecutive_losses = 0
                 self._loss_pause_bars = 0
             else:
-                return float(curr_side)
+                return 0.0
 
         # ── 读取 1m 价格/ATR ─────────────────────────────────
         price = safe_float(df[PRICE_COL].iloc[-1])
@@ -449,7 +449,7 @@ class MultiTimeframeConfluenceStrategy(Strategy):
                         if price >= trail_sl and self._hold_bars >= self.min_hold_bars:
                             return 0.0  # 追踪止损触发
 
-            return float(curr_side)
+            return 0.0
 
         # ── 无趋势不交易 ─────────────────────────────────────
         if htf_direction == 0:

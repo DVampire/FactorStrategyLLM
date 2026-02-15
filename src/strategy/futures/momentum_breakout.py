@@ -195,7 +195,7 @@ class MomentumBreakoutStrategy(Strategy):
         # ── 冷却/暂停 ────────────────────────────────────────
         if self._cooldown_remaining > 0:
             self._cooldown_remaining -= 1
-            return float(curr_side)
+            return 0.0
 
         if self._consecutive_losses >= self.max_consecutive_losses:
             self._loss_pause_bars += 1
@@ -203,7 +203,7 @@ class MomentumBreakoutStrategy(Strategy):
                 self._consecutive_losses = 0
                 self._loss_pause_bars = 0
             else:
-                return float(curr_side)
+                return 0.0
 
         price = safe_float(df[PRICE_COL].iloc[-1])
         atr = safe_float(df[f"atr_{self.atr_period}"].iloc[-1])
@@ -214,7 +214,7 @@ class MomentumBreakoutStrategy(Strategy):
         adx = safe_float(df[f"adx_{self.adx_period}"].iloc[-1], 15.0)
 
         if price <= 0:
-            return float(curr_side)
+            return 0.0
 
         # ── 持仓管理（策略层自主管理退出）──────────────────
         if curr_side != 0:
@@ -262,7 +262,7 @@ class MomentumBreakoutStrategy(Strategy):
                         if price >= trail_sl and self._hold_bars >= self.min_hold_bars:
                             return 0.0  # 追踪止损触发
 
-            return float(curr_side)
+            return 0.0
 
         # ── Squeeze 检测（允许最近 N bar 窗口）───────────
         bb_width_col = f"bb_width_{self.bb_period}"

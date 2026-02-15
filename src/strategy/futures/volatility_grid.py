@@ -204,11 +204,11 @@ class VolatilityGridStrategy(Strategy):
         # ── 冷却/暂停 ────────────────────────────────────────
         if self._cooldown_remaining > 0:
             self._cooldown_remaining -= 1
-            return float(curr_side)
+            return 0.0
 
         if self._win_cooldown_remaining > 0:
             self._win_cooldown_remaining -= 1
-            return float(curr_side)
+            return 0.0
 
         if self._consecutive_losses >= self.max_consecutive_losses:
             self._loss_pause_bars += 1
@@ -216,7 +216,7 @@ class VolatilityGridStrategy(Strategy):
                 self._consecutive_losses = 0
                 self._loss_pause_bars = 0
             else:
-                return float(curr_side)
+                return 0.0
 
         price = safe_float(df[PRICE_COL].iloc[-1])
         ema_center = safe_float(df[f"ema_{self.ema_center_period}"].iloc[-1])
@@ -224,11 +224,11 @@ class VolatilityGridStrategy(Strategy):
         adx = safe_float(df[f"adx_{self.adx_period}"].iloc[-1], 15.0)
 
         if price <= 0 or ema_center <= 0 or atr <= 0:
-            return float(curr_side)
+            return 0.0
 
         spacing = atr * self.spacing_atr_mult
         if spacing <= 0:
-            return float(curr_side)
+            return 0.0
 
         # 实时网格参数（仅空仓时用于入场判断）
         self._last_center = ema_center
@@ -264,7 +264,7 @@ class VolatilityGridStrategy(Strategy):
             if curr_side == -1 and hold_level <= 0:
                 return 0.0
 
-            return float(curr_side)
+            return 0.0
 
         # ── 空仓逻辑: 使用实时 center/spacing ─────────────────
         current_level = self._find_grid_level(price, ema_center, spacing)

@@ -373,7 +373,7 @@ class FundingRateArbitrageStrategy(Strategy):
         # ── 冷却/暂停 ────────────────────────────────────────
         if self._cooldown_remaining > 0:
             self._cooldown_remaining -= 1
-            return float(curr_side) if curr_side != 0 else 0.0
+            return 0.0
 
         if self._consecutive_losses >= self.max_consecutive_losses:
             self._loss_pause_bars += 1
@@ -381,7 +381,7 @@ class FundingRateArbitrageStrategy(Strategy):
                 self._consecutive_losses = 0
                 self._loss_pause_bars = 0
             else:
-                return float(curr_side) if curr_side != 0 else 0.0
+                return 0.0
 
         price = safe_float(df[PRICE_COL].iloc[-1])
         rsi = safe_float(df[f"rsi_{self.rsi_period}"].iloc[-1], 50.0)
@@ -425,19 +425,19 @@ class FundingRateArbitrageStrategy(Strategy):
                 # 费率仍极端
                 if self.allow_multi_settlement:
                     # 允许多结算持仓: 继续持有到下一次结算
-                    return float(curr_side)
+                    return 0.0
                 else:
                     # 不允许: 结算后等 exit_after_minutes 退出
                     if minutes_since_last >= self.exit_after_minutes:
                         return 0.0
-                    return float(curr_side)
+                    return 0.0
 
             # (3) 未过结算但费率大幅回落 → 退出（等到结算也收不到多少）
             if self._hold_bars >= self.min_hold_bars:
                 if abs(funding_rate) < self.entry_threshold * 0.3:
                     return 0.0
 
-            return float(curr_side)
+            return 0.0
 
         # ══════════════════════════════════════════════════════════
         # 入场条件

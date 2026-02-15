@@ -239,7 +239,7 @@ class MeanReversionStrategy(Strategy):
         # ── 冷却/暂停检查 ────────────────────────────────────
         if self._cooldown_remaining > 0:
             self._cooldown_remaining -= 1
-            return float(curr_side)
+            return 0.0
 
         if self._consecutive_losses >= self.max_consecutive_losses:
             self._loss_pause_bars += 1
@@ -247,7 +247,7 @@ class MeanReversionStrategy(Strategy):
                 self._consecutive_losses = 0
                 self._loss_pause_bars = 0
             else:
-                return float(curr_side)
+                return 0.0
 
         # ── 读取因子值 ───────────────────────────────────────
         price = safe_float(df[PRICE_COL].iloc[-1])
@@ -261,7 +261,7 @@ class MeanReversionStrategy(Strategy):
         vwap = safe_float(df[f"vwap_{self.vwap_period}"].iloc[-1])
 
         if price <= 0 or bb_middle <= 0:
-            return float(curr_side)
+            return 0.0
 
         # ── 持仓管理 ─────────────────────────────────────────
         if curr_side != 0:
@@ -299,7 +299,7 @@ class MeanReversionStrategy(Strategy):
             if self._hold_bars >= self.max_hold_bars:
                 return 0.0
 
-            return float(curr_side)
+            return 0.0
 
         # ── 市场状态过滤: 仅在震荡市交易 ─────────────────────
         if adx > self.adx_max_threshold:
