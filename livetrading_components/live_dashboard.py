@@ -308,8 +308,8 @@ tailwind.config = {
     </div>
   </div>
 
-  <!-- Row 6: Agent Strategy Panel (auto-hidden when not agent_futures) -->
-  <div id="agentPanel" class="card fade-in" style="display:none;">
+  <!-- Row 6: Agent Strategy Panel -->
+  <div id="agentPanel" class="card fade-in">
     <div class="p-4">
       <div class="text-sm font-semibold flex items-center gap-2 mb-3">
         <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" class="text-violet-400"><path d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"/></svg>
@@ -343,10 +343,10 @@ tailwind.config = {
     <div class="overflow-x-auto scrollbar-thin" style="max-height:350px; overflow-y:auto;">
       <table>
         <thead>
-          <tr><th>Time</th><th>Sub-Strategy</th><th>Signal</th><th>Price</th><th>Position</th><th>Equity</th><th>ATR</th><th>Lev</th><th>Score</th><th>Hold</th><th>CD</th><th>Losses</th><th>Status</th><th>Note</th></tr>
+          <tr><th>Time</th><th>Sub-Strategy</th><th>Signal</th><th>Price</th><th>Position</th><th>Equity</th><th>ATR</th><th>Lev</th><th>Score</th><th>Hold</th><th>CD</th><th>Losses</th><th>Status</th><th>Reasoning</th><th>Note</th></tr>
         </thead>
         <tbody id="decisionsBody">
-          <tr><td colspan="14" class="text-center text-xs text-slate-500 py-8">Loading...</td></tr>
+          <tr><td colspan="15" class="text-center text-xs text-slate-500 py-8">Loading...</td></tr>
         </tbody>
       </table>
     </div>
@@ -778,10 +778,8 @@ async function refreshDecisions() {
     document.getElementById('decisionCountBadge').textContent = decisions.length;
 
     // ── Agent Panel: populate from latest decision with agent data ──
-    const agentPanel = document.getElementById('agentPanel');
     const latestAgent = decisions.find(d => d.agent_active_strategy);
     if (latestAgent) {
-      agentPanel.style.display = '';
       const sub = latestAgent.agent_active_strategy || '--';
       document.getElementById('agentSubStrategy').textContent = sub;
       document.getElementById('agentActive').textContent = sub;
@@ -803,8 +801,6 @@ async function refreshDecisions() {
       } else {
         reasonDiv.style.display = 'none';
       }
-    } else {
-      agentPanel.style.display = 'none';
     }
 
     // ── Decisions table ──
@@ -815,7 +811,7 @@ async function refreshDecisions() {
     }
 
     if (!decisions || decisions.length === 0) {
-      body.innerHTML = '<tr><td colspan="14" class="text-center text-xs text-slate-500 py-6">No decisions yet — strategy may not be running</td></tr>';
+      body.innerHTML = '<tr><td colspan="15" class="text-center text-xs text-slate-500 py-6">No decisions yet — strategy may not be running</td></tr>';
       return;
     }
 
@@ -840,6 +836,7 @@ async function refreshDecisions() {
         '<td class="mono text-xs ' + (d.cooldown > 0 ? 'text-amber-400' : 'text-slate-500') + '">' + (d.cooldown || 0) + '</td>' +
         '<td class="mono text-xs ' + (d.consecutive_losses > 0 ? 'text-red-400' : 'text-slate-500') + '">' + (d.consecutive_losses || 0) + '</td>' +
         '<td class="text-xs"><span class="px-1.5 py-0.5 rounded text-[0.65rem] ' + (d.status === 'ORDERED' ? 'bg-emerald-500/15 text-emerald-400' : d.status === 'DRY_RUN' ? 'bg-blue-500/15 text-blue-400' : d.status === 'HOLD' ? 'bg-white/5 text-slate-400' : d.status === 'SKIP' ? 'bg-amber-500/15 text-amber-400' : 'bg-white/5 text-slate-400') + '">' + (d.status || '--') + '</span></td>' +
+        '<td class="text-xs text-violet-400/80 max-w-[220px] truncate" title="' + ((d.agent_reasoning || d.reasoning || '').replace(/"/g, '&amp;quot;')) + '">' + (d.agent_reasoning || d.reasoning || '--') + '</td>' +
         '<td class="text-xs text-slate-500 max-w-[150px] truncate" title="' + ((d.note || '').replace(/"/g, '&amp;quot;')) + '">' + (d.note || '') + '</td>' +
       '</tr>';
     }).join('');
