@@ -354,6 +354,24 @@ class AdaptiveTrendFusionStrategy(Strategy):
         description="最低入场分数（触发条件分 + 加分项之和需 >= 此值）",
     )
 
+    # ── 金字塔加仓参数 ────────────────────────────────────────
+    max_pyramid_adds: int = Field(
+        default=3,
+        description="同方向最多加仓次数（加上首笔共 max_pyramid_adds+1 笔）",
+    )
+    pyramid_score_boost: float = Field(
+        default=1.0,
+        description="加仓比首次入场额外需要的评分（首次 1.5，加仓需 1.5+1.0=2.5）",
+    )
+    pyramid_min_interval: int = Field(
+        default=5,
+        description="两次加仓之间最少间隔 bar 数（1 分钟图上 5 bar = 5 分钟）",
+    )
+    pyramid_profit_atr: float = Field(
+        default=1.0,
+        description="价格必须朝有利方向移动 >= 此值 × ATR 后才允许加仓",
+    )
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         # 内部状态（非 pydantic 字段）
@@ -369,6 +387,9 @@ class AdaptiveTrendFusionStrategy(Strategy):
         # 追踪止损状态
         self._entry_price: Optional[float] = None  # 入场价格
         self._best_price: Optional[float] = None   # 持仓以来最佳价格
+        # 金字塔加仓状态
+        self._pyramid_count: int = 0       # 当前方向已加仓次数
+        self._last_add_bar: int = 0        # 上次加仓时的 _hold_bars 值
 
     @staticmethod
     def _find_swing_points(
@@ -459,6 +480,9 @@ class AdaptiveTrendFusionStrategy(Strategy):
             # 反转时 _build_order 会重新设置 _entry_price 和 _best_price
             self._best_price = None
             self._entry_price = None
+            # 重置金字塔加仓状态
+            self._pyramid_count = 0
+            self._last_add_bar = 0
 
         self._last_position = current_pos
 
@@ -502,7 +526,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
         # ── 风控检查 ─────────────────────────────────────────
         if self._cooldown_remaining > 0:
             self._cooldown_remaining -= 1
-            return float(curr_side) if curr_side != 0 else 0.0
+            return 0.0
 
         if self._consecutive_losses >= self.max_consecutive_losses:
             self._loss_pause_bars += 1
@@ -512,7 +536,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 self._loss_pause_bars = 0
             else:
                 # 仍在暂停: 持有现有仓位，不开新仓
-                return float(curr_side) if curr_side != 0 else 0.0
+                return 0.0
 
         # ── 读取因子值（由 __call__ 中 factor_manager 预计算）──
         closes = df[PRICE_COL].astype(float)
@@ -530,9 +554,9 @@ class AdaptiveTrendFusionStrategy(Strategy):
         rsi_prev = float(df[f"rsi_{self.rsi_period}"].iloc[-2]) if len(df) > 1 else rsi
         adx = float(df[f"adx_{self.adx_period}"].iloc[-1])
 
-        # NaN 安全处理 → 保持现有仓位
+        # NaN 安全处理 → HOLD
         if any(np.isnan(v) for v in [ema_trend, ema_fast_val, ema_slow_val, rsi, adx]):
-            return float(curr_side) if curr_side != 0 else 0.0
+            return 0.0
 
         # ══════════════════════════════════════════════════════════
         # 市场状态检测: ADX < adx_no_trade → 确定性震荡市
@@ -557,7 +581,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
         trend_short = ema_trend_bearish and ema_cross_bearish
 
         if not trend_long and not trend_short:
-            # 趋势不明确 → 持有现有仓位，不开新仓
+            # 趋势不明确 → HOLD
             self._last_ema_fast = ema_fast_val
             self._last_ema_slow = ema_slow_val
             if curr_side != 0:
@@ -567,7 +591,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 else:
                     self._hold_bars = 1
                     self._last_side = curr_side
-            return float(curr_side) if curr_side != 0 else 0.0
+            return 0.0
 
         direction = 1 if trend_long else -1
 
@@ -640,7 +664,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
         score = bull_score if direction == 1 else bear_score
 
         if score < self.min_entry_conditions:
-            # 置信度不足 → 持有现有仓位，不开新仓
+            # 置信度不足 → HOLD
             if curr_side != 0:
                 dynamic_hold = self._dynamic_hold_bars(adx)
                 if curr_side == self._last_side:
@@ -648,11 +672,6 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 else:
                     self._hold_bars = 1
                     self._last_side = curr_side
-                if self._hold_bars < dynamic_hold:
-                    return float(curr_side)
-                # 超过持仓期限: 如果趋势仍一致则继续持有
-                if np.sign(direction) == curr_side:
-                    return float(curr_side)
             return 0.0
 
         signal = float(direction)
@@ -661,6 +680,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
         if curr_side == 0:
             self._hold_bars = 0
             self._last_side = 0
+            self._pyramid_count = 0
+            self._last_add_bar = 0
         else:
             if curr_side == self._last_side:
                 self._hold_bars += 1
@@ -668,11 +689,43 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 self._hold_bars = 1
                 self._last_side = curr_side
 
+        # 已有同向仓位 → 检查是否满足金字塔加仓条件
+        if curr_side != 0 and int(np.sign(signal)) == curr_side:
+            atr_col = f"atr_{self.atr_period}"
+            current_atr = float(df[atr_col].iloc[-1]) if atr_col in df.columns else 0.0
+
+            can_add = True
+            # 条件 1: 加仓次数未超限
+            if self._pyramid_count >= self.max_pyramid_adds:
+                can_add = False
+            # 条件 2: 评分够高（首次门槛 + 加仓额外门槛）
+            if score < self.min_entry_conditions + self.pyramid_score_boost:
+                can_add = False
+            # 条件 3: 距离上次加仓 >= N 根 bar
+            if (self._hold_bars - self._last_add_bar) < self.pyramid_min_interval:
+                can_add = False
+            # 条件 4: 价格已朝有利方向移动 >= pyramid_profit_atr × ATR
+            if self._entry_price is not None and current_atr > 0:
+                if curr_side == 1:
+                    profit_move = current_price - self._entry_price
+                else:
+                    profit_move = self._entry_price - current_price
+                if profit_move < self.pyramid_profit_atr * current_atr:
+                    can_add = False
+
+            if not can_add:
+                return 0.0
+
+            # 满足条件 → 记录加仓并返回信号
+            self._pyramid_count += 1
+            self._last_add_bar = self._hold_bars
+            return signal
+
         # 如果信号与当前仓位方向相反，需要满足动态持仓周期才允许反转
-        if curr_side != 0 and np.sign(signal) != curr_side:
+        if curr_side != 0 and int(np.sign(signal)) != curr_side:
             dynamic_hold = self._dynamic_hold_bars(adx)
             if self._hold_bars < dynamic_hold:
-                return float(curr_side)  # 继续持有
+                return 0.0  # 持仓周期未满，HOLD
 
         return signal
 

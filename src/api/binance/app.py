@@ -293,17 +293,22 @@ def create_app(
     async def snapshot_positions(
         session: TradingSession = Depends(get_session),
     ):
-        """查询当前仓位并写入 positions 表（用于 dashboard equity_curve）。"""
+        """查询当前仓位并写入 positions 表（用于 dashboard equity_curve）。
+
+        即使没有持仓也会写入一条 pnl=0 的记录，以确保 equity_curve 始终有数据点。
+        """
         fc = session.client
         sdb = session.session_db
         try:
             positions_list = fc.get_positions()
             now_ts = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
             saved = 0
+            has_open_position = False
             for p in positions_list:
                 size = float(p.get("positionAmt", 0))
                 if size == 0:
                     continue
+                has_open_position = True
                 mark = float(p.get("markPrice", 0) or 0)
                 entry = float(p.get("entryPrice", 0) or 0)
                 liq = float(p.get("liquidationPrice", 0) or 0)
@@ -333,6 +338,34 @@ def create_app(
                     "margin_type": margin_type.upper(),
                 })
                 saved += 1
+
+            # 没有持仓时也写入一条零记录，保证 equity_curve 有数据点
+            if not has_open_position:
+                # 尝试获取当前交易对的 mark price 用于记录
+                default_symbol = "BTCUSDT"
+                default_mark = 0.0
+                for p in positions_list:
+                    sym = p.get("symbol", "").upper()
+                    if sym:
+                        default_symbol = sym
+                        default_mark = float(p.get("markPrice", 0) or 0)
+                        break
+                sdb.insert_position({
+                    "timestamp": now_ts,
+                    "symbol": default_symbol,
+                    "size": 0.0,
+                    "entry_price": 0.0,
+                    "break_even_price": 0.0,
+                    "mark_price": default_mark,
+                    "liq_price": 0.0,
+                    "margin": 0.0,
+                    "pnl": 0.0,
+                    "pnl_roi_pct": 0.0,
+                    "leverage": 1,
+                    "margin_type": "CROSSED",
+                })
+                saved += 1
+
             return {"status": "ok", "saved": saved, "timestamp": now_ts}
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"仓位快照失败: {e}")

@@ -393,6 +393,15 @@ let priceTradesChart = null;
 let priceTradesSeries = null;
 let tradeMarkersData = [];
 
+// 时间戳解析: 兼容 Safari (需要 ISO 8601 'T' 分隔符)
+function parseTS(ts) {
+  if (!ts) return NaN;
+  let s = String(ts).replace(' ', 'T');
+  if (!s.includes('Z') && !s.includes('+')) s += 'Z';
+  return new Date(s).getTime();
+}
+function tsToSec(ts) { return Math.floor(parseTS(ts) / 1000); }
+
 // Init
 document.addEventListener('DOMContentLoaded', async () => {
   updateClock();
@@ -466,11 +475,11 @@ function renderChart(ohlcvData) {
     if (!ohlcvData || ohlcvData.length === 0) return;
 
     const candles = ohlcvData.map(d => ({
-      time: Math.floor(new Date(d.timestamp + 'Z').getTime() / 1000),
+      time: tsToSec(d.timestamp),
       open: d.open, high: d.high, low: d.low, close: d.close,
     }));
     const volumes = ohlcvData.map(d => ({
-      time: Math.floor(new Date(d.timestamp + 'Z').getTime() / 1000),
+      time: tsToSec(d.timestamp),
       value: d.volume,
       color: d.close >= d.open ? 'rgba(16,185,129,0.25)' : 'rgba(239,68,68,0.25)',
     }));
@@ -785,7 +794,7 @@ function renderDecisions(decisions) {
     // ── Decisions table ──
     if (decisions.length > 0) {
       const latest = decisions[0];
-      const secAgo = Math.round((Date.now() - new Date(latest.timestamp + 'Z').getTime()) / 1000);
+      const secAgo = Math.round((Date.now() - parseTS(latest.timestamp)) / 1000);
       document.getElementById('decisionRunning').textContent = secAgo < 120 ? '(last: ' + secAgo + 's ago)' : '(last: ' + (latest.timestamp || '').slice(11) + ')';
     }
 
@@ -949,7 +958,7 @@ function renderPerformanceCharts(perfRes, ohlcvData) {
     // ══════════════════════════════════════════════════════
     if (ohlcvData && ohlcvData.length > 0) {
       const priceData = ohlcvData.map(d => ({
-        time: Math.floor(new Date(d.timestamp + 'Z').getTime() / 1000),
+        time: tsToSec(d.timestamp),
         value: d.close,
       }));
       priceTradesSeries.setData(priceData);
@@ -969,8 +978,7 @@ function renderPerformanceCharts(perfRes, ohlcvData) {
     if (equity_curve && equity_curve.length > 0) {
       const rMap = new Map();
       equity_curve.forEach(e => {
-        const ts = e.timestamp + (e.timestamp.includes('Z') || e.timestamp.includes('+') ? '' : 'Z');
-        const t = Math.floor(new Date(ts).getTime() / 1000);
+        const t = tsToSec(e.timestamp);
         rMap.set(t, { time: t, value: e.return_pct });
       });
       const uniqueReturns = [...rMap.values()].sort((a, b) => a.time - b.time);
@@ -1003,8 +1011,7 @@ function renderPerformanceCharts(perfRes, ohlcvData) {
         if (sig === 'HOLD' || sig === '' || sig === 'TRAILING_STOP_UPDATE') return;
         if (!s.timestamp || !s.price) return;
 
-        const ts = s.timestamp + (s.timestamp.includes('Z') || s.timestamp.includes('+') ? '' : 'Z');
-        const time = Math.floor(new Date(ts).getTime() / 60000) * 60; // snap to minute
+        const time = Math.floor(parseTS(s.timestamp) / 60000) * 60; // snap to minute
         const isLong = (sig === 'BUY');
         const isClose = (sig === 'CLOSE');
         const price = parseFloat(s.price || 0);
