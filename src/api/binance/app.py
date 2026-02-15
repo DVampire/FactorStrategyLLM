@@ -629,12 +629,49 @@ def create_app(
         offset: int = Query(0, ge=0, description="分页偏移"),
         session: TradingSession = Depends(get_session),
     ):
-        """查询策略决策记录列表。"""
-        return session.session_db.query_decisions(
+        """查询策略决策记录列表。
+
+        返回时自动将 hyperparams JSON 展平到每条记录，
+        并映射 selected_strategy → strategy_name / agent_active_strategy，
+        以便 Dashboard 前端直接使用。
+        """
+        import json as _json
+        rows = session.session_db.query_decisions(
             symbol=symbol.upper() if symbol else None,
             limit=limit,
             offset=offset,
         )
+        enriched = []
+        for row in rows:
+            r = dict(row)
+            # 解包 hyperparams JSON → 展平到顶层
+            hp = r.get("hyperparams", "")
+            if hp and isinstance(hp, str):
+                try:
+                    hp_dict = _json.loads(hp)
+                    if isinstance(hp_dict, dict):
+                        for k, v in hp_dict.items():
+                            if k not in r:  # 不覆盖已有字段
+                                r[k] = v
+                except (ValueError, TypeError):
+                    pass
+
+            # 映射 selected_strategy → 前端需要的字段
+            sel = r.get("selected_strategy", "")
+            if sel:
+                if sel.startswith("agent→"):
+                    r["agent_active_strategy"] = sel.replace("agent→", "")
+                    r.setdefault("strategy_name", sel)
+                else:
+                    r.setdefault("strategy_name", sel)
+
+            # 从 reasoning 提取 agent_reasoning (如果有)
+            reasoning = r.get("reasoning", "")
+            if reasoning and not r.get("agent_reasoning"):
+                r["note"] = reasoning
+
+            enriched.append(r)
+        return enriched
 
     # =======================================================================
     # Dashboard (per-session, reads shared OHLCV + session trades)
