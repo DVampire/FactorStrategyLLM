@@ -795,7 +795,7 @@ async function refreshDecisions() {
       const pendEl = document.getElementById('agentPending');
       pendEl.textContent = pending ? '是' : '否';
       pendEl.className = 'mono text-sm font-semibold ' + (pending ? 'text-amber-400' : 'text-emerald-400');
-      const reasoning = latestAgent.agent_reasoning || '';
+      const reasoning = latestAgent.agent_reasoning || latestAgent.reasoning || '';
       const reasonDiv = document.getElementById('agentReasoning');
       if (reasoning) {
         reasonDiv.style.display = '';

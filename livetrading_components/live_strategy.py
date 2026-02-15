@@ -569,12 +569,16 @@ class _StrategyRunner:
                         if agent_entry.get("active_strategy")
                         else self.strategy_name
                     )
+                    agent_reason = str(agent_entry.get("last_reasoning", ""))[:500]
                     decision_record["agent_active_strategy"] = agent_entry.get("active_strategy", "")
-                    decision_record["agent_reasoning"] = str(agent_entry.get("last_reasoning", ""))[:500]
+                    decision_record["agent_reasoning"] = agent_reason
                     decision_record["agent_hold_bars_remaining"] = agent_entry.get("hold_bars_remaining", 0)
                     decision_record["agent_period_pnl_pct"] = agent_entry.get("period_pnl_pct", 0)
                     decision_record["agent_period_trades"] = agent_entry.get("period_trade_count", 0)
                     decision_record["agent_pending_switch"] = int(bool(agent_entry.get("pending_switch", False)))
+                    # 同时写入 reasoning 列，作为 fallback
+                    if agent_reason and not decision_record.get("reasoning"):
+                        decision_record["reasoning"] = agent_reason
 
                 requests.post(
                     f"{self.api_url}/api/decisions",

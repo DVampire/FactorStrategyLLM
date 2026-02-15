@@ -142,7 +142,7 @@ class AgentDecision(BaseModel):
         )
     )
     reasoning: str = Field(
-        description="2-3 句话解释: (1) 当前市场处于什么状态 (2) 为什么选这个策略 (3) 如果参考了上一周期教训，说明如何避免同样的错误"
+        description="4-5句话中文解释: (1) 当前市场处于什么状态 (2) 为什么选这个策略 (3) 如果参考了上一周期教训，说明如何避免同样的错误"
     )
     hold_bars: int = Field(
         description="建议持续使用该策略的 bar 数 (60-480)"
@@ -155,7 +155,7 @@ class AgentReview(BaseModel):
         description="必须是 'continue'（继续使用当前策略）或 'force_stop'（强制停止并切换）"
     )
     reasoning: str = Field(
-        description="2-3 句话解释决策理由: (1) 策略表现评估 (2) 市场状态是否已发生根本变化 (3) 如果 force_stop，说明失败原因"
+        description="4-5句话中文解释决策理由: (1) 策略表现评估 (2) 市场状态是否已发生根本变化 (3) 如果 force_stop，说明失败原因"
     )
 
 
