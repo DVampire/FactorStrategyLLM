@@ -8,7 +8,6 @@ Each session gets its own SQLite file with:
 4. executed_trades    - 成交记录
 """
 
-import json
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -99,12 +98,33 @@ class SessionDatabase:
         # ===== 3. strategy_decisions =====
         conn.execute("""
             CREATE TABLE IF NOT EXISTS strategy_decisions (
-                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp           TEXT    NOT NULL,
-                symbol              TEXT    DEFAULT '',
-                selected_strategy   TEXT    NOT NULL,
-                reasoning           TEXT    DEFAULT '',
-                hyperparams         TEXT    DEFAULT ''
+                id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp             TEXT    NOT NULL,
+                symbol                TEXT    DEFAULT '',
+                selected_strategy     TEXT    NOT NULL DEFAULT '',
+                signal                TEXT    DEFAULT '',
+                price                 REAL    DEFAULT 0,
+                current_pos           REAL    DEFAULT 0,
+                equity                REAL    DEFAULT 0,
+                atr                   REAL    DEFAULT 0,
+                leverage              INTEGER DEFAULT 1,
+                quantity              REAL    DEFAULT 0,
+                notional              REAL    DEFAULT 0,
+                take_profit           REAL,
+                stop_loss             REAL,
+                score                 REAL    DEFAULT 0,
+                hold_bars             INTEGER DEFAULT 0,
+                cooldown              INTEGER DEFAULT 0,
+                consecutive_losses    INTEGER DEFAULT 0,
+                status                TEXT    DEFAULT '',
+                note                  TEXT    DEFAULT '',
+                reasoning             TEXT    DEFAULT '',
+                agent_active_strategy TEXT    DEFAULT '',
+                agent_reasoning       TEXT    DEFAULT '',
+                agent_hold_bars_remaining INTEGER DEFAULT 0,
+                agent_period_pnl_pct  REAL    DEFAULT 0,
+                agent_period_trades   INTEGER DEFAULT 0,
+                agent_pending_switch  INTEGER DEFAULT 0
             )
         """)
         conn.execute("""
@@ -262,20 +282,22 @@ class SessionDatabase:
     # 3. strategy_decisions
     # ==================================================================
 
-    _DECISION_COLS = ["timestamp", "symbol", "selected_strategy", "reasoning", "hyperparams"]
+    _DECISION_COLS = [
+        "timestamp", "symbol", "selected_strategy",
+        "signal", "price", "current_pos", "equity", "atr",
+        "leverage", "quantity", "notional", "take_profit", "stop_loss",
+        "score", "hold_bars", "cooldown", "consecutive_losses",
+        "status", "note", "reasoning",
+        "agent_active_strategy", "agent_reasoning",
+        "agent_hold_bars_remaining", "agent_period_pnl_pct",
+        "agent_period_trades", "agent_pending_switch",
+    ]
 
     def insert_decision(self, record: dict) -> int:
-        """插入一条 LLM 路由决策，返回自增 id。"""
+        """插入一条策略决策记录，返回自增 id。"""
         r = dict(record)
         if "timestamp" not in r:
             r["timestamp"] = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        if not r.get("selected_strategy") and r.get("agent_active_strategy"):
-            r["selected_strategy"] = r["agent_active_strategy"]
-        if not r.get("reasoning") and r.get("agent_reasoning"):
-            r["reasoning"] = r["agent_reasoning"]
-        hp = r.get("hyperparams")
-        if hp is not None and not isinstance(hp, str):
-            r["hyperparams"] = json.dumps(hp)
         cols = [c for c in self._DECISION_COLS if c in r]
         placeholders = ", ".join(f":{c}" for c in cols)
         col_names = ", ".join(cols)

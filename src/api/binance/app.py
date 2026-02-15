@@ -631,47 +631,22 @@ def create_app(
     ):
         """查询策略决策记录列表。
 
-        返回时自动将 hyperparams JSON 展平到每条记录，
-        并映射 selected_strategy → strategy_name / agent_active_strategy，
-        以便 Dashboard 前端直接使用。
+        数据库已使用平铺结构，直接返回查询结果。
+        额外添加 strategy_name 字段供前端使用。
         """
-        import json as _json
         rows = session.session_db.query_decisions(
             symbol=symbol.upper() if symbol else None,
             limit=limit,
             offset=offset,
         )
-        enriched = []
+        results = []
         for row in rows:
             r = dict(row)
-            # 解包 hyperparams JSON → 展平到顶层
-            hp = r.get("hyperparams", "")
-            if hp and isinstance(hp, str):
-                try:
-                    hp_dict = _json.loads(hp)
-                    if isinstance(hp_dict, dict):
-                        for k, v in hp_dict.items():
-                            if k not in r:  # 不覆盖已有字段
-                                r[k] = v
-                except (ValueError, TypeError):
-                    pass
-
-            # 映射 selected_strategy → 前端需要的字段
+            # 添加 strategy_name 供前端兼容使用
             sel = r.get("selected_strategy", "")
-            if sel:
-                if sel.startswith("agent→"):
-                    r["agent_active_strategy"] = sel.replace("agent→", "")
-                    r.setdefault("strategy_name", sel)
-                else:
-                    r.setdefault("strategy_name", sel)
-
-            # 从 reasoning 提取 agent_reasoning (如果有)
-            reasoning = r.get("reasoning", "")
-            if reasoning and not r.get("agent_reasoning"):
-                r["note"] = reasoning
-
-            enriched.append(r)
-        return enriched
+            r.setdefault("strategy_name", sel)
+            results.append(r)
+        return results
 
     # =======================================================================
     # Dashboard (per-session, reads shared OHLCV + session trades)

@@ -81,13 +81,34 @@ class PositionSnapshot(BaseModel):
 # ===========================================================================
 
 class StrategyDecisionRecord(BaseModel):
-    """LLM 路由决策：选择的子策略、reasoning、超参数。"""
+    """策略决策记录：平铺结构，所有字段直接对应数据库列。"""
     id: Optional[int] = None
     timestamp: str = Field(..., description="UTC 时间")
-    symbol: str = Field(default="", description="交易对（多标的时区分）")
-    selected_strategy: str = Field(..., description="选中的子策略名")
-    reasoning: str = Field(default="", description="选择理由")
-    hyperparams: str = Field(default="", description="子策略超参数 JSON")
+    symbol: str = Field(default="", description="交易对")
+    selected_strategy: str = Field(default="", description="选中的子策略名")
+    signal: str = Field(default="", description="信号: BUY / SELL / CLOSE / HOLD")
+    price: float = Field(default=0, description="当前价格")
+    current_pos: float = Field(default=0, description="当前仓位")
+    equity: float = Field(default=0, description="权益")
+    atr: float = Field(default=0, description="ATR")
+    leverage: int = Field(default=1, description="杠杆")
+    quantity: float = Field(default=0, description="下单数量")
+    notional: float = Field(default=0, description="名义价值")
+    take_profit: Optional[float] = Field(default=None, description="止盈价")
+    stop_loss: Optional[float] = Field(default=None, description="止损价")
+    score: float = Field(default=0, description="策略评分")
+    hold_bars: int = Field(default=0, description="持仓 bars")
+    cooldown: int = Field(default=0, description="冷却剩余")
+    consecutive_losses: int = Field(default=0, description="连续亏损次数")
+    status: str = Field(default="", description="状态")
+    note: str = Field(default="", description="备注")
+    reasoning: str = Field(default="", description="决策理由")
+    agent_active_strategy: str = Field(default="", description="Agent 当前激活子策略")
+    agent_reasoning: str = Field(default="", description="Agent 选择理由")
+    agent_hold_bars_remaining: int = Field(default=0, description="Agent 剩余持仓 bars")
+    agent_period_pnl_pct: float = Field(default=0, description="Agent 周期 PnL%")
+    agent_period_trades: int = Field(default=0, description="Agent 周期交易数")
+    agent_pending_switch: int = Field(default=0, description="Agent 是否待切换")
 
 
 # ===========================================================================
