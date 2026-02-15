@@ -20,7 +20,7 @@ echo -e "${BLUE}  Langflow Launcher   ${NC}"
 echo -e "${BLUE}========================================${NC}"
 echo ""
 
-── Step 1: Build frontend ──────────────────────────────
+# Step 1: Build frontend ──────────────────────────────
 echo -e "${YELLOW}[1/3] Building frontend...${NC}"
 cd "$FRONTEND_DIR"
 npm run build
@@ -31,7 +31,7 @@ fi
 echo -e "${GREEN}Frontend build complete.${NC}"
 echo ""
 
-── Step 2: Deploy to langflow package ──────────────────
+# Step 2: Deploy to langflow package ──────────────────
 echo -e "${YELLOW}[2/3] Deploying frontend to langflow package...${NC}"
 echo "  Source: ${FRONTEND_DIR}/build/"
 echo "  Target: ${LANGFLOW_STATIC_DIR}/"
@@ -44,7 +44,7 @@ fi
 echo -e "${GREEN}Frontend deployed.${NC}"
 echo ""
 
-# ── Step 3: Start Langflow ──────────────────────────────
+# Step 3: Start Langflow ──────────────────────────────
 echo -e "${YELLOW}[3/3] Starting Langflow...${NC}"
 echo ""
 echo "Components path: ${SCRIPT_DIR}/langflow_components"
