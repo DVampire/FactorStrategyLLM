@@ -307,7 +307,7 @@ def create_app(
                 mark = float(p.get("markPrice", 0) or 0)
                 entry = float(p.get("entryPrice", 0) or 0)
                 liq = float(p.get("liquidationPrice", 0) or 0)
-                unrealized = float(p.get("unrealizedProfit", 0) or 0)
+                unrealized = float(p.get("unRealizedProfit", 0) or 0)
                 margin = float(
                     p.get("initialMargin", 0) or p.get("positionInitialMargin", 0) or 0
                 )
@@ -488,12 +488,12 @@ def create_app(
                     mark = float(p.get("markPrice", 0) or 0)
                     entry = float(p.get("entryPrice", 0) or 0)
                     liq = float(p.get("liquidationPrice", 0) or 0)
-                    unrealized = float(p.get("unrealizedProfit", 0) or 0)
+                    unrealized = float(p.get("unRealizedProfit", 0) or 0)
                     margin = float(p.get("initialMargin", 0) or p.get("positionInitialMargin", 0) or 0)
                     lev_val = int(p.get("leverage", 1) or 1)
                     margin_type = p.get("marginType", "CROSSED") or "CROSSED"
 
-                    # ROI% = unrealizedProfit / initialMargin * 100
+                    # ROI% = unRealizedProfit / initialMargin * 100
                     roi_pct = 0.0
                     if margin > 0:
                         roi_pct = round(unrealized / margin * 100, 4)

@@ -70,7 +70,7 @@ class MultiTimeframeConfluenceStrategy(Strategy):
     # ── 交易参数 ──────────────────────────────────────────────
     symbol: str = Field(default="BTCUSDT", description="交易对")
     quantity_precision: int = Field(default=3, description="数量精度")
-    min_quantity: float = Field(default=0.001, description="最小下单数量")
+    min_quantity: float = Field(default=0.02, description="最小下单数量")
 
     # ── 仓位管理 ──────────────────────────────────────────────
     risk_per_trade: float = Field(default=0.02, description="每笔风险 2% 权益")

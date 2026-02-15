@@ -323,7 +323,6 @@ class AgentFuturesStrategy(Strategy):
         # ── Agent 全局状态 ────────────────────────────────────
         self._active_strategy_name: Optional[str] = None
         self._hold_bars_remaining: int = 0
-        self._pending_switch: bool = False
         self._last_reasoning: str = ""
         self._bar_count: int = 0
         self._last_equity: float = 0.0
@@ -338,9 +337,7 @@ class AgentFuturesStrategy(Strategy):
         self._last_signal: str = "HOLD"               # 上一 bar 信号，用于检测转换
         self._selection_time_snapshot: Dict[str, float] = {}  # 选择时的市场快照
 
-        # ── 切换预选状态（周期到期时 LLM 预选的下一策略）────
-        self._pending_decision: Optional[AgentDecision] = None
-        self._pending_snapshot: Optional[Dict[str, float]] = None
+        # (已移除: pending_decision / pending_snapshot — 切换不再需要等待平仓)
 
         # ── 跨周期持久状态 ────────────────────────────────────
         self._last_period_summary: Optional[Dict[str, Any]] = None
@@ -409,10 +406,8 @@ class AgentFuturesStrategy(Strategy):
         if signal != self._last_signal:
             if self._last_signal == "HOLD" and signal in ("BUY", "SELL"):
                 self._period_trade_count += 1  # 开仓
-            elif self._last_signal in ("BUY", "SELL") and signal == "CLOSE":
-                self._period_trade_count += 1  # 平仓
             elif self._last_signal in ("BUY", "SELL") and signal in ("BUY", "SELL"):
-                self._period_trade_count += 2  # 反转 = 平仓 + 开仓
+                self._period_trade_count += 1  # 方向切换
             self._last_signal = signal
 
     # ==================================================================
@@ -457,33 +452,6 @@ class AgentFuturesStrategy(Strategy):
             f"交易 {self._period_trade_count} 次"
         )
         return summary
-
-    # ==================================================================
-    # 仓位平仓协议
-    # ==================================================================
-
-    def _build_close_order(self, current_pos: float) -> Dict[str, Any]:
-        cur_side = 1 if current_pos > 0 else -1
-        order = {
-            "symbol": self.symbol,
-            "side": "SELL" if cur_side == 1 else "BUY",
-            "type": "MARKET",
-            "quantity": abs(current_pos),
-            "position_side": "BOTH",
-            "reduce_only": True,
-        }
-        return {
-            "signal": "CLOSE",
-            "order": order,
-            "leverage": 1,
-            "sizing": {},
-            "atr": 0.0,
-            "meta": {"reason": "agent_strategy_switch", "prev_strategy": self._active_strategy_name},
-            "risk": {},
-            "trailing_stop": {"active": False, "should_update": False, "sl_price": None,
-                              "best_price": None, "entry_price": None},
-            "agent_meta": self._build_agent_meta(),
-        }
 
     # ==================================================================
     # 市场上下文提取（供 LLM 策略选择）
@@ -808,15 +776,12 @@ class AgentFuturesStrategy(Strategy):
         self._active_strategy_name = decision.strategy_name
         self._hold_bars_remaining = decision.hold_bars
         self._last_reasoning = decision.reasoning
-        self._pending_switch = False
 
         # 重置周期状态
         self._period_start_equity = equity
         self._period_start_bar = self._bar_count
         self._last_review_bar = self._bar_count
         self._last_review_pnl_pct = None
-        self._pending_decision = None
-        self._pending_snapshot = None
         self._period_signal_counts = {}
         self._period_trade_count = 0
         self._last_signal = "HOLD"
@@ -853,7 +818,7 @@ class AgentFuturesStrategy(Strategy):
             "active_strategy": self._active_strategy_name,
             "hold_bars_remaining": self._hold_bars_remaining,
             "last_reasoning": self._last_reasoning,
-            "pending_switch": self._pending_switch,
+            "pending_switch": False,
             "bar_count": self._bar_count,
             "period_pnl": round(period_pnl, 2),
             "period_pnl_pct": round(self._get_period_pnl_pct(self._last_equity) * 100, 3),
@@ -938,22 +903,14 @@ class AgentFuturesStrategy(Strategy):
         self._last_equity = equity
 
         # ==============================================================
-        # Phase 1: pending_switch — 等待仓位平完
+        # Phase 1: 活跃策略运行中
         # ==============================================================
-        if self._pending_switch:
-            if current_pos != 0:
-                return self._build_close_order(current_pos)
-            # 仓位已平，fall through 到 Phase 3
-
-        # ==============================================================
-        # Phase 2: 活跃策略运行中
-        # ==============================================================
-        elif self._active_strategy_name is not None:
+        if self._active_strategy_name is not None:
 
             bars_in_period = self._bar_count - self._period_start_bar
             period_pnl_pct = self._get_period_pnl_pct(equity)
 
-            # ── 2a. 紧急止损 ─────────────────────────────────
+            # ── 1a. 紧急止损 → 直接切换到新策略 ───────────────
             if self._period_start_equity > 0 and period_pnl_pct <= self.emergency_loss_pct:
                 logger.warning(
                     f"| AgentFutures: 紧急止损! PnL={period_pnl_pct*100:+.2f}% "
@@ -963,55 +920,36 @@ class AgentFuturesStrategy(Strategy):
                     "emergency_stopped", equity,
                     f"紧急止损: 周期亏损 {period_pnl_pct*100:+.2f}%",
                 )
-                if current_pos != 0:
-                    self._pending_switch = True
-                    return self._build_close_order(current_pos)
                 self._active_strategy_name = None
-                # fall through to Phase 3
+                # fall through to Phase 2 (选新策略)
 
             # 仅当仍有活跃策略时继续
             if self._active_strategy_name is not None:
 
-                # ── 2b. 周期到期 → 续期或切换 ────────────────
+                # ── 1b. 周期到期 → 续期或切换 ────────────────
                 if self._hold_bars_remaining <= 0:
                     self._last_period_summary = self._build_period_summary("period_expired", equity)
 
-                    # 在平仓前先评估: 如果 LLM 选同一策略可直接续期，省去手续费
                     await self._ensure_base_factors(df)
                     _snap = self._get_market_snapshot(df, funding_rate)
                     _dec = await self._select_strategy_via_llm(df, funding_rate)
                     if _dec is None:
                         _dec = self._fallback_select(df, funding_rate)
 
-                    if _dec.strategy_name == self._active_strategy_name:
-                        # 同策略续期 — 保留仓位，仅重置周期计数器
-                        logger.info(
-                            f"| AgentFutures: 周期到期 → 续期 {_dec.strategy_name} "
-                            f"(hold_bars={_dec.hold_bars})"
-                        )
-                        self._execute_switch(_dec, equity, _snap)
-                        return await self._delegate_to_active(df, current_pos, equity, funding_rate)
+                    # 无论同策略还是不同策略，直接切换（新策略继承当前仓位）
+                    logger.info(
+                        f"| AgentFutures: 周期到期 → 切换到 {_dec.strategy_name} "
+                        f"(hold_bars={_dec.hold_bars})"
+                    )
+                    self._execute_switch(_dec, equity, _snap)
+                    return await self._delegate_to_active(df, current_pos, equity, funding_rate)
 
-                    # 不同策略 — 需要平仓后切换
-                    if current_pos != 0:
-                        self._pending_switch = True
-                        self._pending_decision = _dec
-                        self._pending_snapshot = _snap
-                        return self._build_close_order(current_pos)
-
-                    # 无持仓，保存决策到 Phase 3 执行切换
-                    self._pending_decision = _dec
-                    self._pending_snapshot = _snap
-                    self._active_strategy_name = None
-                    # fall through to Phase 3
-
-                # ── 2c. 条件式 LLM 复盘 ──────────────────────
+                # ── 1c. 条件式 LLM 复盘 ──────────────────────
                 elif (
                     bars_in_period >= self.min_hold_bars
                     and (self._bar_count - self._last_review_bar) >= self.review_interval
                     and period_pnl_pct < self.review_soft_threshold
                 ):
-                    # PnL 低于软阈值，触发 LLM 复盘
                     await self._ensure_base_factors(df)
 
                     review = await self._review_strategy_via_llm(df, equity, funding_rate)
@@ -1026,38 +964,26 @@ class AgentFuturesStrategy(Strategy):
                             "force_stopped", equity, review.reasoning,
                         )
                         logger.info(f"| AgentFutures: 复盘决定强制停止 | {review.reasoning}")
-                        if current_pos != 0:
-                            self._pending_switch = True
-                            return self._build_close_order(current_pos)
                         self._active_strategy_name = None
-                        # fall through to Phase 3
+                        # fall through to Phase 2 (选新策略)
                     else:
-                        # CONTINUE
                         return await self._delegate_to_active(df, current_pos, equity, funding_rate)
 
-                # ── 2d. 正常委托 ─────────────────────────────
+                # ── 1d. 正常委托 ─────────────────────────────
                 else:
                     return await self._delegate_to_active(df, current_pos, equity, funding_rate)
 
         # ==============================================================
-        # Phase 3: 策略选择
+        # Phase 2: 策略选择（冷启动 / 紧急止损后 / 复盘停止后）
         # ==============================================================
-        self._pending_switch = False
         self._active_strategy_name = None
 
-        if self._pending_decision is not None:
-            # 已有预选决策（来自 Phase 2b 周期到期时的 LLM 评估）
-            decision = self._pending_decision
-            snapshot = self._pending_snapshot or self._get_market_snapshot(df, funding_rate)
-            self._pending_decision = None
-            self._pending_snapshot = None
-        else:
-            await self._ensure_base_factors(df)
-            snapshot = self._get_market_snapshot(df, funding_rate)
-            decision = await self._select_strategy_via_llm(df, funding_rate)
-            if decision is None:
-                logger.info("| AgentFutures: LLM 失败，使用规则降级")
-                decision = self._fallback_select(df, funding_rate)
+        await self._ensure_base_factors(df)
+        snapshot = self._get_market_snapshot(df, funding_rate)
+        decision = await self._select_strategy_via_llm(df, funding_rate)
+        if decision is None:
+            logger.info("| AgentFutures: LLM 失败，使用规则降级")
+            decision = self._fallback_select(df, funding_rate)
 
         self._execute_switch(decision, equity, snapshot)
 

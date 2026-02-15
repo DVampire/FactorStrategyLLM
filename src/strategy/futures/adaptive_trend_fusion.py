@@ -105,7 +105,7 @@ class PositionSizer:
         atr: float,
         atr_sl_multiplier: float = 2.0,
         max_leverage: int = 20,
-        min_quantity: float = 0.001,
+        min_quantity: float = 0.02,
         quantity_precision: int = 3,
     ) -> Dict[str, float]:
         """按权益百分比固定风险 — 合约交易最推荐的方法。
@@ -150,7 +150,7 @@ class PositionSizer:
         price: float,
         atr: float,
         max_leverage: int = 20,
-        min_quantity: float = 0.001,
+        min_quantity: float = 0.02,
         quantity_precision: int = 3,
     ) -> Dict[str, float]:
         """反向波动率仓位管理 — 目标恒定投资组合波动率。"""
@@ -188,7 +188,7 @@ class PositionSizer:
         price: float,
         fraction: float = 0.5,
         max_leverage: int = 20,
-        min_quantity: float = 0.001,
+        min_quantity: float = 0.02,
         quantity_precision: int = 3,
     ) -> Dict[str, float]:
         """凯利公式 — 数学上最优的仓位管理（使用半凯利更安全）。"""
@@ -245,10 +245,10 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
     # ── 交易参数 ──────────────────────────────────────────────
     symbol: str = Field(default="BTCUSDT", description="交易对")
-    quantity: float = Field(default=0.002, description="固定下单数量（sizing_mode='fixed' 时使用）")
+    quantity: float = Field(default=0.02, description="固定下单数量（sizing_mode='fixed' 时使用）")
     leverage: int = Field(default=5, description="固定杠杆倍数（sizing_mode='fixed' 时使用）")
     quantity_precision: int = Field(default=3, description="下单数量小数位数")
-    min_quantity: float = Field(default=0.001, description="最小下单数量")
+    min_quantity: float = Field(default=0.02, description="最小下单数量")
 
     # ── 仓位管理 ──────────────────────────────────────────────
     sizing_mode: str = Field(
@@ -907,10 +907,9 @@ class AdaptiveTrendFusionStrategy(Strategy):
         """根据信号构建 Binance 合约订单。
 
         Binance 单边模式 (position_side=BOTH) 下:
-          BUY  数量 = 平空量 + 开多量（带止损）
-          SELL 数量 = 平多量 + 开空量（带止损）
-          CLOSE = reduce_only 平仓
-          HOLD  = 无订单
+          BUY  = 做多（反向持仓时自动平仓+开仓）
+          SELL = 做空（反向持仓时自动平仓+开仓）
+          HOLD = 无订单
 
         use_trailing_stop=True（默认）时:
           - 入场仅设止损（不设止盈）
@@ -924,36 +923,22 @@ class AdaptiveTrendFusionStrategy(Strategy):
         cur_side = 1 if current_pos > 0 else (-1 if current_pos < 0 else 0)
         cur_amt = abs(current_pos)
 
-        # ── HOLD: 信号与当前仓位一致 ────────────────────────
-        if signal == cur_side:
+        # ── HOLD: signal=0 → 不操作 ─────────────────────────
+        if signal == 0:
             return {"signal": "HOLD", "order": None, "meta": {}}
 
         meta: Dict[str, Any] = {}
 
-        # ── CLOSE: 信号=0，有仓位 → reduce_only 平仓 ────────
-        if signal == 0:
-            if cur_side != 0 and cur_amt > 0:
-                order = {
-                    "symbol": self.symbol,
-                    "side": "SELL" if cur_side == 1 else "BUY",
-                    "type": "MARKET",
-                    "quantity": cur_amt,
-                    "position_side": "BOTH",
-                    "reduce_only": True,
-                }
-                return {"signal": "CLOSE", "order": order, "meta": {}}
-            return {"signal": "HOLD", "order": None, "meta": {}}
-
-        # ── BUY / SELL: 单笔订单完成平仓+开仓 ──────────────
+        # ── BUY / SELL ─────────────────────────────────────────
         order_side = "BUY" if signal == 1 else "SELL"
         open_qty = sizing["quantity"]
 
-        # 如果有反向持仓，数量 = 平仓量 + 开仓量
+        # 反向持仓: 先平旧仓再开新仓 → 实际下单 = 旧仓量 + 新仓量
+        # 同向 / 空仓: 直接下新仓量
         if cur_side != 0 and cur_side != signal:
             total_qty = cur_amt + open_qty
         else:
             total_qty = open_qty
-
         total_qty = round(total_qty, self.quantity_precision)
 
         order: Dict[str, Any] = {
@@ -1003,12 +988,9 @@ class AdaptiveTrendFusionStrategy(Strategy):
         fee_info = self._compute_fee_info(price, open_qty, sl_distance, tp_distance)
         meta["fee"] = fee_info
 
-        # 数量明细（始终包含）
-        close_qty = cur_amt if cur_side != 0 and cur_side != signal else 0.0
+        # 数量明细
         meta["entry_price"] = price
-        meta["close_qty"] = close_qty
         meta["open_qty"] = open_qty
-        meta["total_qty"] = total_qty
         meta["mode"] = "trailing_stop" if self.use_trailing_stop else "fixed_tpsl"
 
         sig_name = "BUY" if signal == 1 else "SELL"
@@ -1040,7 +1022,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
         返回
         -------
         Dict[str, Any]
-            signal         : str — "BUY" / "SELL" / "CLOSE" / "HOLD"
+            signal         : str — "BUY" / "SELL" / "HOLD"
             order          : dict | None — POST /api/order/tpsl 的完整参数
             leverage       : int — 建议杠杆倍数
             sizing         : dict — 仓位管理详情（含 actual_risk_pct 实际风险百分比）

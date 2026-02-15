@@ -68,7 +68,7 @@ class VolatilityGridStrategy(Strategy):
     # ── 交易参数 ──────────────────────────────────────────────
     symbol: str = Field(default="BTCUSDT", description="交易对")
     quantity_precision: int = Field(default=3, description="数量精度")
-    min_quantity: float = Field(default=0.001, description="最小下单数量")
+    min_quantity: float = Field(default=0.02, description="最小下单数量")
 
     # ── 网格参数 ──────────────────────────────────────────────
     grid_levels: int = Field(default=3, description="单侧网格层数（总 6 层）")

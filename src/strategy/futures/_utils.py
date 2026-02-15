@@ -89,7 +89,7 @@ def calc_position_size(
     max_leverage: int = 10,
     min_notional_pct: float = 0.50,
     max_notional_pct: float = 1.0,
-    min_quantity: float = 0.001,
+    min_quantity: float = 0.02,
     quantity_precision: int = 3,
 ) -> Dict[str, float]:
     """通用仓位计算: 固定风险百分比 + 名义价值 / 杠杆硬性限制。
@@ -170,30 +170,18 @@ def build_order(
     cur_side = 1 if current_pos > 0 else (-1 if current_pos < 0 else 0)
     cur_amt = abs(current_pos)
 
-    # HOLD
-    if signal == cur_side:
+    # HOLD: signal=0 → 不操作，仓位不变
+    if signal == 0:
         return {"signal": "HOLD", "order": None, "meta": {}}
 
     meta: Dict[str, Any] = {}
-
-    # CLOSE
-    if signal == 0:
-        if cur_side != 0 and cur_amt > 0:
-            order = {
-                "symbol": symbol,
-                "side": "SELL" if cur_side == 1 else "BUY",
-                "type": "MARKET",
-                "quantity": cur_amt,
-                "position_side": "BOTH",
-                "reduce_only": True,
-            }
-            return {"signal": "CLOSE", "order": order, "meta": {}}
-        return {"signal": "HOLD", "order": None, "meta": {}}
 
     # BUY / SELL
     order_side = "BUY" if signal == 1 else "SELL"
     open_qty = sizing["quantity"]
 
+    # 反向持仓: 需要先平旧仓再开新仓 → 实际下单 = 旧仓量 + 新仓量
+    # 同向 / 空仓: 直接下新仓量
     if cur_side != 0 and cur_side != signal:
         total_qty = cur_amt + open_qty
     else:
@@ -230,9 +218,7 @@ def build_order(
     # 手续费信息
     meta["fee"] = compute_fee_info(price, open_qty, sl_distance, tp_distance, fee_rate)
     meta["entry_price"] = price
-    meta["close_qty"] = cur_amt if cur_side != 0 and cur_side != signal else 0.0
     meta["open_qty"] = open_qty
-    meta["total_qty"] = total_qty
     meta["mode"] = "trailing_stop" if use_trailing_stop else "fixed_tpsl"
 
     sig_name = "BUY" if signal == 1 else "SELL"

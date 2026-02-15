@@ -576,27 +576,26 @@ class SessionDatabase:
         sym_params: list = [symbol] if symbol else []
 
         with self._connect() as conn:
-            # ── 1. Equity curve: 从 positions 取 pnl 累积 ──
+            # ── 1. Equity curve: 每个时间点的总未实现盈亏（按 timestamp 聚合） ──
             equity_curve: list = []
             cur = conn.execute(
                 f"""
-                SELECT timestamp, pnl, pnl_roi_pct
+                SELECT timestamp,
+                       SUM(pnl)         AS total_pnl,
+                       AVG(pnl_roi_pct) AS avg_roi
                 FROM positions
                 WHERE timestamp >= ? {sym_clause}
+                GROUP BY timestamp
                 ORDER BY timestamp ASC
                 """,
                 [cutoff] + sym_params,
             )
-            pos_rows = cur.fetchall()
-            if pos_rows:
-                cum_pnl = 0.0
-                for ts, pnl, roi in pos_rows:
-                    cum_pnl += float(pnl or 0)
-                    equity_curve.append({
-                        "timestamp": ts,
-                        "equity": cum_pnl,
-                        "return_pct": float(roi or 0),
-                    })
+            for ts, total_pnl, avg_roi in cur.fetchall():
+                equity_curve.append({
+                    "timestamp": ts,
+                    "equity": round(float(total_pnl or 0), 4),
+                    "return_pct": round(float(avg_roi or 0), 4),
+                })
 
             # ── 2. Signals: trade_log + executed_trades ──
             cur = conn.execute(
