@@ -531,41 +531,77 @@ class _StrategyRunner:
             self._append_log(entry)
 
             # ── 8. 上报决策记录到 API ─────────────────────────
+            # strategy_decisions 表: timestamp, symbol, selected_strategy, reasoning, hyperparams
             try:
                 risk = entry.get("risk", {})
                 order_qty = entry.get("order_quantity", 0.0)
                 order_price = entry.get("price", 0)
-                decision_record = {
-                    "timestamp": entry.get("timestamp", ""),
-                    "symbol": self.symbol,
-                    "strategy_name": self.strategy_name,
-                    "signal": entry.get("signal", entry.get("status", "UNKNOWN")),
+
+                # 构造 reasoning: 把关键决策信息汇总为一段文字
+                signal_str = entry.get("signal", entry.get("status", "UNKNOWN"))
+                reasoning_parts = [f"signal={signal_str}"]
+                if order_price:
+                    reasoning_parts.append(f"price={order_price}")
+                if order_qty:
+                    reasoning_parts.append(f"qty={order_qty}")
+                reasoning_parts.append(f"pos={entry.get('current_pos', 0)}")
+                reasoning_parts.append(f"equity={entry.get('equity', 0)}")
+                if entry.get("atr"):
+                    reasoning_parts.append(f"atr={round(entry['atr'], 4)}")
+                if entry.get("leverage", 1) > 1:
+                    reasoning_parts.append(f"lev={entry['leverage']}")
+                if entry.get("order_take_profit"):
+                    reasoning_parts.append(f"tp={entry['order_take_profit']}")
+                if entry.get("order_stop_loss"):
+                    reasoning_parts.append(f"sl={entry['order_stop_loss']}")
+                if isinstance(risk, dict) and risk.get("score"):
+                    reasoning_parts.append(f"score={risk['score']}")
+                if entry.get("status"):
+                    reasoning_parts.append(f"status={entry['status']}")
+                if entry.get("note"):
+                    reasoning_parts.append(str(entry["note"])[:100])
+
+                # Agent 元策略额外信息
+                agent_entry = entry.get("agent_meta")
+                if agent_entry:
+                    sub = agent_entry.get("active_strategy", "")
+                    if sub:
+                        reasoning_parts.append(f"sub_strategy={sub}")
+                    agent_reason = agent_entry.get("last_reasoning", "")
+                    if agent_reason:
+                        reasoning_parts.append(str(agent_reason)[:200])
+
+                # hyperparams: 存放详细的数值参数（JSON）
+                hyperparams = {
+                    "signal": signal_str,
                     "price": order_price,
+                    "quantity": order_qty,
+                    "leverage": entry.get("leverage", 1),
                     "current_pos": entry.get("current_pos", 0),
                     "equity": entry.get("equity", 0),
                     "atr": entry.get("atr", 0),
-                    "leverage": entry.get("leverage", 1),
-                    "quantity": order_qty,
-                    "notional": round(order_price * order_qty, 4) if order_qty else 0,
                     "take_profit": entry.get("order_take_profit"),
                     "stop_loss": entry.get("order_stop_loss"),
-                    "score": risk.get("score", 0) if isinstance(risk, dict) else 0,
-                    "hold_bars": risk.get("hold_bars", 0) if isinstance(risk, dict) else 0,
-                    "cooldown": risk.get("cooldown_remaining", 0) if isinstance(risk, dict) else 0,
-                    "consecutive_losses": risk.get("consecutive_losses", 0) if isinstance(risk, dict) else 0,
-                    "trailing_sl": entry.get("trailing_stop_updated", None),
+                    "notional": round(order_price * order_qty, 4) if order_qty else 0,
                     "status": entry.get("status", ""),
-                    "note": str(entry.get("note", ""))[:200],
                 }
-                # Agent 元策略附加字段（其他策略无此字段，API 端忽略即可）
-                agent_entry = entry.get("agent_meta")
-                if agent_entry:
-                    decision_record["agent_active_strategy"] = agent_entry.get("active_strategy")
-                    decision_record["agent_reasoning"] = str(agent_entry.get("last_reasoning", ""))
-                    decision_record["agent_hold_bars_remaining"] = agent_entry.get("hold_bars_remaining", 0)
-                    decision_record["agent_period_pnl_pct"] = agent_entry.get("period_pnl_pct", 0)
-                    decision_record["agent_period_trades"] = agent_entry.get("period_trade_count", 0)
-                    decision_record["agent_pending_switch"] = agent_entry.get("pending_switch", False)
+                if isinstance(risk, dict):
+                    hyperparams["risk"] = risk
+
+                decision_record = {
+                    "timestamp": entry.get("timestamp", ""),
+                    "symbol": self.symbol,
+                    "selected_strategy": self.strategy_name,
+                    "reasoning": " | ".join(reasoning_parts),
+                    "hyperparams": hyperparams,
+                }
+
+                # Agent 模式下覆盖 selected_strategy 为实际子策略
+                if agent_entry and agent_entry.get("active_strategy"):
+                    decision_record["selected_strategy"] = (
+                        f"agent→{agent_entry['active_strategy']}"
+                    )
+
                 requests.post(
                     f"{self.api_url}/api/decisions",
                     json=decision_record,
@@ -574,6 +610,16 @@ class _StrategyRunner:
                 )
             except Exception:
                 pass  # 不影响主循环
+
+            # ── 9. 定期写入仓位快照（用于 dashboard equity_curve）──
+            try:
+                requests.post(
+                    f"{self.api_url}/api/positions/snapshot",
+                    headers=self._headers,
+                    timeout=5,
+                )
+            except Exception:
+                pass
 
             # Wait for next tick
             remaining = max(0, self.interval_seconds - elapsed)

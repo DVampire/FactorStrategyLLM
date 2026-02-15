@@ -286,6 +286,58 @@ def create_app(
         return session.client.get_simulated_stats()
 
     # =======================================================================
+    # Position Snapshot (per-session) — 供策略循环定期调用，写入 DB 用于 dashboard
+    # =======================================================================
+
+    @app.post("/api/positions/snapshot", tags=["Account"])
+    async def snapshot_positions(
+        session: TradingSession = Depends(get_session),
+    ):
+        """查询当前仓位并写入 positions 表（用于 dashboard equity_curve）。"""
+        fc = session.client
+        sdb = session.session_db
+        try:
+            positions_list = fc.get_positions()
+            now_ts = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            saved = 0
+            for p in positions_list:
+                size = float(p.get("positionAmt", 0))
+                if size == 0:
+                    continue
+                mark = float(p.get("markPrice", 0) or 0)
+                entry = float(p.get("entryPrice", 0) or 0)
+                liq = float(p.get("liquidationPrice", 0) or 0)
+                unrealized = float(p.get("unrealizedProfit", 0) or 0)
+                margin = float(
+                    p.get("initialMargin", 0) or p.get("positionInitialMargin", 0) or 0
+                )
+                lev_val = int(p.get("leverage", 1) or 1)
+                margin_type = p.get("marginType", "CROSSED") or "CROSSED"
+
+                roi_pct = 0.0
+                if margin > 0:
+                    roi_pct = round(unrealized / margin * 100, 4)
+
+                sdb.insert_position({
+                    "timestamp": now_ts,
+                    "symbol": p.get("symbol", "").upper(),
+                    "size": size,
+                    "entry_price": entry,
+                    "break_even_price": float(p.get("breakEvenPrice", 0) or 0),
+                    "mark_price": mark,
+                    "liq_price": liq,
+                    "margin": round(margin, 4),
+                    "pnl": round(unrealized, 4),
+                    "pnl_roi_pct": roi_pct,
+                    "leverage": lev_val,
+                    "margin_type": margin_type.upper(),
+                })
+                saved += 1
+            return {"status": "ok", "saved": saved, "timestamp": now_ts}
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"仓位快照失败: {e}")
+
+    # =======================================================================
     # Leverage endpoints (per-session)
     # =======================================================================
 
@@ -423,6 +475,48 @@ def create_app(
             except Exception as ex:
                 logger.warning(f"[TradeLog] 写入交易记录失败: {ex}")
                 result["trade_log_error"] = str(ex)
+
+            # ── 自动写入 positions 快照（用于 dashboard equity_curve）──
+            try:
+                positions_list = fc.get_positions()
+                now_ts = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                for p in positions_list:
+                    sym = p.get("symbol", "").upper()
+                    size = float(p.get("positionAmt", 0))
+                    if size == 0 and sym != req.symbol.upper():
+                        continue  # 跳过无仓位且非当前交易的 symbol
+                    mark = float(p.get("markPrice", 0) or 0)
+                    entry = float(p.get("entryPrice", 0) or 0)
+                    liq = float(p.get("liquidationPrice", 0) or 0)
+                    unrealized = float(p.get("unrealizedProfit", 0) or 0)
+                    margin = float(p.get("initialMargin", 0) or p.get("positionInitialMargin", 0) or 0)
+                    lev_val = int(p.get("leverage", 1) or 1)
+                    margin_type = p.get("marginType", "CROSSED") or "CROSSED"
+
+                    # ROI% = unrealizedProfit / initialMargin * 100
+                    roi_pct = 0.0
+                    if margin > 0:
+                        roi_pct = round(unrealized / margin * 100, 4)
+
+                    pos_record = {
+                        "timestamp": now_ts,
+                        "symbol": sym,
+                        "size": size,
+                        "entry_price": entry,
+                        "break_even_price": float(p.get("breakEvenPrice", 0) or 0),
+                        "mark_price": mark,
+                        "liq_price": liq,
+                        "margin": round(margin, 4),
+                        "pnl": round(unrealized, 4),
+                        "pnl_roi_pct": roi_pct,
+                        "leverage": lev_val,
+                        "margin_type": margin_type.upper(),
+                        "take_profit": result.get("tp_trigger_price"),
+                        "stop_loss": result.get("sl_trigger_price"),
+                    }
+                    sdb.insert_position(pos_record)
+            except Exception as ex:
+                logger.warning(f"[PositionSnapshot] 写入仓位快照失败: {ex}")
 
             return result
         except Exception as e:
