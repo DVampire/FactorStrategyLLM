@@ -658,12 +658,84 @@ def create_app(
         window: int = Query(60, ge=1, le=43200, description="最近 N 分钟的数据窗口"),
         session: TradingSession = Depends(get_session),
     ):
-        """返回 dashboard 所需的聚合数据。"""
-        return session.session_db.get_dashboard_performance(
-            shared_db=shared_db,
-            symbol=symbol.upper() if symbol else None,
+        """Dashboard 聚合接口 — 返回所有 session 相关数据。
+
+        前端只需调这一个接口 + OHLCV 接口即可渲染整个 dashboard。
+        """
+        sym = symbol.upper() if symbol else None
+
+        # ── 1. Session DB 数据 (equity_curve, signals, positions, decisions) ──
+        db_data = session.session_db.get_dashboard_performance(
+            symbol=sym,
             window_minutes=window,
         )
+
+        # ── 2. Trade stats (from session DB) ──
+        try:
+            trade_stats = session.session_db.get_trade_stats(symbol=sym)
+        except Exception:
+            trade_stats = {}
+
+        # ── 3. Executed trades (from session DB) ──
+        try:
+            trades = session.session_db.query_executed_trades(symbol=sym, limit=50)
+        except Exception:
+            trades = []
+
+        # ── 4. Decisions (from session DB) ──
+        try:
+            decisions = session.session_db.query_decisions(symbol=sym, limit=30)
+            for r in decisions:
+                r.setdefault("strategy_name", r.get("selected_strategy", ""))
+        except Exception:
+            decisions = []
+
+        # ── 5. Account + Balance (from Binance client) ──
+        try:
+            account = session.client.get_account_info()
+        except Exception:
+            account = {}
+        try:
+            balance = session.client.get_balance()
+        except Exception:
+            balance = []
+
+        # ── 6. Open orders (from Binance client) ──
+        try:
+            orders = session.client.get_open_orders(sym)
+        except Exception:
+            orders = []
+        try:
+            algo_orders = session.client.get_open_algo_orders(sym)
+        except Exception:
+            algo_orders = []
+
+        # ── 7. Collector status ──
+        try:
+            alive = collector._thread is not None and collector._thread.is_alive()
+            latest_ts: dict = {}
+            for s in collector.symbols:
+                latest_ts[s] = shared_db.get_latest_timestamp(s)
+            collector_data = {
+                "running": alive,
+                "symbols": collector.symbols,
+                "poll_interval_seconds": collector.poll_interval,
+                "latest_timestamps": latest_ts,
+            }
+        except Exception:
+            collector_data = {}
+
+        return {
+            **db_data,
+            "trade_stats": trade_stats,
+            "trades": trades,
+            "decisions": decisions,
+            "account": account,
+            "balance": balance,
+            "orders": orders,
+            "algo_orders": algo_orders,
+            "collector": collector_data,
+        }
 
     # =======================================================================
     # Health (no auth)

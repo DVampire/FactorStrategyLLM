@@ -561,13 +561,12 @@ class SessionDatabase:
 
     def get_dashboard_performance(
         self,
-        shared_db: "OHLCVDatabase",
         symbol: Optional[str] = None,
         window_minutes: int = 60,
     ) -> dict:
-        """为 dashboard 返回合并后的数据: equity_curve + signals + ohlcv.
+        """为 dashboard 返回 session DB 中的聚合数据: equity_curve + signals + positions.
 
-        OHLCV 从 shared_db 读取；其余从 session 自己的 DB 读取。
+        positions 返回每个 symbol 最新一条快照，供 Positions 面板使用。
         """
         cutoff = (
             datetime.now(tz=timezone.utc) - timedelta(minutes=window_minutes)
@@ -682,13 +681,26 @@ class SessionDatabase:
                     })
             merged_signals.sort(key=lambda x: x["timestamp"])
 
-        # ── 3. OHLCV from shared DB ──
-        ohlcv_rows = shared_db.query_latest(
-            symbol or "", window_minutes=window_minutes
-        ) if symbol else []
+            # ── 4. Latest positions: 每个 symbol 取最新一条快照 ──
+            cur = conn.execute(
+                f"""
+                SELECT p.*
+                FROM positions p
+                INNER JOIN (
+                    SELECT symbol, MAX(timestamp) AS max_ts
+                    FROM positions
+                    WHERE 1=1 {sym_clause}
+                    GROUP BY symbol
+                ) latest ON p.symbol = latest.symbol AND p.timestamp = latest.max_ts
+                ORDER BY p.symbol
+                """,
+                sym_params,
+            )
+            pos_cols = [d[0] for d in cur.description]
+            latest_positions = [dict(zip(pos_cols, row)) for row in cur.fetchall()]
 
         return {
             "equity_curve": equity_curve,
             "signals": merged_signals,
-            "ohlcv": ohlcv_rows,
+            "positions": latest_positions,
         }

@@ -386,7 +386,7 @@ let candleSeries = null;
 let volumeSeries = null;
 let currentOrderTab = 'regular';
 let refreshTimer = null;
-const REFRESH_MS = 5000;
+const REFRESH_MS = 60000;
 let returnsChart = null;
 let returnsSeries = null;
 let priceTradesChart = null;
@@ -461,17 +461,15 @@ function initChart() {
   }).observe(container);
 }
 
-async function refreshChart() {
+function renderChart(ohlcvData) {
   try {
-    const res = await fetch(`${API_BASE}/api/ohlcv/${currentSymbol}?window=${currentWindow}`);
-    const data = await res.json();
-    if (!data.data || data.data.length === 0) return;
+    if (!ohlcvData || ohlcvData.length === 0) return;
 
-    const candles = data.data.map(d => ({
+    const candles = ohlcvData.map(d => ({
       time: Math.floor(new Date(d.timestamp + 'Z').getTime() / 1000),
       open: d.open, high: d.high, low: d.low, close: d.close,
     }));
-    const volumes = data.data.map(d => ({
+    const volumes = ohlcvData.map(d => ({
       time: Math.floor(new Date(d.timestamp + 'Z').getTime() / 1000),
       value: d.volume,
       color: d.close >= d.open ? 'rgba(16,185,129,0.25)' : 'rgba(239,68,68,0.25)',
@@ -480,25 +478,20 @@ async function refreshChart() {
     candleSeries.setData(candles);
     volumeSeries.setData(volumes);
 
-    const last = data.data[data.data.length - 1];
-    const first = data.data[0];
+    const last = ohlcvData[ohlcvData.length - 1];
+    const first = ohlcvData[0];
     const change = ((last.close - first.open) / first.open * 100);
     document.getElementById('lastPrice').textContent = formatNum(last.close);
     const changeEl = document.getElementById('priceChange');
     changeEl.textContent = (change >= 0 ? '+' : '') + change.toFixed(2) + '%';
     changeEl.className = `mono text-xs px-2 py-0.5 rounded-md ${change >= 0 ? 'bg-emerald-500/15 text-emerald-400' : 'bg-red-500/15 text-red-400'}`;
-  } catch(e) { console.error('refreshChart', e); }
+  } catch(e) { console.error('renderChart', e); }
 }
 
 // Account
-async function refreshAccount() {
+function renderAccount(accRes, balRes) {
   try {
-    const [accRes, balRes] = await Promise.all([
-      fetch(`${API_BASE}/api/account`, {headers: SESSION_HEADERS}).then(r => r.ok ? r.json() : null).catch(() => null),
-      fetch(`${API_BASE}/api/account/balance`, {headers: SESSION_HEADERS}).then(r => r.ok ? r.json() : null).catch(() => null),
-    ]);
-
-    if (accRes) {
+    if (accRes && Object.keys(accRes).length > 0) {
       const totalBal = parseFloat(accRes.totalWalletBalance || 0);
       const availBal = parseFloat(accRes.availableBalance || 0);
       const unrealPnl = parseFloat(accRes.totalUnrealizedProfit || 0);
@@ -541,44 +534,34 @@ async function refreshAccount() {
         }).join('');
       }
     }
-  } catch(e) { console.error('refreshAccount', e); }
+  } catch(e) { console.error('renderAccount', e); }
 }
 
-// Positions (Binance-style)
-async function refreshPositions() {
+// Positions (from DB snapshot, rendered by refreshPerformanceCharts)
+function renderPositions(positions) {
   try {
-    const res = await fetch(`${API_BASE}/api/account/positions`, {headers: SESSION_HEADERS});
-    if (!res.ok) { setStatusError(); return; }
-    const positions = await res.json();
     const body = document.getElementById('positionsBody');
     document.getElementById('posCount').textContent = positions.length;
     document.getElementById('posCountBadge').textContent = positions.length;
 
-    if (positions.length === 0) {
+    if (!positions || positions.length === 0) {
       body.innerHTML = '<tr><td colspan="9" class="text-center text-xs text-slate-500 py-6">No active positions</td></tr>';
       return;
     }
 
     body.innerHTML = positions.map(p => {
-      const amt = parseFloat(p.positionAmt || 0);
+      const amt = parseFloat(p.size || 0);
       const isLong = amt > 0;
-      const entry = parseFloat(p.entryPrice || p.entry_price || 0);
-      const mark = parseFloat(p.markPrice || p.mark_price || 0);
-      const pnl = parseFloat(p.unRealizedProfit || p.unrealizedProfit || p.unrealized_profit || 0);
+      const entry = parseFloat(p.entry_price || 0);
+      const mark = parseFloat(p.mark_price || 0);
+      const pnl = parseFloat(p.pnl || 0);
       const lev = parseInt(p.leverage || 1);
-      const liq = parseFloat(p.liquidationPrice || p.liquidation_price || 0);
-      const marginType = (p.marginType || p.margin_type || 'cross').toLowerCase();
-      const notional = Math.abs(parseFloat(p.notional || 0));
-      // Break Even Price: Binance may return it; otherwise approximate
-      const breakEven = parseFloat(p.breakEvenPrice || p.break_even_price || 0) || entry;
-      // Margin = initialMargin or notional/leverage
-      const initialMargin = parseFloat(p.initialMargin || p.positionInitialMargin || 0) || (lev > 0 ? notional / lev : 0);
-      // Maintenance margin
-      const maintMargin = parseFloat(p.maintMargin || p.maintenanceMargin || 0);
-      // Margin Ratio = maintMargin / marginBalance (account level; approximate with maintMargin / initialMargin)
-      const marginRatio = initialMargin > 0 ? (maintMargin / initialMargin * 100) : 0;
-      // ROI% = pnl / initialMargin * 100
-      const roi = initialMargin > 0 ? (pnl / initialMargin * 100) : 0;
+      const liq = parseFloat(p.liq_price || 0);
+      const marginType = (p.margin_type || 'crossed').toLowerCase();
+      const breakEven = parseFloat(p.break_even_price || 0) || entry;
+      const initialMargin = parseFloat(p.margin || 0);
+      const marginRatio = parseFloat(p.margin_ratio || 0);
+      const roi = parseFloat(p.pnl_roi_pct || 0);
       const sideColor = isLong ? 'text-emerald-400' : 'text-red-400';
       const sideLabel = isLong ? 'Long' : 'Short';
 
@@ -603,25 +586,30 @@ async function refreshPositions() {
         </td>
       </tr>`;
     }).join('');
-  } catch(e) { console.error('refreshPositions', e); setStatusError(); }
+  } catch(e) { console.error('renderPositions', e); }
 }
 
 // Orders
 let orderTabBtns = null;
+let _cachedOrders = [];
+let _cachedAlgoOrders = [];
 function switchOrderTab(tab, btn) {
   currentOrderTab = tab;
   if (!orderTabBtns) orderTabBtns = document.querySelectorAll('.tab-btn');
   orderTabBtns.forEach(b => b.classList.remove('active'));
   if (btn) btn.classList.add('active');
-  refreshOrders();
+  _renderOrdersTab();
 }
 
-async function refreshOrders() {
+function renderOrders(orders, algoOrders) {
+  _cachedOrders = Array.isArray(orders) ? orders : [];
+  _cachedAlgoOrders = Array.isArray(algoOrders) ? algoOrders : [];
+  _renderOrdersTab();
+}
+
+function _renderOrdersTab() {
   try {
-    const endpoint = currentOrderTab === 'algo' ? '/api/orders/algo/open' : '/api/orders/open';
-    const res = await fetch(`${API_BASE}${endpoint}`, {headers: SESSION_HEADERS});
-    if (!res.ok) return;
-    let orders = await res.json();
+    let orders = currentOrderTab === 'algo' ? _cachedAlgoOrders : _cachedOrders;
     if (!Array.isArray(orders)) orders = orders.orders || [];
 
     const body = document.getElementById('ordersBody');
@@ -661,16 +649,13 @@ async function refreshOrders() {
         </tr>`;
       }).join('');
     }
-  } catch(e) { console.error('refreshOrders', e); }
+  } catch(e) { console.error('renderOrders', e); }
 }
 
 // Collector Status
-async function refreshCollector() {
+function renderCollector(data) {
   try {
-    const res = await fetch(`${API_BASE}/api/collector/status`);
-    if (!res.ok) return;
-    const data = await res.json();
-
+    if (!data || Object.keys(data).length === 0) return;
     const statusEl = document.getElementById('collectorStatus');
     statusEl.innerHTML = `
       <span class="flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full ${data.running ? 'bg-emerald-500' : 'bg-red-500'}"></span>${data.running ? 'Running' : 'Stopped'}</span>
@@ -686,15 +671,13 @@ async function refreshCollector() {
         <span class="mono text-[0.7rem] text-slate-400">${ts || 'N/A'}</span>
       </div>
     `).join('');
-  } catch(e) { console.error('refreshCollector', e); }
+  } catch(e) { console.error('renderCollector', e); }
 }
 
 // Trade Stats
-async function refreshTradeStats() {
+function renderTradeStats(s) {
   try {
-    const res = await fetch(`${API_BASE}/api/trades/stats?symbol=${currentSymbol}`, {headers: SESSION_HEADERS});
-    if (!res.ok) return;
-    const s = await res.json();
+    if (!s || Object.keys(s).length === 0) return;
 
     document.getElementById('statTotalTrades').textContent = s.total_trades || 0;
 
@@ -719,15 +702,13 @@ async function refreshTradeStats() {
     document.getElementById('statMaxWin').textContent = '+' + formatNum(s.max_win || 0);
     document.getElementById('statMaxLoss').textContent = formatNum(s.max_loss || 0);
     document.getElementById('statTotalFee').textContent = formatNum(s.total_fee || 0);
-  } catch(e) { console.error('refreshTradeStats', e); }
+  } catch(e) { console.error('renderTradeStats', e); }
 }
 
 // Trade History
-async function refreshTradeHistory() {
+function renderTradeHistory(trades) {
   try {
-    const res = await fetch(`${API_BASE}/api/trades?symbol=${currentSymbol}&limit=50`, {headers: SESSION_HEADERS});
-    if (!res.ok) return;
-    const trades = await res.json();
+    if (!trades) trades = [];
     const body = document.getElementById('tradeHistoryBody');
     document.getElementById('tradeCountBadge').textContent = trades.length;
 
@@ -765,15 +746,13 @@ async function refreshTradeHistory() {
         <td class="text-xs"><span class="px-1.5 py-0.5 rounded text-[0.65rem] ${t.status === 'FILLED' || t.status === 'NEW' ? 'bg-emerald-500/15 text-emerald-400' : 'bg-white/5 text-slate-400'}">${t.status || '--'}</span></td>
       </tr>`;
     }).join('');
-  } catch(e) { console.error('refreshTradeHistory', e); }
+  } catch(e) { console.error('renderTradeHistory', e); }
 }
 
 // Strategy Decisions + Agent Panel
-async function refreshDecisions() {
+function renderDecisions(decisions) {
   try {
-    const res = await fetch(`${API_BASE}/api/decisions?symbol=${currentSymbol}&limit=30`, {headers: SESSION_HEADERS});
-    if (!res.ok) return;
-    const decisions = await res.json();
+    if (!decisions) decisions = [];
     const body = document.getElementById('decisionsBody');
     document.getElementById('decisionCountBadge').textContent = decisions.length;
 
@@ -840,7 +819,7 @@ async function refreshDecisions() {
         '<td class="text-xs text-slate-500 max-w-[150px] truncate" title="' + ((d.note || '').replace(/"/g, '&amp;quot;')) + '">' + (d.note || '') + '</td>' +
       '</tr>';
     }).join('');
-  } catch(e) { console.error('refreshDecisions', e); }
+  } catch(e) { console.error('renderDecisions', e); }
 }
 
 // Status
@@ -959,30 +938,24 @@ function initPriceTradesChart() {
   }).observe(container);
 }
 
-async function refreshPerformanceCharts() {
+function renderPerformanceCharts(perfRes, ohlcvData) {
   try {
-    // ── 单一端点获取全部 dashboard 数据 ──
-    const perfRes = await fetch(
-      `${API_BASE}/api/dashboard/performance?symbol=${currentSymbol}&window=${currentWindow}`,
-      {headers: SESSION_HEADERS}
-    ).then(r => r.ok ? r.json() : null).catch(() => null);
-
     if (!perfRes) return;
 
-    const { equity_curve, signals, ohlcv } = perfRes;
+    const { equity_curve, signals } = perfRes;
 
     // ══════════════════════════════════════════════════════
-    // 1. Price Line (from ohlcv)
+    // 1. Price Line + Trade Markers (from OHLCV)
     // ══════════════════════════════════════════════════════
-    if (ohlcv && ohlcv.length > 0) {
-      const priceData = ohlcv.map(d => ({
+    if (ohlcvData && ohlcvData.length > 0) {
+      const priceData = ohlcvData.map(d => ({
         time: Math.floor(new Date(d.timestamp + 'Z').getTime() / 1000),
         value: d.close,
       }));
       priceTradesSeries.setData(priceData);
 
-      const last = ohlcv[ohlcv.length - 1];
-      const first = ohlcv[0];
+      const last = ohlcvData[ohlcvData.length - 1];
+      const first = ohlcvData[0];
       const chg = ((last.close - first.close) / first.close * 100);
       const latestEl = document.getElementById('priceTradesLatest');
       latestEl.innerHTML =
@@ -1083,23 +1056,33 @@ async function refreshPerformanceCharts() {
     tradeMarkersData.forEach(t => tdMap.set(t.time, t));
     tradeMarkersData = [...tdMap.values()].sort((a, b) => a.time - b.time);
 
-  } catch(e) { console.error('refreshPerformanceCharts', e); }
+  } catch(e) { console.error('renderPerformanceCharts', e); }
 }
 
-// Refresh All
+// Refresh All — 仅调两个接口: OHLCV(shared) + performance(session)
 async function refreshAll() {
   try {
-    await Promise.all([
-      refreshChart(),
-      refreshAccount(),
-      refreshPositions(),
-      refreshOrders(),
-      refreshTradeStats(),
-      refreshTradeHistory(),
-      refreshDecisions(),
-      refreshCollector(),
-      refreshPerformanceCharts(),
+    const [ohlcvRes, perfRes] = await Promise.all([
+      fetch(`${API_BASE}/api/ohlcv/${currentSymbol}?window=${currentWindow}`).then(r => r.ok ? r.json() : null).catch(() => null),
+      fetch(`${API_BASE}/api/dashboard/performance?symbol=${currentSymbol}&window=${currentWindow}`, {headers: SESSION_HEADERS}).then(r => r.ok ? r.json() : null).catch(() => null),
     ]);
+
+    const ohlcvData = (ohlcvRes && ohlcvRes.data) ? ohlcvRes.data : [];
+
+    // ── OHLCV K-line chart ──
+    if (ohlcvData.length > 0) renderChart(ohlcvData);
+
+    // ── Session data ──
+    if (perfRes) {
+      renderPositions(perfRes.positions || []);
+      renderAccount(perfRes.account || {}, perfRes.balance || []);
+      renderOrders(perfRes.orders || [], perfRes.algo_orders || []);
+      renderTradeStats(perfRes.trade_stats || {});
+      renderTradeHistory(perfRes.trades || []);
+      renderDecisions(perfRes.decisions || []);
+      renderCollector(perfRes.collector || {});
+      renderPerformanceCharts(perfRes, ohlcvData);
+    }
     setStatusOk();
   } catch(e) {
     console.error('refreshAll', e);
