@@ -1,0 +1,624 @@
+"""
+Binance API - FastAPI application (multi-session)
+
+REST endpoints for OHLCV, account, orders, trades, decisions, dashboard.
+Supports multiple concurrent sessions with isolated trading state.
+"""
+
+import os
+import argparse
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import List, Optional
+
+import sys
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT))
+
+from dotenv import load_dotenv
+load_dotenv(verbose=True)
+
+from fastapi import FastAPI, HTTPException, Query, Request, Depends
+from fastapi.middleware.cors import CORSMiddleware
+import uvicorn
+
+from src.api.binance.database import OHLCVDatabase
+from src.api.binance.session_database import SessionDatabase
+from src.api.binance.session_manager import SessionManager, TradingSession
+from src.api.binance.websocket import OHLCVCollector
+from src.api.binance.models import (
+    OHLCVRecord,
+    OHLCVResponse,
+    FuturesOrderWithTPSLRequest,
+    OrderSide,
+    TradeRecord,
+    TradeStatsResponse,
+    SessionRegisterRequest,
+)
+from src.logger import logger
+
+
+# ===========================================================================
+# FastAPI application factory
+# ===========================================================================
+
+def create_app(
+    symbols: List[str],
+    data_dir: str = "data",
+    poll_interval: int = 60,
+) -> FastAPI:
+    """Build and return the FastAPI application instance.
+
+    Args:
+        symbols: 交易对列表
+        data_dir: 数据目录 (shared.db 及 sessions/ 子目录)
+        poll_interval: OHLCV 采集间隔（秒）
+    """
+    os.makedirs(data_dir, exist_ok=True)
+    sessions_dir = os.path.join(data_dir, "sessions")
+    os.makedirs(sessions_dir, exist_ok=True)
+
+    app = FastAPI(
+        title="Binance OHLCV & Futures API",
+        description=(
+            "Real-time OHLCV data collection with account status "
+            "and perpetual futures order management. Multi-session support."
+        ),
+        version="2.0.0",
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    shared_db = OHLCVDatabase(os.path.join(data_dir, "shared.db"))
+    collector = OHLCVCollector(symbols, shared_db, poll_interval)
+    session_manager = SessionManager(shared_db, sessions_dir, symbols=symbols)
+
+    # Store on app.state for access in dependencies
+    app.state.shared_db = shared_db
+    app.state.collector = collector
+    app.state.session_manager = session_manager
+    app.state.symbols = symbols
+
+    # ------------------------------------------------------------------
+    # Auth dependency
+    # ------------------------------------------------------------------
+
+    def get_session(request: Request) -> TradingSession:
+        """Extract trading session from X-Session-Id header."""
+        session_id = request.headers.get("X-Session-Id", "").strip()
+        if not session_id:
+            raise HTTPException(
+                status_code=401,
+                detail="Missing X-Session-Id header. Register first via POST /api/sessions/register.",
+            )
+        session = session_manager.get_session(session_id)
+        if session is None:
+            raise HTTPException(
+                status_code=401,
+                detail=f"Unknown session '{session_id}'. Register first via POST /api/sessions/register.",
+            )
+        return session
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _sync_sim_bar(session: TradingSession, symbol: str):
+        """sim 模式下从 db 同步最新 bar 到 client 的 current_bar。"""
+        if session.mode != "sim":
+            return
+        if not hasattr(session.client, "set_current_bar"):
+            return
+        bars = shared_db.query_latest(symbol.upper(), window_minutes=5)
+        if bars:
+            session.client.set_current_bar(symbol, bars[-1])
+
+    def _get_mark_price(client, symbol: str) -> float:
+        """获取 mark_price，兼容 online 和 sim。"""
+        if hasattr(client, "client") and client.client is not None:
+            try:
+                return float(
+                    client.client.mark_price(symbol=symbol.upper()).get("markPrice", 0)
+                )
+            except Exception:
+                pass
+        try:
+            return float(client.get_funding_rate(symbol).get("mark_price", 0))
+        except Exception:
+            return 0.0
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    @app.on_event("startup")
+    async def _startup():
+        collector.start()
+        logger.info(f"[App] Background OHLCV collector started (symbols={symbols})")
+
+    @app.on_event("shutdown")
+    async def _shutdown():
+        collector.stop()
+        # Stop WebSocket for all online sessions
+        for info in session_manager.list_sessions():
+            session = session_manager.get_session(info["session_id"])
+            if session and session.mode == "online" and hasattr(session.client, "stop_websocket"):
+                try:
+                    session.client.stop_websocket()
+                except Exception:
+                    pass
+        logger.info("[App] All background services stopped")
+
+    # =======================================================================
+    # Session management endpoints (no auth required)
+    # =======================================================================
+
+    @app.post("/api/sessions/register", tags=["Session"])
+    async def register_session(req: SessionRegisterRequest):
+        """Register a new trading session."""
+        try:
+            if req.mode == "online":
+                if not req.api_key or not req.api_secret:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="api_key and api_secret are required for online mode.",
+                    )
+                session = session_manager.register_online(
+                    session_id=req.session_id,
+                    api_key=req.api_key,
+                    api_secret=req.api_secret,
+                    symbols=req.symbols,
+                )
+                # Start WebSocket for online session
+                if hasattr(session.client, "start_websocket"):
+                    try:
+                        session.client.start_websocket(session.symbols or symbols)
+                    except Exception as e:
+                        logger.warning(f"[App] WebSocket start failed for {req.session_id}: {e}")
+            else:
+                session = session_manager.register_sim(
+                    session_id=req.session_id,
+                    initial_balance=req.initial_balance,
+                    symbols=req.symbols,
+                )
+            return {
+                "status": "ok",
+                "session_id": session.session_id,
+                "mode": session.mode,
+                "symbols": session.symbols,
+            }
+        except ValueError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.get("/api/sessions", tags=["Session"])
+    async def list_sessions():
+        """List all registered sessions."""
+        return {"sessions": session_manager.list_sessions()}
+
+    @app.delete("/api/sessions/{session_id}", tags=["Session"])
+    async def remove_session(session_id: str):
+        """Unregister a session (trading state preserved on disk)."""
+        removed = session_manager.remove_session(session_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        return {"status": "ok", "session_id": session_id}
+
+    # =======================================================================
+    # OHLCV endpoints (shared, no auth)
+    # =======================================================================
+
+    @app.get("/api/ohlcv/{symbol}", response_model=OHLCVResponse, tags=["OHLCV"])
+    async def get_ohlcv(
+        symbol: str,
+        window: int = Query(60, ge=1, le=43200, description="Past N minutes of data to return"),
+    ):
+        """Return the most recent OHLCV bars within the requested window (minutes)."""
+        rows = shared_db.query_latest(symbol.upper(), window_minutes=window)
+        return OHLCVResponse(
+            symbol=symbol.upper(),
+            interval="1m",
+            count=len(rows),
+            data=[OHLCVRecord(**r) for r in rows],
+        )
+
+    @app.get("/api/symbols", tags=["OHLCV"])
+    async def list_symbols():
+        """Return the list of symbols being collected."""
+        return {"symbols": collector.symbols}
+
+    @app.get("/api/collector/status", tags=["OHLCV"])
+    async def collector_status():
+        """Return collector thread status."""
+        alive = collector._thread is not None and collector._thread.is_alive()
+        latest: dict = {}
+        for sym in collector.symbols:
+            latest[sym] = shared_db.get_latest_timestamp(sym)
+        return {
+            "running": alive,
+            "symbols": collector.symbols,
+            "poll_interval_seconds": collector.poll_interval,
+            "latest_timestamps": latest,
+        }
+
+    # =======================================================================
+    # Account / Position endpoints (per-session)
+    # =======================================================================
+
+    @app.get("/api/account", tags=["Account"])
+    async def get_account(session: TradingSession = Depends(get_session)):
+        """Return full USDT-M futures account information."""
+        try:
+            return session.client.get_account_info()
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Binance API error: {e}")
+
+    @app.get("/api/account/balance", tags=["Account"])
+    async def get_balance(session: TradingSession = Depends(get_session)):
+        """Return futures account asset balances."""
+        try:
+            return session.client.get_balance()
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Binance API error: {e}")
+
+    @app.get("/api/account/positions", tags=["Account"])
+    async def get_positions(session: TradingSession = Depends(get_session)):
+        """Return currently open perpetual-futures positions."""
+        try:
+            return session.client.get_positions()
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Binance API error: {e}")
+
+    @app.get("/api/account/sim/stats", tags=["Account"])
+    async def get_sim_stats(session: TradingSession = Depends(get_session)):
+        """Return simulated account stats (sim 模式专用)。"""
+        if session.mode != "sim":
+            raise HTTPException(status_code=400, detail="Only available in sim mode.")
+        if not hasattr(session.client, "get_simulated_stats"):
+            raise HTTPException(status_code=400, detail="Not a simulated client.")
+        return session.client.get_simulated_stats()
+
+    # =======================================================================
+    # Leverage endpoints (per-session)
+    # =======================================================================
+
+    @app.put("/api/leverage/{symbol}", tags=["Leverage"])
+    async def set_leverage(
+        symbol: str,
+        leverage: int = Query(..., ge=1, le=125, description="Leverage (1-125)"),
+        session: TradingSession = Depends(get_session),
+    ):
+        """Set leverage for a symbol."""
+        try:
+            return session.client.set_leverage(symbol, leverage)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Binance API error: {e}")
+
+    # =======================================================================
+    # Order endpoints (per-session)
+    # =======================================================================
+
+    @app.post("/api/order/tpsl", tags=["Order"])
+    async def place_order_with_tpsl(
+        req: FuturesOrderWithTPSLRequest,
+        strategy_name: str = Query("", description="策略名称（自动记录到 trade_log）"),
+        signal: str = Query("", description="策略信号: BUY / SELL / CLOSE / HOLD"),
+        leverage: Optional[int] = Query(None, description="策略使用的杠杆（可选）"),
+        position_before: Optional[float] = Query(None, description="下单前仓位数量（可选）"),
+        note: str = Query("", description="备注（可选）"),
+        session: TradingSession = Depends(get_session),
+    ):
+        """Place a main order with optional Take-Profit and Stop-Loss."""
+        fc = session.client
+        sdb = session.session_db
+        _sync_sim_bar(session, req.symbol)
+        try:
+            pos_before = position_before
+            if pos_before is None:
+                try:
+                    positions = fc.get_positions()
+                    for p in positions:
+                        if p.get("symbol", "").upper() == req.symbol.upper():
+                            pos_before = float(p.get("positionAmt", 0))
+                            break
+                    if pos_before is None:
+                        pos_before = 0.0
+                except Exception:
+                    pos_before = 0.0
+
+            result = fc.place_order_with_tpsl(req)
+
+            # ── 自动写入 trade_log ────────────────────────
+            try:
+                main_order = result.get("main_order", {}) or {}
+                order_id = main_order.get("orderId")
+                order_status = main_order.get("status", "")
+
+                fill_price = float(main_order.get("avgPrice", 0))
+                if fill_price == 0:
+                    cum_quote = float(main_order.get("cumQuote", 0) or 0)
+                    exec_qty = float(main_order.get("executedQty", 0) or 0)
+                    if cum_quote > 0 and exec_qty > 0:
+                        fill_price = cum_quote / exec_qty
+                if fill_price == 0:
+                    fill_price = float(main_order.get("price", 0))
+                if fill_price == 0 and result.get("entry_price"):
+                    fill_price = float(result["entry_price"])
+                if fill_price == 0:
+                    fill_price = _get_mark_price(fc, req.symbol)
+
+                notional = fill_price * req.quantity if fill_price else 0.0
+                is_reduce = req.reduce_only is True
+                if req.side == OrderSide.BUY:
+                    pos_after = pos_before + req.quantity
+                else:
+                    pos_after = pos_before - req.quantity
+
+                lev = leverage or 0
+                if lev <= 0:
+                    try:
+                        lev_info = fc.get_leverage(req.symbol)
+                        lev = int(lev_info.get("leverage", 1))
+                    except Exception:
+                        lev = 1
+
+                auto_signal = signal
+                if not auto_signal:
+                    if is_reduce:
+                        auto_signal = "CLOSE"
+                    else:
+                        auto_signal = req.side.value
+
+                resolved_entry_price = result.get("entry_price") or fill_price
+
+                trade_record = {
+                    "timestamp": datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                    "symbol": req.symbol.upper(),
+                    "side": req.side.value,
+                    "signal": auto_signal,
+                    "order_type": req.order_type.value,
+                    "quantity": req.quantity,
+                    "price": fill_price,
+                    "leverage": lev,
+                    "notional": round(notional, 4),
+                    "take_profit": result.get("tp_trigger_price"),
+                    "stop_loss": result.get("sl_trigger_price"),
+                    "position_before": pos_before,
+                    "position_after": round(pos_after, 8),
+                    "entry_price": resolved_entry_price,
+                    "strategy_name": strategy_name,
+                    "order_id": order_id,
+                    "status": order_status,
+                    "note": note,
+                }
+                if is_reduce and fill_price and pos_before != 0:
+                    recent = sdb.query_trades(
+                        symbol=req.symbol.upper(), limit=1,
+                        signal="BUY" if pos_before > 0 else "SELL",
+                    )
+                    if recent and recent[0].get("entry_price"):
+                        entry_p = recent[0]["entry_price"]
+                        trade_record["entry_price"] = entry_p
+                        trade_record["exit_price"] = fill_price
+                        if pos_before > 0:
+                            pnl = (fill_price - entry_p) * req.quantity
+                        else:
+                            pnl = (entry_p - fill_price) * req.quantity
+                        trade_record["realized_pnl"] = round(pnl, 4)
+                        if entry_p != 0:
+                            trade_record["pnl_pct"] = round(
+                                pnl / (entry_p * req.quantity) * 100 * lev, 4
+                            )
+
+                trade_record["fee"] = round(notional * 0.0004, 4)
+                trade_id = sdb.insert_trade(trade_record)
+                result["trade_log_id"] = trade_id
+            except Exception as ex:
+                logger.warning(f"[TradeLog] 写入交易记录失败: {ex}")
+                result["trade_log_error"] = str(ex)
+
+            return result
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Binance API error: {e}")
+
+    @app.get("/api/orders/open", tags=["Order"])
+    async def get_open_orders(
+        symbol: Optional[str] = Query(None, description="Filter by symbol"),
+        session: TradingSession = Depends(get_session),
+    ):
+        """List open regular futures orders."""
+        try:
+            return session.client.get_open_orders(symbol)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Binance API error: {e}")
+
+    @app.get("/api/orders/algo/open", tags=["Order"])
+    async def get_open_algo_orders(
+        symbol: Optional[str] = Query(None, description="Filter by symbol"),
+        session: TradingSession = Depends(get_session),
+    ):
+        """List open conditional orders (TP/SL)."""
+        try:
+            return session.client.get_open_conditional_orders(symbol)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Binance API error: {e}")
+
+    # =======================================================================
+    # Trade Log endpoints (per-session)
+    # =======================================================================
+
+    @app.get("/api/trades", response_model=List[TradeRecord], tags=["TradeLog"])
+    async def get_trades(
+        symbol: Optional[str] = Query(None, description="按交易对过滤"),
+        limit: int = Query(100, ge=1, le=1000, description="返回记录数量"),
+        offset: int = Query(0, ge=0, description="分页偏移"),
+        start: Optional[str] = Query(None, description="起始时间 (UTC)"),
+        end: Optional[str] = Query(None, description="结束时间 (UTC)"),
+        strategy_name: Optional[str] = Query(None, description="按策略名称过滤"),
+        signal: Optional[str] = Query(None, description="按信号过滤: BUY / SELL / CLOSE"),
+        session: TradingSession = Depends(get_session),
+    ):
+        """查询交易记录列表。"""
+        return session.session_db.query_trades(
+            symbol=symbol.upper() if symbol else None,
+            limit=limit,
+            offset=offset,
+            start=start,
+            end=end,
+            strategy_name=strategy_name,
+            signal=signal,
+        )
+
+    @app.get("/api/trades/stats", response_model=TradeStatsResponse, tags=["TradeLog"])
+    async def get_trade_stats(
+        symbol: Optional[str] = Query(None, description="按交易对过滤"),
+        start: Optional[str] = Query(None, description="起始时间 (UTC)"),
+        end: Optional[str] = Query(None, description="结束时间 (UTC)"),
+        strategy_name: Optional[str] = Query(None, description="按策略名称过滤"),
+        session: TradingSession = Depends(get_session),
+    ):
+        """获取交易统计汇总。"""
+        return session.session_db.get_trade_stats(
+            symbol=symbol.upper() if symbol else None,
+            start=start,
+            end=end,
+            strategy_name=strategy_name,
+        )
+
+    # =======================================================================
+    # Funding Rate (per-session, needs client for online)
+    # =======================================================================
+
+    @app.get("/api/funding_rate/{symbol}", tags=["Market"])
+    async def get_funding_rate(
+        symbol: str,
+        session: TradingSession = Depends(get_session),
+    ):
+        """获取指定交易对的当前资金费率。"""
+        _sync_sim_bar(session, symbol)
+        try:
+            return session.client.get_funding_rate(symbol)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"获取资金费率失败: {e}")
+
+    # =======================================================================
+    # Strategy Decisions (per-session)
+    # =======================================================================
+
+    @app.post("/api/decisions", tags=["StrategyDecisions"])
+    async def log_decision(
+        record: dict,
+        session: TradingSession = Depends(get_session),
+    ):
+        """记录一条策略决策。"""
+        if "timestamp" not in record:
+            record["timestamp"] = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            row_id = session.session_db.insert_decision(record)
+            if row_id and row_id % 500 == 0:
+                session.session_db.cleanup_old_decisions(keep_count=5000)
+            return {"id": row_id}
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.get("/api/decisions", tags=["StrategyDecisions"])
+    async def get_decisions(
+        symbol: Optional[str] = Query(None, description="按交易对过滤"),
+        limit: int = Query(50, ge=1, le=500, description="返回记录数量"),
+        offset: int = Query(0, ge=0, description="分页偏移"),
+        session: TradingSession = Depends(get_session),
+    ):
+        """查询策略决策记录列表。"""
+        return session.session_db.query_decisions(
+            symbol=symbol.upper() if symbol else None,
+            limit=limit,
+            offset=offset,
+        )
+
+    # =======================================================================
+    # Dashboard (per-session, reads shared OHLCV + session trades)
+    # =======================================================================
+
+    @app.get("/api/dashboard/performance", tags=["Dashboard"])
+    async def dashboard_performance(
+        symbol: Optional[str] = Query(None, description="交易对 (如 BTCUSDT)"),
+        window: int = Query(60, ge=1, le=43200, description="最近 N 分钟的数据窗口"),
+        session: TradingSession = Depends(get_session),
+    ):
+        """返回 dashboard 所需的聚合数据。"""
+        return session.session_db.get_dashboard_performance(
+            shared_db=shared_db,
+            symbol=symbol.upper() if symbol else None,
+            window_minutes=window,
+        )
+
+    # =======================================================================
+    # Health (no auth)
+    # =======================================================================
+
+    @app.get("/health", tags=["System"])
+    async def health():
+        return {
+            "status": "ok",
+            "sessions": len(session_manager.list_sessions()),
+            "symbols": symbols,
+            "time": datetime.now(tz=timezone.utc).isoformat(),
+        }
+
+    return app
+
+
+# ===========================================================================
+# CLI entry-point
+# ===========================================================================
+
+def main():
+    parser = argparse.ArgumentParser(description="Binance OHLCV & Futures API Service")
+    parser.add_argument(
+        "--symbols",
+        nargs="+",
+        default=["BTCUSDT"],
+        help="Symbols to collect OHLCV data for (default: BTCUSDT)",
+    )
+    parser.add_argument("--port", type=int, default=8000, help="Port to listen on")
+    parser.add_argument("--host", type=str, default="0.0.0.0", help="Host to bind")
+    parser.add_argument(
+        "--data-dir",
+        type=str,
+        default=os.path.join(ROOT, "workdir", "binance"),
+        help="Data directory (shared.db + sessions/)",
+    )
+    parser.add_argument(
+        "--log-path",
+        type=str,
+        default=os.path.join(ROOT, "workdir", "binance", "binance.log"),
+        help="Log file path",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=int,
+        default=60,
+        help="Seconds between OHLCV collection polls (default: 60)",
+    )
+    args = parser.parse_args()
+
+    logger.initialize(config=args)
+
+    app = create_app(
+        symbols=args.symbols,
+        data_dir=args.data_dir,
+        poll_interval=args.poll_interval,
+    )
+
+    uvicorn.run(app, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()

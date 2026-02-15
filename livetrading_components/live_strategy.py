@@ -149,6 +149,7 @@ class _StrategyRunner:
         equity: float,
         dry_run: bool,
         max_log_entries: int = 50,
+        session_id: str = "",
     ):
         self.api_url = api_url.rstrip("/")
         self.strategy_name = strategy_name
@@ -158,6 +159,8 @@ class _StrategyRunner:
         self.initial_equity = equity
         self.dry_run = dry_run
         self.max_log_entries = max_log_entries
+        self.session_id = session_id
+        self._headers = {"X-Session-Id": session_id} if session_id else {}
 
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -249,6 +252,7 @@ class _StrategyRunner:
         try:
             resp = requests_mod.get(
                 f"{self.api_url}/api/funding_rate/{self.symbol}",
+                headers=self._headers,
                 timeout=5,
             )
             if resp.ok:
@@ -314,7 +318,7 @@ class _StrategyRunner:
             }
 
             try:
-                # ── 1. 获取 OHLCV 数据 ──────────────────────────
+                # ── 1. 获取 OHLCV 数据 (shared, 不需要 session header) ──
                 ohlcv_resp = requests.get(
                     f"{self.api_url}/api/ohlcv/{self.symbol}",
                     params={"window": self.ohlcv_window},
@@ -342,6 +346,7 @@ class _StrategyRunner:
                 try:
                     pos_resp = requests.get(
                         f"{self.api_url}/api/account/positions",
+                        headers=self._headers,
                         timeout=10,
                     )
                     if pos_resp.ok:
@@ -359,6 +364,7 @@ class _StrategyRunner:
                     try:
                         bal_resp = requests.get(
                             f"{self.api_url}/api/account/balance",
+                            headers=self._headers,
                             timeout=10,
                         )
                         if bal_resp.ok:
@@ -442,6 +448,7 @@ class _StrategyRunner:
                                     requests.put(
                                         f"{self.api_url}/api/leverage/{self.symbol}",
                                         params={"leverage": leverage},
+                                        headers=self._headers,
                                         timeout=10,
                                     )
                                 except Exception:
@@ -455,9 +462,11 @@ class _StrategyRunner:
                                     "strategy_name": self.strategy_name,
                                     "signal": signal,
                                     "atr": atr,
+                                    "leverage": leverage,
                                     "position_before": current_pos,
                                     "note": f"auto-trade interval={self.interval_seconds}s",
                                 },
+                                headers=self._headers,
                                 timeout=15,
                             )
                             order_resp.raise_for_status()
@@ -503,6 +512,7 @@ class _StrategyRunner:
                                 "strategy_name": self.strategy_name,
                                 "signal": "TRAILING_STOP_UPDATE",
                             },
+                            headers=self._headers,
                             timeout=10,
                         )
                         if ts_resp.ok:
@@ -559,6 +569,7 @@ class _StrategyRunner:
                 requests.post(
                     f"{self.api_url}/api/decisions",
                     json=decision_record,
+                    headers=self._headers,
                     timeout=5,
                 )
             except Exception:
@@ -802,6 +813,20 @@ class LiveTradingStrategyComponent(Component):
 
         return ""
 
+    def _resolve_session_id(self) -> str:
+        """从 HandleInput 连接中解析 session_id。"""
+        if hasattr(self, "api_data") and self.api_data is not None:
+            data = self.api_data
+            if hasattr(data, "data") and isinstance(data.data, dict):
+                sid = data.data.get("session_id", "")
+                if sid:
+                    return sid
+            if isinstance(data, dict):
+                sid = data.get("session_id", "")
+                if sid:
+                    return sid
+        return ""
+
     def _get_or_create_runner(self) -> _StrategyRunner:
         """获取或创建策略执行器。"""
         api_url = self._resolve_api_url()
@@ -818,7 +843,8 @@ class LiveTradingStrategyComponent(Component):
         if hasattr(self, "openrouter_api_key") and self.openrouter_api_key and self.openrouter_api_key.strip():
             os.environ["OPENROUTER_API_KEY"] = self.openrouter_api_key.strip()
 
-        key = f"{strategy_name}_{self.symbol.upper()}_{api_url}"
+        session_id = self._resolve_session_id()
+        key = f"{strategy_name}_{self.symbol.upper()}_{api_url}_{session_id}"
 
         # Check if runner exists and is still alive
         if key in LiveTradingStrategyComponent._runners:
@@ -836,6 +862,7 @@ class LiveTradingStrategyComponent(Component):
             ohlcv_window=self.ohlcv_window,
             equity=self.equity,
             dry_run=self.dry_run,
+            session_id=session_id,
         )
         runner.start()
 
