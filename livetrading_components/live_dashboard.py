@@ -1110,6 +1110,7 @@ async function refreshAll() {
 // Helpers
 function formatNum(n) {
   if (n === null || n === undefined || isNaN(n)) return '--';
+  if (n === 0) return '0.00';
   const abs = Math.abs(n);
   if (abs >= 1_000_000) return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   if (abs >= 1) return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
