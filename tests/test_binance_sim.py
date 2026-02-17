@@ -1,10 +1,18 @@
 """
 Test Binance API app - sim 模式 (multi-session)。
 OHLCV 从 db，仓位内存维护，无需 Binance API Key。
-运行: python tests/test_binance_sim.py
+
+运行:
+  # 在线模式: 提供 --start / --end，OHLCVDatabase 自动从 Binance 下载真实 1m K 线
+  python tests/test_binance_sim.py --start 2026-02-14T12:00 --end 2026-02-14T13:00
+
+  # 离线模式: 不提供时间参数，直接使用 DB 中已有数据
+  python tests/test_binance_sim.py
 """
 
+import argparse
 import json
+import os
 import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -21,8 +29,12 @@ def _pr(obj):
     return json.dumps(obj, ensure_ascii=False, indent=2)
 
 
-def run(name, method, url, *, params=None, json_body=None, expect_keys=None, headers=None):
-    """执行接口测试，打印请求与响应。"""
+def run(name, method, url, *, params=None, json_body=None, expect_keys=None,
+        headers=None, expect_status=None):
+    """执行接口测试，打印请求与响应。
+
+    expect_status: 可接受的状态码集合，默认 {200}。
+    """
     sep = "=" * 60
     print(f"\n{sep}")
     print(f"  {method} {url}")
@@ -34,6 +46,7 @@ def run(name, method, url, *, params=None, json_body=None, expect_keys=None, hea
 
     client = run._client
     h = headers or HEADERS
+    ok_codes = expect_status or {200}
 
     if method == "GET":
         r = client.get(url, params=params or {}, headers=h)
@@ -51,11 +64,11 @@ def run(name, method, url, *, params=None, json_body=None, expect_keys=None, hea
         data = r.json()
         print(f"  response: {_pr(data)}")
     except Exception:
-        print(f"  response: {r.text[:500]}")
+        print(f"  response: {r.text}")
 
     try:
-        if r.status_code != 200:
-            raise AssertionError(f"status {r.status_code}")
+        if r.status_code not in ok_codes:
+            raise AssertionError(f"status {r.status_code} (expected {ok_codes})")
         data = r.json()
         if expect_keys:
             for k in expect_keys:
@@ -68,28 +81,68 @@ def run(name, method, url, *, params=None, json_body=None, expect_keys=None, hea
         return False
 
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="Test Binance sim API with real OHLCV data")
+    parser.add_argument(
+        "--start",
+        type=str,
+        default="2026-01-01T00:00:00",
+        help="Start datetime (UTC), e.g. 2026-02-14T12:00:00. 提供则自动从 Binance 下载",
+    )
+    parser.add_argument(
+        "--end",
+        type=str,
+        default="2026-02-17T00:00:00",
+        help="End datetime (UTC), e.g. 2026-02-14T13:00:00. 默认 2026-02-17T00:00:00",
+    )
+    parser.add_argument(
+        "--symbols",
+        nargs="+",
+        default=["BTCUSDT", "ETHUSDT"],
+        help="Symbols (default: BTCUSDT ETHUSDT)",
+    )
+    parser.add_argument(
+        "--window",
+        type=int,
+        default=60,
+        help="OHLCV query window in minutes (default: 60)",
+    )
+    return parser.parse_args()
+
+
 def main():
+    args = parse_args()
+
     from fastapi.testclient import TestClient
     from src.api.binance.app import create_app
     from src.api.binance.database import OHLCVDatabase
 
     workdir = Path(__file__).resolve().parents[1] / "workdir"
     data_dir = str(workdir / "binance_sim_data")
+    os.makedirs(data_dir, exist_ok=True)
 
-    # Seed OHLCV into shared.db
-    import os
-    os.makedirs(os.path.join(data_dir), exist_ok=True)
-    shared_db = OHLCVDatabase(os.path.join(data_dir, "shared.db"))
-    ts = (datetime.now(tz=timezone.utc) - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
-    bar = {
-        "timestamp": ts,
-        "open": 50000, "high": 50100, "low": 49900, "close": 50200, "volume": 100,
-    }
-    shared_db.upsert_bars("BTCUSDT", [bar])
-    shared_db.upsert_bars("ETHUSDT", [{**bar, "close": 3000}])
+    # 解析时间参数 (None = 离线模式)
+    start_dt = (
+        datetime.fromisoformat(args.start).replace(tzinfo=timezone.utc)
+        if args.start else None
+    )
+    end_dt = (
+        datetime.fromisoformat(args.end).replace(tzinfo=timezone.utc)
+        if args.end else None
+    )
 
+    # OHLCVDatabase: 有 start → 自动下载; 无 start → 纯离线
+    shared_db = OHLCVDatabase(
+        db_path=os.path.join(data_dir, "shared.db"),
+        symbols=args.symbols,
+        start=start_dt,
+        end=end_dt,
+    )
+
+    ohlcv_window = args.window
+    
     app = create_app(
-        symbols=["BTCUSDT", "ETHUSDT"],
+        symbols=args.symbols,
         data_dir=data_dir,
     )
 
@@ -103,7 +156,7 @@ def main():
 
             ok, fail = 0, 0
 
-            # ── Step 0: Register sim session ──
+            # ── Step 0: Register sim session (409 = already exists, OK) ──
             if run(
                 "register_sim_session",
                 "POST",
@@ -113,8 +166,8 @@ def main():
                     "mode": "sim",
                     "initial_balance": 10000.0,
                 },
-                expect_keys=["session_id", "mode"],
-                headers={},  # no auth needed for registration
+                headers={},
+                expect_status={200, 409},
             ):
                 ok += 1
             else:
@@ -131,7 +184,7 @@ def main():
             else:
                 fail += 1
 
-            if run("get_ohlcv", "GET", "/api/ohlcv/BTCUSDT", params={"window": 60}, expect_keys=["data"], headers={}):
+            if run("get_ohlcv", "GET", f"/api/ohlcv/{args.symbols[0]}", params={"window": ohlcv_window}, expect_keys=["data"], headers={}):
                 ok += 1
             else:
                 fail += 1
@@ -235,7 +288,7 @@ def main():
                 "dashboard_performance",
                 "GET",
                 "/api/dashboard/performance",
-                params={"symbol": "BTCUSDT", "window": 60},
+                params={"symbol": args.symbols[0], "window": ohlcv_window},
                 expect_keys=["equity_curve", "signals"],
             ):
                 ok += 1
