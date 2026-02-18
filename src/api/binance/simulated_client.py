@@ -21,10 +21,15 @@ from src.api.binance.models import (
 from src.logger import logger
 
 
-# Binance maintenance margin rate tiers (simplified)
-# Real Binance uses tiered rates; we use a single conservative rate.
-_MAINTENANCE_MARGIN_RATE = 0.04  # 4% — approx Binance Tier 1 for BTC
-_LIQUIDATION_FEE_RATE = 0.004   # 0.4% insurance fund contribution on liquidation
+# Binance USDT-M BTC maintenance margin tiers (simplified flat rate).
+# Real Binance uses position-notional tiers; we use Tier-1 rate for small accounts.
+#   Tier 1 (notional < 50 BTC / ~$3.35M): 0.50%
+#   Tier 2 (50-250 BTC):                  0.65%
+#   ...
+#   Tier 10 (>2500 BTC):                  4.0%
+# Strategy backtest uses ~$3k notional → Tier 1 → 0.5%.
+_MAINTENANCE_MARGIN_RATE = 0.005  # 0.5% — Binance Tier 1 BTC (notional < $3.35M)
+_LIQUIDATION_FEE_RATE    = 0.005  # 0.5% — Binance insurance fund fee on liquidation
 
 
 # ===========================================================================
@@ -397,14 +402,29 @@ class BinanceFuturesSimulatedClient:
                 algo = self._pending_algo_orders[triggered_algo_idx]
                 trigger_price = float(algo.get("stopPrice", 0))
                 fill_price = trigger_price
-                # Gap-aware fill for STOP_MARKET (worse fill if bar opened beyond trigger)
                 bar_open = float(bar.get("open", 0) or 0)
-                if algo.get("type", "") == "STOP_MARKET" and bar_open > 0:
-                    if is_long:
-                        fill_price = min(trigger_price, bar_open)  # gap down → worse
-                    else:
-                        fill_price = max(trigger_price, bar_open)  # gap up → worse
-                # Optional slippage on conditional fills (worse for the closing side)
+                order_type_algo = algo.get("type", "")
+
+                if bar_open > 0:
+                    if order_type_algo == "STOP_MARKET":
+                        # Gap-aware: SL fills at WORSE price if bar opens past trigger
+                        # Long SL: triggered when low <= trigger → gap down fills at bar_open
+                        # Short SL: triggered when high >= trigger → gap up fills at bar_open
+                        if is_long and bar_open < trigger_price:
+                            fill_price = bar_open   # gap down → worse for long
+                        elif not is_long and bar_open > trigger_price:
+                            fill_price = bar_open   # gap up → worse for short
+
+                    elif order_type_algo == "TAKE_PROFIT_MARKET":
+                        # Gap-aware: TP fills at BETTER price if bar opens past trigger
+                        # Long TP: gap up → bar_open > trigger → better fill
+                        # Short TP: gap down → bar_open < trigger → better fill
+                        if is_long and bar_open > trigger_price:
+                            fill_price = bar_open   # gap up → better for long TP
+                        elif not is_long and bar_open < trigger_price:
+                            fill_price = bar_open   # gap down → better for short TP
+
+                # Optional slippage on conditional fills (in the closing direction)
                 close_side = "SELL" if is_long else "BUY"
                 fill_price = self._apply_slippage(close_side, fill_price, self._slippage_bps_conditional)
                 qty = abs(amt)
@@ -446,15 +466,18 @@ class BinanceFuturesSimulatedClient:
         return filled
 
     def reset(self, initial_balance_usdt: Optional[float] = None):
-        """重置回测状态。"""
+        """重置回测状态（含资金费率结算记录）。"""
         with self._lock:
-            self._balance_usdt = initial_balance_usdt or self._initial_balance
+            self._balance_usdt = initial_balance_usdt if initial_balance_usdt is not None else self._initial_balance
             self._positions.clear()
             self._pending_algo_orders.clear()
             self._current_bars.clear()
             self._total_fee = 0.0
             self._realized_pnl = 0.0
+            self._funding_pnl = 0.0
+            self._last_funding_slot.clear()
             self._liquidation_count = 0
+            self._current_timestamp = None
 
     # -------------------------------------------------------------------------
     # 与 BinanceFuturesOnlineClient 完全一致的接口
@@ -677,14 +700,8 @@ class BinanceFuturesSimulatedClient:
         sym = req.symbol.upper()
         is_reduce = req.reduce_only is True
 
-        if is_reduce:
-            cancelled = self._cancel_existing_tpsl(req.symbol, req.side.value)
-        else:
-            cancelled = (
-                self._cancel_existing_tpsl(req.symbol, "BUY")
-                + self._cancel_existing_tpsl(req.symbol, "SELL")
-            )
-
+        # NOTE: TP/SL 取消放在 margin check 之后（Step 3），防止 reject 时丢失保护。
+        # ── Step 1 + 2: 读取价格 + margin check ──
         with self._lock:
             fill_price = 0.0
             bar = self._current_bars.get(sym)
@@ -694,6 +711,10 @@ class BinanceFuturesSimulatedClient:
                     fill_price = float(bar.get("open", 0))
             if fill_price <= 0:
                 logger.warning("[SimFutures] No current bar set for %s, fill price=0", sym)
+
+            # Apply market-order slippage here (inside lock, before margin check)
+            if fill_price > 0 and self._slippage_bps_market > 0:
+                fill_price = self._apply_slippage(req.side.value, fill_price, self._slippage_bps_market)
 
             # ── Margin check (only for non-reduce orders) ──
             if not is_reduce and fill_price > 0:
@@ -732,43 +753,28 @@ class BinanceFuturesSimulatedClient:
                         },
                         "tp_order": None,
                         "sl_order": None,
-                        "cancelled_old_orders": cancelled,
+                        "cancelled_old_orders": [],
                         "entry_price": 0,
                         "tp_trigger_price": None,
                         "sl_trigger_price": None,
                         "reduce_only": is_reduce,
                     }
 
-        # Market order slippage (optional)
-        if fill_price > 0 and self._slippage_bps_market > 0:
-            fill_price = self._apply_slippage(req.side.value, fill_price, self._slippage_bps_market)
+        # ── Step 3: margin 通过 → 才取消旧 TP/SL ──
+        if is_reduce:
+            cancelled = self._cancel_existing_tpsl(req.symbol, req.side.value)
+        else:
+            cancelled = (
+                self._cancel_existing_tpsl(req.symbol, "BUY")
+                + self._cancel_existing_tpsl(req.symbol, "SELL")
+            )
 
-        main_order: dict = {
-            "orderId": self._order_id_counter,
-            "symbol": sym,
-            "side": req.side.value,
-            "type": req.order_type.value,
-            "avgPrice": str(fill_price),
-            "executedQty": str(req.quantity),
-            "status": "FILLED",
-        }
-
+        # ── Step 4: 仓位变更 + 费用（单次加锁）──
         with self._lock:
+            oid = self._order_id_counter
             self._order_id_counter += 1
 
             qty_signed = req.quantity if req.side == OrderSide.BUY else -req.quantity
-            # Fee is charged on executed quantity.
-            # For reduce orders, cap executed qty at current position size.
-            old_pos_for_fee = self._positions.get(sym)
-            old_amt_for_fee = float(old_pos_for_fee.get("positionAmt", 0)) if old_pos_for_fee else 0.0
-            executed_qty = req.quantity
-            if is_reduce and old_amt_for_fee != 0:
-                executed_qty = min(req.quantity, abs(old_amt_for_fee))
-
-            fee = executed_qty * fill_price * self._fee_rate
-            self._total_fee += fee
-            self._balance_usdt -= fee
-            main_order["fee"] = fee
 
             pos = self._positions.get(sym, {
                 "symbol": sym,
@@ -782,13 +788,29 @@ class BinanceFuturesSimulatedClient:
             old_amt = float(pos.get("positionAmt", 0))
             old_entry = float(pos.get("entryPrice", 0))
 
+            # Fee: charged on actual executed qty (capped for reduce_only)
+            executed_qty = req.quantity
             if is_reduce:
-                reduce_amt = min(req.quantity, abs(old_amt)) * (1 if old_amt > 0 else -1)
-                pnl = (fill_price - old_entry) * reduce_amt if old_amt > 0 else (old_entry - fill_price) * abs(reduce_amt)
-                self._balance_usdt += pnl
-                self._realized_pnl += pnl
-                new_amt = old_amt - reduce_amt if old_amt > 0 else old_amt + abs(reduce_amt)
-                new_entry = old_entry if new_amt != 0 else 0
+                executed_qty = min(req.quantity, abs(old_amt)) if old_amt != 0 else 0.0
+            fee = executed_qty * fill_price * self._fee_rate
+            self._total_fee += fee
+            self._balance_usdt -= fee
+
+            pnl = 0.0
+            if is_reduce:
+                actual_reduce = min(req.quantity, abs(old_amt)) if old_amt != 0 else 0.0
+                if actual_reduce > 0 and old_entry > 0:
+                    if old_amt > 0:
+                        pnl = (fill_price - old_entry) * actual_reduce
+                        new_amt = old_amt - actual_reduce
+                    else:
+                        pnl = (old_entry - fill_price) * actual_reduce
+                        new_amt = old_amt + actual_reduce
+                    self._balance_usdt += pnl
+                    self._realized_pnl += pnl
+                else:
+                    new_amt = old_amt
+                new_entry = old_entry if abs(new_amt) > 1e-12 else 0
             else:
                 # 非 reduce_only 的反向下单在合约里依然可能“先减仓/平仓，再反向开仓”。
                 # 这里必须正确处理三种情况:
@@ -828,6 +850,18 @@ class BinanceFuturesSimulatedClient:
             pos["unRealizedProfit"] = 0
             pos["leverage"] = str(self._leverage.get(sym, 1))
             self._positions[sym] = pos
+
+        main_order: dict = {
+            "orderId": oid,
+            "symbol": sym,
+            "side": req.side.value,
+            "type": req.order_type.value,
+            "avgPrice": str(fill_price),
+            "executedQty": str(executed_qty),
+            "status": "FILLED",
+            "fee": fee,
+            "realizedPnl": round(pnl, 4),
+        }
 
         result: dict = {
             "main_order": main_order,
@@ -953,17 +987,22 @@ class BinanceFuturesSimulatedClient:
     # -------------------------------------------------------------------------
 
     def get_simulated_stats(self) -> dict:
-        """返回模拟交易统计（回测用）。"""
+        """返回模拟交易统计（回测用）。
+
+        net_pnl = realized_pnl + funding_pnl - total_fee
+        （wallet balance 已包含全部：开平仓盈亏 + funding 结算 - fee）
+        """
         with self._lock:
             self._update_position_marks()
             unrealized = self._get_total_unrealized_pnl()
+            net = round(self._realized_pnl + self._funding_pnl - self._total_fee, 4)
             return {
-                "balance_usdt": round(self._balance_usdt, 4),
-                "equity": round(self._balance_usdt + unrealized, 4),
+                "balance_usdt":   round(self._balance_usdt, 4),
+                "equity":         round(self._balance_usdt + unrealized, 4),
                 "unrealized_pnl": round(unrealized, 4),
-                "realized_pnl": round(self._realized_pnl, 4),
-                "funding_pnl": round(self._funding_pnl, 4),
-                "total_fee": round(self._total_fee, 4),
-                "net_pnl": round(self._realized_pnl - self._total_fee, 4),
+                "realized_pnl":   round(self._realized_pnl, 4),
+                "funding_pnl":    round(self._funding_pnl, 4),
+                "total_fee":      round(self._total_fee, 4),
+                "net_pnl":        net,
                 "liquidation_count": self._liquidation_count,
             }

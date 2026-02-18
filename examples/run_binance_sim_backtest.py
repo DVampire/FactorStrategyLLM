@@ -77,7 +77,7 @@ AVAILABLE_FACTOR_NAMES = [
     'ema', 'imax', 'imin', 'imxd', 'kdj', 'klen', 'klow', 'kmid', 'kup',
     'ksft', 'logvol', 'ma', 'macd', 'max', 'mfi', 'min', 'obv', 'qtld',
     'qtlu', 'rank', 'roc', 'rsi', 'rsv', 'sma', 'std', 'sum', 'vsum',
-    'vma', 'vstd', 'vwap', 'wvma', 'zscore_price',
+    'vma', 'vstd', 'vwap', 'wvma', 'zscore_price','er',
 ]
 
 _FUNDING_RATE_STRATEGIES = {"funding_rate_arbitrage", "agent_futures"}
@@ -588,6 +588,7 @@ class BacktestEngine:
                         take_profit=order.get("take_profit"),
                         stop_loss=order.get("stop_loss"),
                         tp_sl_mode=order.get("tp_sl_mode", "PRICE"),
+                        reduce_only=order.get("reduce_only"),
                     )
                     order_result = sim_client.place_order_with_tpsl(req)
 
@@ -625,13 +626,53 @@ class BacktestEngine:
                     # Record to executed_trades (split flips into CLOSE + OPEN so report is correct)
                     qty = float(order["quantity"] or 0)
                     eps = 1e-12
+                    is_reduce = bool(order.get("reduce_only") is True)
                     is_opposite = (
                         abs(current_pos) > eps
                         and ((current_pos > 0 and order["side"] == "SELL") or (current_pos < 0 and order["side"] == "BUY"))
                     )
                     note_base = f"backtest bar {i+1}/{self._total_bars}"
 
-                    if is_opposite and qty > 0:
+                    # reduce_only CLOSE: 单条 CLOSE 记录（不视为 flip）
+                    if is_reduce and qty > 0:
+                        closed_qty = min(abs(current_pos), qty)
+                        realized_pnl = None
+                        pnl_pct = None
+                        if entry_before and closed_qty > 0:
+                            if current_pos > 0:
+                                realized_pnl = (fill_price - entry_before) * closed_qty
+                            else:
+                                realized_pnl = (entry_before - fill_price) * closed_qty
+                            pnl_pct = (realized_pnl / (entry_before * closed_qty) * 100 * leverage) if entry_before else None
+
+                        close_record = {
+                            "timestamp": ts,
+                            "symbol": self.symbol,
+                            "side": order["side"],
+                            "signal": "CLOSE",
+                            "order_type": "MARKET",
+                            "quantity": closed_qty,
+                            "price": fill_price,
+                            "leverage": leverage,
+                            "notional": fill_price * closed_qty,
+                            "position_before": current_pos,
+                            "position_after": pos_after,
+                            "entry_price": entry_before if entry_before else None,
+                            "exit_price": fill_price,
+                            "realized_pnl": round(realized_pnl, 4) if realized_pnl is not None else None,
+                            "pnl_pct": round(pnl_pct, 4) if pnl_pct is not None else None,
+                            "fee": fee,
+                            "strategy_name": agent_active_strategy or self.strategy_name,
+                            "order_id": main_order.get("orderId"),
+                            "status": "FILLED",
+                            "note": f"{note_base} | reduce-only close",
+                        }
+                        try:
+                            session_db.insert_trade(close_record)
+                        except Exception:
+                            pass
+
+                    elif is_opposite and qty > 0:
                         closed_qty = min(abs(current_pos), qty)
                         open_qty = max(qty - closed_qty, 0.0)
                         close_fee = fee * (closed_qty / qty) if qty > 0 else 0.0
