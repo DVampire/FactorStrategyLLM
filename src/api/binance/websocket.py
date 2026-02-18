@@ -34,7 +34,10 @@ class OHLCVCollector:
 
     - On startup, back-fills any data gaps via the REST API (handles first-run
       and restart-after-downtime scenarios).
+    - Also back-fills historical funding rates (Binance Futures, every 8 h).
     - Subscribes to combined WebSocket kline streams for all configured symbols.
+    - Also subscribes to ``<symbol>@markPrice`` Futures stream to receive
+      real-time funding rates and upsert them into the shared DB.
     - On each kline close event (``k.x == true``), immediately upserts the bar
       into the local SQLite database — no polling delay.
     - Automatic reconnection with exponential back-off (5 s → 5 min cap).
@@ -43,15 +46,44 @@ class OHLCVCollector:
     - Falls back to REST polling if the ``websocket-client`` library is missing.
     """
 
-    def __init__(self, symbols: List[str], db: OHLCVDatabase, poll_interval: int = 60):
+    # Supported kline intervals → milliseconds
+    _INTERVAL_MS: dict = {
+        "1m":  60_000,
+        "3m":  180_000,
+        "5m":  300_000,
+        "15m": 900_000,
+        "30m": 1_800_000,
+        "1h":  3_600_000,
+        "2h":  7_200_000,
+        "4h":  14_400_000,
+        "6h":  21_600_000,
+        "8h":  28_800_000,
+        "12h": 43_200_000,
+        "1d":  86_400_000,
+    }
+
+    def __init__(
+        self,
+        symbols: List[str],
+        db: OHLCVDatabase,
+        poll_interval: int = 60,
+        collect_funding_rates: bool = True,
+        interval: str = "1m",
+    ):
         self.symbols = [s.upper() for s in symbols]
         self.db = db
-        self.poll_interval = poll_interval  # also used as REST fallback interval
+        self.poll_interval = poll_interval  # REST polling fallback cadence (seconds)
+        self.collect_funding_rates = collect_funding_rates
+        self.interval = interval  # kline interval, e.g. "1m", "15m", "1h"
+        self._interval_ms = self._INTERVAL_MS.get(interval, 60_000)
+        self._interval_minutes = self._interval_ms / 60_000  # float, e.g. 15.0
         self.client = Spot()  # REST client for backfill & health-check
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._health_thread: Optional[threading.Thread] = None
+        self._funding_ws_thread: Optional[threading.Thread] = None
         self._ws: Optional[object] = None  # WebSocketApp instance
+        self._funding_ws: Optional[object] = None
         self._reconnect_delay = 5        # current back-off (seconds)
         self._reconnect_delay_init = 5
         self._reconnect_delay_max = 300  # 5 minutes cap
@@ -76,7 +108,7 @@ class OHLCVCollector:
 
     def _fetch_recent_klines(self, symbol: str, limit: int = 5) -> List[dict]:
         try:
-            raw = self.client.klines(symbol=symbol, interval="1m", limit=limit)
+            raw = self.client.klines(symbol=symbol, interval=self.interval, limit=limit)
         except Exception as e:
             logger.error(f"[Collector] Failed to fetch klines for {symbol}: {e}")
             return []
@@ -91,7 +123,7 @@ class OHLCVCollector:
             try:
                 raw = self.client.klines(
                     symbol=symbol,
-                    interval="1m",
+                    interval=self.interval,
                     startTime=current_start,
                     endTime=end_ms,
                     limit=1000,
@@ -105,7 +137,7 @@ class OHLCVCollector:
             last_open_ms = raw[-1][0]
             if last_open_ms <= current_start:
                 break
-            current_start = last_open_ms + 60_000
+            current_start = last_open_ms + self._interval_ms
             if len(raw) < 1000:
                 break
         return all_bars
@@ -123,13 +155,16 @@ class OHLCVCollector:
             tzinfo=timezone.utc
         )
         gap_minutes = (now_utc - db_latest).total_seconds() / 60.0
-        if gap_minutes <= 2:
+        # Skip when the gap is smaller than two bar-intervals (already up-to-date)
+        if gap_minutes <= self._interval_minutes * 2:
             logger.info(f"[Collector] {symbol}: no gap (latest={latest_ts})")
             return
-        start_ms = int((db_latest + timedelta(minutes=1)).timestamp() * 1000)
+        # Start from the bar immediately after the last known bar
+        start_ms = int((db_latest.timestamp() * 1000) + self._interval_ms)
         end_ms = int(now_utc.timestamp() * 1000)
         logger.info(
-            f"[Collector] {symbol}: detected gap of ~{int(gap_minutes)} min, "
+            f"[Collector] {symbol}: detected gap of ~{int(gap_minutes)} min "
+            f"({int(gap_minutes / self._interval_minutes)} bars), "
             f"back-filling {latest_ts} → {now_utc.strftime('%Y-%m-%d %H:%M:%S')}"
         )
         bars = self._fetch_klines_range(symbol, start_ms, end_ms)
@@ -202,8 +237,122 @@ class OHLCVCollector:
             except Exception as e:
                 logger.error(f"[WS] Mini-backfill failed for {symbol}: {e}")
 
+    # ------------------------------------------------------------------
+    # Funding rate helpers
+    # ------------------------------------------------------------------
+
+    def _backfill_funding_rates(self, symbol: str):
+        """Back-fill missing funding rates from Binance Futures REST API."""
+        latest_ts = self.db.get_latest_funding_time(symbol)
+        now_utc = datetime.now(tz=timezone.utc)
+
+        if latest_ts is None:
+            # First run: fetch ~3 months of history (≈270 records)
+            start = now_utc - timedelta(days=90)
+        else:
+            db_latest = datetime.strptime(latest_ts, "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=timezone.utc
+            )
+            gap_hours = (now_utc - db_latest).total_seconds() / 3600.0
+            if gap_hours < 8:
+                logger.info(
+                    f"[Collector] {symbol}: funding rates up-to-date "
+                    f"(latest={latest_ts})"
+                )
+                return
+            start = db_latest + timedelta(hours=8)
+
+        try:
+            n = self.db.download_funding_rates(symbol, start=start, end=now_utc)
+            logger.info(f"[Collector] {symbol}: back-filled {n} funding rate records")
+        except Exception as e:
+            logger.error(
+                f"[Collector] {symbol}: funding rate back-fill failed: {e}"
+            )
+
+    def _on_funding_ws_message(self, ws, message: str):
+        """Handle markPrice stream messages — extract & persist funding rate."""
+        try:
+            data = json.loads(message)
+            if "data" in data:
+                data = data["data"]
+            if data.get("e") != "markPriceUpdate":
+                return
+
+            sym = data.get("s", "").upper()
+            funding_rate = data.get("r")
+            next_funding_time_ms = data.get("T", 0)
+            mark_price = float(data.get("p", 0))
+
+            # Only persist when a funding settlement is imminent (T is provided
+            # and non-zero), i.e. this is a real settlement-time update.
+            if funding_rate is None or next_funding_time_ms == 0:
+                return
+
+            ft_str = datetime.fromtimestamp(
+                next_funding_time_ms / 1000, tz=timezone.utc
+            ).strftime("%Y-%m-%d %H:%M:%S")
+            self.db.upsert_funding_rates(
+                sym,
+                [{
+                    "funding_time": ft_str,
+                    "funding_rate": float(funding_rate),
+                    "mark_price": mark_price,
+                }],
+            )
+        except Exception as e:
+            logger.error(f"[WS-Funding] Error processing message: {e}")
+
+    def _on_funding_ws_open(self, ws):
+        logger.info(
+            f"[WS-Funding] markPrice stream connected "
+            f"({len(self.symbols)} symbol(s))"
+        )
+
+    def _on_funding_ws_close(self, ws, *args, **kwargs):
+        logger.warning("[WS-Funding] markPrice stream closed")
+
+    def _on_funding_ws_error(self, ws, error):
+        logger.error(f"[WS-Funding] Error: {error}")
+
+    def _build_funding_ws_url(self) -> str:
+        # Use 3s update interval to reduce noise; we only care about rate value.
+        streams = "/".join(f"{s.lower()}@markPrice@3s" for s in self.symbols)
+        return f"wss://fstream.binance.com/stream?streams={streams}"
+
+    def _run_funding_websocket(self):
+        """Persistent loop that streams markPrice (and funding rates) for all
+        symbols from the Binance Futures WebSocket."""
+        reconnect_delay = self._reconnect_delay_init
+        while not self._stop_event.is_set():
+            try:
+                url = self._build_funding_ws_url()
+                logger.info(f"[WS-Funding] Connecting to {url}")
+                self._funding_ws = _ws_module.WebSocketApp(
+                    url,
+                    on_message=self._on_funding_ws_message,
+                    on_error=self._on_funding_ws_error,
+                    on_close=self._on_funding_ws_close,
+                    on_open=self._on_funding_ws_open,
+                )
+                self._funding_ws.run_forever(ping_interval=30, ping_timeout=10)
+                if self._stop_event.is_set():
+                    break
+                logger.warning(
+                    f"[WS-Funding] Disconnected – reconnecting in "
+                    f"{reconnect_delay}s …"
+                )
+                self._stop_event.wait(timeout=reconnect_delay)
+                reconnect_delay = min(reconnect_delay * 2, self._reconnect_delay_max)
+            except Exception as e:
+                logger.error(f"[WS-Funding] Unexpected error: {e}")
+                if self._stop_event.is_set():
+                    break
+                self._stop_event.wait(timeout=reconnect_delay)
+                reconnect_delay = min(reconnect_delay * 2, self._reconnect_delay_max)
+
     def _build_ws_url(self) -> str:
-        streams = "/".join(f"{s.lower()}@kline_1m" for s in self.symbols)
+        streams = "/".join(f"{s.lower()}@kline_{self.interval}" for s in self.symbols)
         return f"wss://stream.binance.com:9443/stream?streams={streams}"
 
     def _health_check_loop(self):
@@ -221,12 +370,14 @@ class OHLCVCollector:
                     ).replace(tzinfo=timezone.utc)
                     now_utc = datetime.now(tz=timezone.utc)
                     gap_minutes = (now_utc - db_latest).total_seconds() / 60.0
-                    if gap_minutes > 3:
+                    gap_bars = gap_minutes / self._interval_minutes
+                    # Alert if gap exceeds 3 bar-intervals
+                    if gap_bars > 3:
                         logger.warning(
-                            f"[HealthCheck] {symbol}: {int(gap_minutes)}min gap "
-                            f"detected, backfilling"
+                            f"[HealthCheck] {symbol}: {int(gap_bars)} bar gap "
+                            f"({int(gap_minutes)} min) detected, backfilling"
                         )
-                        limit = min(int(gap_minutes) + 2, 1000)
+                        limit = min(int(gap_bars) + 2, 1000)
                         bars = self._fetch_recent_klines(symbol, limit=limit)
                         if bars:
                             self.db.upsert_bars(symbol, bars)
@@ -291,10 +442,29 @@ class OHLCVCollector:
                 self._backfill(symbol)
             except Exception as e:
                 logger.error(f"[Collector] {symbol}: back-fill failed: {e}")
+
+        if self.collect_funding_rates:
+            for symbol in self.symbols:
+                try:
+                    self._backfill_funding_rates(symbol)
+                except Exception as e:
+                    logger.error(
+                        f"[Collector] {symbol}: funding rate back-fill failed: {e}"
+                    )
+
         self._health_thread = threading.Thread(
             target=self._health_check_loop, daemon=True, name="ohlcv-health-check"
         )
         self._health_thread.start()
+
+        if _ws_module is not None and self.collect_funding_rates:
+            self._funding_ws_thread = threading.Thread(
+                target=self._run_funding_websocket,
+                daemon=True,
+                name="funding-rate-ws",
+            )
+            self._funding_ws_thread.start()
+
         if _ws_module is not None:
             self._run_websocket()
         else:
@@ -312,13 +482,16 @@ class OHLCVCollector:
 
     def stop(self):
         self._stop_event.set()
-        if self._ws:
-            try:
-                self._ws.close()
-            except Exception:
-                pass
+        for ws in (self._ws, self._funding_ws):
+            if ws:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
         if self._thread:
             self._thread.join(timeout=10)
+        if self._funding_ws_thread:
+            self._funding_ws_thread.join(timeout=5)
 
 
 # ===========================================================================
@@ -350,9 +523,15 @@ class FuturesWebSocketManager:
         "cw": "crossWalletBalance",
     }
 
-    def __init__(self, client, symbols: List[str]):
+    def __init__(
+        self,
+        client,
+        symbols: List[str],
+        db: Optional[OHLCVDatabase] = None,
+    ):
         self._client = client
         self._symbols = [s.upper() for s in symbols]
+        self._db = db  # if provided, funding rates are persisted to DB
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._positions: dict = {}
@@ -490,16 +669,42 @@ class FuturesWebSocketManager:
             if data.get("e") != "markPriceUpdate":
                 return
             sym = data.get("s", "")
+            mark_price = float(data.get("p", 0))
+            funding_rate = data.get("r")
+            next_funding_time_ms = data.get("T", 0)
+
+            entry = {
+                "symbol": sym,
+                "markPrice": mark_price,
+                "indexPrice": float(data.get("i", 0)),
+                "estimatedSettlePrice": float(data.get("P", 0)),
+                "lastFundingRate": float(funding_rate) if funding_rate is not None else 0.0,
+                "nextFundingTime": next_funding_time_ms,
+                "time": data.get("E", 0),
+            }
             with self._lock:
-                self._mark_prices[sym] = {
-                    "symbol": sym,
-                    "markPrice": float(data.get("p", 0)),
-                    "indexPrice": float(data.get("i", 0)),
-                    "estimatedSettlePrice": float(data.get("P", 0)),
-                    "lastFundingRate": float(data.get("r", 0)),
-                    "nextFundingTime": data.get("T", 0),
-                    "time": data.get("E", 0),
-                }
+                self._mark_prices[sym] = entry
+
+            # Persist to DB so that both online and simulated clients read from
+            # the same source of truth.  Only write when nextFundingTime is
+            # present (i.e. this is an actual settlement-cycle update).
+            if self._db is not None and funding_rate is not None and next_funding_time_ms:
+                ft_str = datetime.fromtimestamp(
+                    next_funding_time_ms / 1000, tz=timezone.utc
+                ).strftime("%Y-%m-%d %H:%M:%S")
+                try:
+                    self._db.upsert_funding_rates(
+                        sym,
+                        [{
+                            "funding_time": ft_str,
+                            "funding_rate": float(funding_rate),
+                            "mark_price": mark_price,
+                        }],
+                    )
+                except Exception as db_err:
+                    logger.warning(
+                        f"[FuturesWS] Failed to persist funding rate for {sym}: {db_err}"
+                    )
         except Exception as e:
             logger.error(f"[FuturesWS] Market-stream message error: {e}")
 

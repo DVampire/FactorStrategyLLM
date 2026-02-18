@@ -5,10 +5,12 @@ Binance API - Simulated (Paper) Futures client for backtesting
 - OHLCV 从 database 读取（由回测引擎通过 set_current_bar 注入）
 - 仓位、余额、PnL 由本 client 内部维护
 - 订单成交、TP/SL 均按当前 bar 价格模拟
+- 带强制平仓 (liquidation) 机制，防止余额为负
 """
 
 import threading
-from typing import Dict, List, Optional
+from datetime import datetime, timezone, timedelta
+from typing import Dict, List, Optional, Tuple
 
 from src.api.binance.database import OHLCVDatabase
 from src.api.binance.models import (
@@ -17,6 +19,12 @@ from src.api.binance.models import (
     TPSLMode,
 )
 from src.logger import logger
+
+
+# Binance maintenance margin rate tiers (simplified)
+# Real Binance uses tiered rates; we use a single conservative rate.
+_MAINTENANCE_MARGIN_RATE = 0.04  # 4% — approx Binance Tier 1 for BTC
+_LIQUIDATION_FEE_RATE = 0.004   # 0.4% insurance fund contribution on liquidation
 
 
 # ===========================================================================
@@ -28,6 +36,11 @@ class BinanceFuturesSimulatedClient:
 
     接口与 BinanceFuturesOnlineClient 完全一致。OHLCV 由回测引擎通过 set_current_bar
     注入（通常从 db.query_range 读取），仓位、PnL 由本 client 内部维护。
+
+    风控机制:
+      - 下单前检查可用保证金是否足够
+      - 每 bar 更新 mark price 和 unrealized PnL
+      - 当保证金率不足时强制平仓 (liquidation)，防止余额为负
     """
 
     def __init__(
@@ -37,16 +50,21 @@ class BinanceFuturesSimulatedClient:
         symbols: Optional[List[str]] = None,
         fee_rate: float = 0.0004,
         default_funding_rate: float = 0.0001,
+        slippage_bps_market: float = 0.0,
+        slippage_bps_conditional: float = 0.0,
     ):
         """default_funding_rate: 资金费率默认值，对应 Binance 典型 0.01%（无历史数据时使用）。"""
         self.db = db
+        self._initial_balance = initial_balance_usdt
         self._balance_usdt = initial_balance_usdt
         self._symbols = [s.upper() for s in (symbols or ["BTCUSDT"])]
         self._fee_rate = fee_rate
         self._default_funding_rate = default_funding_rate
+        self._slippage_bps_market = float(slippage_bps_market or 0.0)
+        self._slippage_bps_conditional = float(slippage_bps_conditional or 0.0)
         self._lock = threading.Lock()
 
-        # 仓位: symbol -> {positionAmt, entryPrice, leverage, marginType, ...}
+        # 仓位: symbol -> {positionAmt, entryPrice, leverage, marginType, markPrice, ...}
         self._positions: Dict[str, dict] = {}
         # 杠杆与保证金类型
         self._leverage: Dict[str, int] = {}
@@ -62,6 +80,233 @@ class BinanceFuturesSimulatedClient:
         self._total_fee = 0.0
         # 已实现盈亏累计
         self._realized_pnl = 0.0
+        # 资金费率结算累计（可能为负：支付；可能为正：收取）
+        self._funding_pnl = 0.0
+        # 资金费率结算去重：每个 symbol 记录最近一次结算的 funding slot 起点
+        self._last_funding_slot: Dict[str, str] = {}
+        # 强平次数
+        self._liquidation_count = 0
+
+    # -------------------------------------------------------------------------
+    # Funding & slippage helpers
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_ts_utc(ts: Optional[str]) -> Optional[datetime]:
+        if not ts:
+            return None
+        try:
+            # Backtest bars use "%Y-%m-%d %H:%M:%S" in UTC
+            return datetime.strptime(ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        except Exception:
+            try:
+                return datetime.fromisoformat(ts).astimezone(timezone.utc)
+            except Exception:
+                return None
+
+    @staticmethod
+    def _funding_slot_start(dt: datetime) -> datetime:
+        """Binance funding times: 00:00/08:00/16:00 UTC. Return current slot start <= dt."""
+        hour = (dt.hour // 8) * 8
+        return dt.replace(hour=hour, minute=0, second=0, microsecond=0)
+
+    def _apply_slippage(self, side: str, price: float, bps: float) -> float:
+        if price <= 0 or bps <= 0:
+            return price
+        m = bps / 10000.0
+        if side.upper() == "BUY":
+            return price * (1 + m)
+        return price * (1 - m)
+
+    def _maybe_settle_funding(self, sym: str, mark_price: float, ts: Optional[str]):
+        """Settle funding once per 8h slot, using current bar as closest proxy."""
+        dt = self._parse_ts_utc(ts)
+        if dt is None:
+            return
+        slot = self._funding_slot_start(dt)
+        slot_key = slot.strftime("%Y-%m-%d %H:%M:%S")
+
+        last_key = self._last_funding_slot.get(sym)
+        if last_key == slot_key:
+            return
+
+        # If we don't have a position, still update slot key to avoid repeated checks.
+        pos = self._positions.get(sym)
+        amt = float(pos.get("positionAmt", 0)) if pos else 0.0
+        if amt == 0 or mark_price <= 0:
+            self._last_funding_slot[sym] = slot_key
+            return
+
+        # Use the best available funding rate at current timestamp.
+        rate = self._default_funding_rate
+        try:
+            db_rate = self.db.get_funding_rate_at(sym, ts) if ts else None
+            if db_rate is not None:
+                rate = float(db_rate)
+        except Exception:
+            pass
+
+        notional = abs(amt) * mark_price
+        # Positive rate: longs pay shorts. Funding PnL for position = -notional*rate*sign(position)
+        sign = 1.0 if amt > 0 else -1.0
+        funding_pnl = -notional * rate * sign
+
+        self._balance_usdt += funding_pnl
+        self._funding_pnl += funding_pnl
+        self._last_funding_slot[sym] = slot_key
+
+    # -------------------------------------------------------------------------
+    # Internal helpers
+    # -------------------------------------------------------------------------
+
+    def _compute_unrealized_pnl(self, pos: dict, mark_price: float) -> float:
+        """计算单个仓位的未实现盈亏。"""
+        amt = float(pos.get("positionAmt", 0))
+        entry = float(pos.get("entryPrice", 0))
+        if amt == 0 or entry == 0 or mark_price == 0:
+            return 0.0
+        if amt > 0:
+            return (mark_price - entry) * amt
+        else:
+            return (entry - mark_price) * abs(amt)
+
+    def _compute_initial_margin(self, pos: dict) -> float:
+        """计算仓位的初始保证金 (名义价值 / 杠杆)。"""
+        amt = float(pos.get("positionAmt", 0))
+        if amt == 0:
+            return 0.0
+        entry = float(pos.get("entryPrice", 0))
+        lev = max(1, int(pos.get("leverage", 1)))
+        return abs(amt) * entry / lev
+
+    def _compute_maintenance_margin(self, pos: dict, mark_price: float) -> float:
+        """计算维持保证金。"""
+        amt = float(pos.get("positionAmt", 0))
+        if amt == 0:
+            return 0.0
+        notional = abs(amt) * mark_price
+        return notional * _MAINTENANCE_MARGIN_RATE
+
+    def _compute_liq_price(self, pos: dict) -> float:
+        """估算强平价格 (simplified)。
+        Real Binance uses wallet balance, but here we use per-position approximation.
+        """
+        amt = float(pos.get("positionAmt", 0))
+        entry = float(pos.get("entryPrice", 0))
+        lev = max(1, int(pos.get("leverage", 1)))
+        if amt == 0 or entry == 0:
+            return 0.0
+        margin_per_unit = entry / lev
+        if amt > 0:
+            return max(0, entry - margin_per_unit * (1 - _MAINTENANCE_MARGIN_RATE))
+        else:
+            return entry + margin_per_unit * (1 - _MAINTENANCE_MARGIN_RATE)
+
+    def _update_position_marks(self):
+        """根据当前 bar 更新所有仓位的 markPrice / unRealizedProfit / liq_price。
+        必须在持有 _lock 时调用。
+        """
+        for sym, pos in self._positions.items():
+            amt = float(pos.get("positionAmt", 0))
+            if amt == 0:
+                pos["unRealizedProfit"] = 0
+                continue
+            bar = self._current_bars.get(sym)
+            if not bar:
+                continue
+            mark = float(bar.get("close", 0))
+            if mark <= 0:
+                continue
+            pos["markPrice"] = mark
+            pos["unRealizedProfit"] = self._compute_unrealized_pnl(pos, mark)
+            pos["liquidationPrice"] = self._compute_liq_price(pos)
+
+    def _get_total_unrealized_pnl(self) -> float:
+        """计算所有仓位未实现盈亏总和。必须在持有 _lock 时调用。"""
+        total = 0.0
+        for sym, pos in self._positions.items():
+            amt = float(pos.get("positionAmt", 0))
+            if amt == 0:
+                continue
+            bar = self._current_bars.get(sym)
+            if not bar:
+                continue
+            mark = float(bar.get("close", 0))
+            if mark > 0:
+                total += self._compute_unrealized_pnl(pos, mark)
+        return total
+
+    def _get_total_initial_margin(self) -> float:
+        """计算所有仓位的初始保证金总和。必须在持有 _lock 时调用。"""
+        total = 0.0
+        for pos in self._positions.values():
+            total += self._compute_initial_margin(pos)
+        return total
+
+    def _get_available_balance(self) -> float:
+        """可用余额 = 钱包余额 + 未实现盈亏 - 初始保证金。必须在持有 _lock 时调用。"""
+        unrealized = self._get_total_unrealized_pnl()
+        margin_used = self._get_total_initial_margin()
+        return self._balance_usdt + unrealized - margin_used
+
+    def _force_liquidate(self, sym: str, mark_price: float) -> Optional[dict]:
+        """强制平仓（模拟 Binance 强平）。必须在持有 _lock 时调用。"""
+        pos = self._positions.get(sym)
+        if not pos:
+            return None
+        amt = float(pos.get("positionAmt", 0))
+        if amt == 0:
+            return None
+
+        entry = float(pos.get("entryPrice", 0))
+        is_long = amt > 0
+        qty = abs(amt)
+
+        pnl = self._compute_unrealized_pnl(pos, mark_price)
+        liq_fee = qty * mark_price * _LIQUIDATION_FEE_RATE
+        fee = qty * mark_price * self._fee_rate + liq_fee
+
+        self._balance_usdt += pnl - fee
+        if self._balance_usdt < 0:
+            self._balance_usdt = 0.0
+        self._total_fee += fee
+        self._realized_pnl += pnl
+        self._liquidation_count += 1
+
+        # Clear position
+        self._positions[sym] = {
+            "symbol": sym,
+            "positionAmt": 0,
+            "entryPrice": 0,
+            "markPrice": mark_price,
+            "unRealizedProfit": 0,
+            "leverage": pos.get("leverage", "1"),
+            "marginType": pos.get("marginType", "cross"),
+            "positionSide": pos.get("positionSide", "BOTH"),
+        }
+
+        # Cancel all pending algo orders for this symbol
+        self._pending_algo_orders = [
+            a for a in self._pending_algo_orders
+            if a.get("symbol", "").upper() != sym
+        ]
+
+        side_str = "SELL" if is_long else "BUY"
+        logger.warning(
+            "[SimFutures] LIQUIDATION %s: %s %.4f @ %.2f, PnL=%.2f, Fee=%.4f",
+            sym, side_str, qty, mark_price, pnl, fee,
+        )
+
+        return {
+            "orderId": -1,
+            "symbol": sym,
+            "side": side_str,
+            "type": "LIQUIDATION",
+            "avgPrice": mark_price,
+            "executedQty": qty,
+            "realizedPnl": pnl,
+            "fee": fee,
+        }
 
     # -------------------------------------------------------------------------
     # 回测专用接口（BinanceFuturesClient 无）
@@ -73,6 +318,7 @@ class BinanceFuturesSimulatedClient:
         with self._lock:
             self._current_bars[sym] = dict(bar)
             self._current_timestamp = bar.get("timestamp", self._current_timestamp)
+            self._update_position_marks()
 
     def set_current_timestamp(self, ts: str):
         """设置当前回测时间戳。"""
@@ -80,11 +326,18 @@ class BinanceFuturesSimulatedClient:
             self._current_timestamp = ts
 
     def process_bar(self, symbol: str, bar: dict) -> List[dict]:
-        """处理新 bar：检查 TP/SL 是否触发（SL 优先），若触发则平仓。返回本 bar 内成交的订单列表。"""
+        """处理新 bar:
+        1. 更新 mark price
+        2. 检查强平条件
+        3. 检查 TP/SL 是否触发（SL 优先）
+
+        返回本 bar 内成交的订单列表。
+        """
         sym = symbol.upper()
         self.set_current_bar(symbol, bar)
         high = float(bar.get("high", 0))
         low = float(bar.get("low", 0))
+        close = float(bar.get("close", 0))
 
         filled: List[dict] = []
         with self._lock:
@@ -98,6 +351,26 @@ class BinanceFuturesSimulatedClient:
 
             entry = float(pos.get("entryPrice", 0))
             is_long = amt > 0
+            ts = bar.get("timestamp", self._current_timestamp)
+            # Funding settlement (once per 8h slot, best-effort)
+            self._maybe_settle_funding(sym, close, ts)
+
+            # ── Step 1: Liquidation check ──
+            # Use the worst price in this bar for liquidation check
+            worst_price = low if is_long else high
+            if worst_price > 0:
+                unrealized_at_worst = self._compute_unrealized_pnl(pos, worst_price)
+                margin_used = self._compute_initial_margin(pos)
+                maint_margin = self._compute_maintenance_margin(pos, worst_price)
+                equity_at_worst = self._balance_usdt + unrealized_at_worst
+
+                if equity_at_worst <= maint_margin:
+                    liq_result = self._force_liquidate(sym, worst_price)
+                    if liq_result:
+                        filled.append(liq_result)
+                    return filled
+
+            # ── Step 2: Check TP/SL triggers (SL first) ──
             triggered_algo_idx: Optional[int] = None
             sl_candidates: List[tuple] = []
             tp_candidates: List[tuple] = []
@@ -122,10 +395,21 @@ class BinanceFuturesSimulatedClient:
 
             if triggered_algo_idx is not None:
                 algo = self._pending_algo_orders[triggered_algo_idx]
-                fill_price = float(algo.get("stopPrice", 0))
+                trigger_price = float(algo.get("stopPrice", 0))
+                fill_price = trigger_price
+                # Gap-aware fill for STOP_MARKET (worse fill if bar opened beyond trigger)
+                bar_open = float(bar.get("open", 0) or 0)
+                if algo.get("type", "") == "STOP_MARKET" and bar_open > 0:
+                    if is_long:
+                        fill_price = min(trigger_price, bar_open)  # gap down → worse
+                    else:
+                        fill_price = max(trigger_price, bar_open)  # gap up → worse
+                # Optional slippage on conditional fills (worse for the closing side)
+                close_side = "SELL" if is_long else "BUY"
+                fill_price = self._apply_slippage(close_side, fill_price, self._slippage_bps_conditional)
                 qty = abs(amt)
                 fee = qty * fill_price * self._fee_rate
-                pnl = (fill_price - entry) * amt if is_long else (entry - fill_price) * abs(amt)
+                pnl = self._compute_unrealized_pnl(pos, fill_price)
 
                 self._balance_usdt += pnl - fee
                 self._total_fee += fee
@@ -153,17 +437,24 @@ class BinanceFuturesSimulatedClient:
                 })
                 self._pending_algo_orders.pop(triggered_algo_idx)
 
+                # Cancel remaining algo orders for this symbol
+                self._pending_algo_orders = [
+                    a for a in self._pending_algo_orders
+                    if a.get("symbol", "").upper() != sym
+                ]
+
         return filled
 
     def reset(self, initial_balance_usdt: Optional[float] = None):
         """重置回测状态。"""
         with self._lock:
-            self._balance_usdt = initial_balance_usdt or self._balance_usdt
+            self._balance_usdt = initial_balance_usdt or self._initial_balance
             self._positions.clear()
             self._pending_algo_orders.clear()
             self._current_bars.clear()
             self._total_fee = 0.0
             self._realized_pnl = 0.0
+            self._liquidation_count = 0
 
     # -------------------------------------------------------------------------
     # 与 BinanceFuturesOnlineClient 完全一致的接口
@@ -180,51 +471,67 @@ class BinanceFuturesSimulatedClient:
     def get_account_info(self) -> dict:
         """返回模拟账户信息（Binance 格式）。"""
         with self._lock:
-            used = 0.0
-            for p in self._positions.values():
-                amt = float(p.get("positionAmt", 0))
-                if amt != 0:
-                    lev = max(1, int(p.get("leverage", 1)))
-                    notional = abs(amt) * float(p.get("entryPrice", 0))
-                    used += notional / lev
-            avail = max(0, self._balance_usdt - used)
+            self._update_position_marks()
+            unrealized = self._get_total_unrealized_pnl()
+            margin_used = self._get_total_initial_margin()
+            equity = self._balance_usdt + unrealized
+            avail = max(0, equity - margin_used)
             return {
-                "totalWalletBalance": self._balance_usdt,
-                "availableBalance": avail,
-                "totalUnrealizedProfit": sum(
-                    float(p.get("unRealizedProfit", 0)) for p in self._positions.values()
+                "totalWalletBalance": round(self._balance_usdt, 4),
+                "availableBalance": round(avail, 4),
+                "totalUnrealizedProfit": round(unrealized, 4),
+                "totalInitialMargin": round(margin_used, 4),
+                "totalMaintMargin": round(
+                    sum(
+                        self._compute_maintenance_margin(
+                            p, float(p.get("markPrice", 0))
+                        )
+                        for p in self._positions.values()
+                    ),
+                    4,
                 ),
+                "totalMarginBalance": round(equity, 4),
                 "positions": list(self._positions.values()),
             }
 
     def get_balance(self) -> list:
         """返回余额列表（Binance 格式）。"""
         with self._lock:
-            used = 0.0
-            for p in self._positions.values():
-                amt = float(p.get("positionAmt", 0))
-                if amt != 0:
-                    lev = max(1, int(p.get("leverage", 1)))
-                    notional = abs(amt) * float(p.get("entryPrice", 0))
-                    used += notional / lev
-            avail = max(0, self._balance_usdt - used)
+            self._update_position_marks()
+            unrealized = self._get_total_unrealized_pnl()
+            margin_used = self._get_total_initial_margin()
+            equity = self._balance_usdt + unrealized
+            avail = max(0, equity - margin_used)
             return [{
                 "asset": "USDT",
-                "balance": str(self._balance_usdt),
-                "availableBalance": str(avail),
-                "crossWalletBalance": str(self._balance_usdt),
+                "balance": str(round(self._balance_usdt, 4)),
+                "availableBalance": str(round(avail, 4)),
+                "crossWalletBalance": str(round(self._balance_usdt, 4)),
+                "crossUnPnl": str(round(unrealized, 4)),
             }]
 
     def get_positions(self) -> list:
-        """返回有仓位的列表（Binance 格式）。"""
+        """返回有仓位的列表（Binance 格式），含实时 PnL。"""
         with self._lock:
-            active = [
-                dict(p) for p in self._positions.values()
-                if float(p.get("positionAmt", 0)) != 0
-            ]
-        for p in active:
-            if "leverage" not in p or not p["leverage"]:
-                p["leverage"] = "1"
+            self._update_position_marks()
+            active = []
+            for p in self._positions.values():
+                amt = float(p.get("positionAmt", 0))
+                if amt == 0:
+                    continue
+                d = dict(p)
+                if "leverage" not in d or not d["leverage"]:
+                    d["leverage"] = "1"
+                lev = max(1, int(d.get("leverage", 1)))
+                entry = float(d.get("entryPrice", 0))
+                mark = float(d.get("markPrice", 0))
+                notional = abs(amt) * mark if mark > 0 else abs(amt) * entry
+                d["notional"] = str(round(notional, 4))
+                d["initialMargin"] = str(round(notional / lev, 4))
+                d["positionInitialMargin"] = d["initialMargin"]
+                d["maintMargin"] = str(round(notional * _MAINTENANCE_MARGIN_RATE, 4))
+                d["breakEvenPrice"] = str(entry)
+                active.append(d)
         return active
 
     def get_leverage(self, symbol: str) -> dict:
@@ -330,8 +637,6 @@ class BinanceFuturesSimulatedClient:
                 else:
                     tp_price = entry_price - req.take_profit / qty
             if req.stop_loss is not None:
-                # stop_loss is negative (e.g. -100 USDT); use abs so SL
-                # is below entry (long) or above entry (short)
                 loss = abs(req.stop_loss)
                 if is_long:
                     sl_price = entry_price - loss / qty
@@ -365,7 +670,10 @@ class BinanceFuturesSimulatedClient:
         return cancelled
 
     def place_order_with_tpsl(self, req: FuturesOrderWithTPSLRequest) -> dict:
-        """下主单 + 可选 TP/SL，模拟成交。"""
+        """下主单 + 可选 TP/SL，模拟成交。
+
+        新增: 下单前检查可用保证金是否足够，不足时拒绝订单。
+        """
         sym = req.symbol.upper()
         is_reduce = req.reduce_only is True
 
@@ -387,6 +695,54 @@ class BinanceFuturesSimulatedClient:
             if fill_price <= 0:
                 logger.warning("[SimFutures] No current bar set for %s, fill price=0", sym)
 
+            # ── Margin check (only for non-reduce orders) ──
+            if not is_reduce and fill_price > 0:
+                # NOTE: 反向下单可能包含“平旧仓 + 反向开新仓”，此时真正新增的保证金需求
+                # 只来自净新增方向的仓位部分（remaining），而不是整笔 req.quantity。
+                pos0 = self._positions.get(sym)
+                old_amt0 = float(pos0.get("positionAmt", 0)) if pos0 else 0.0
+                old_side0 = 1 if old_amt0 > 0 else (-1 if old_amt0 < 0 else 0)
+                new_side0 = 1 if req.side == OrderSide.BUY else -1
+                lev = max(1, self._leverage.get(sym, 1))
+                if old_side0 != 0 and old_side0 != new_side0:
+                    remaining = max(req.quantity - abs(old_amt0), 0.0)
+                    required_margin = remaining * fill_price / lev
+                else:
+                    required_margin = req.quantity * fill_price / lev
+                fee_est = req.quantity * fill_price * self._fee_rate
+                available = self._get_available_balance()
+
+                if available < required_margin + fee_est:
+                    logger.warning(
+                        "[SimFutures] Insufficient margin for %s %s %.4f: "
+                        "need %.2f (margin %.2f + fee %.2f), available %.2f",
+                        req.side.value, sym, req.quantity,
+                        required_margin + fee_est, required_margin, fee_est, available,
+                    )
+                    return {
+                        "main_order": {
+                            "orderId": -1,
+                            "symbol": sym,
+                            "side": req.side.value,
+                            "type": req.order_type.value,
+                            "status": "REJECTED",
+                            "avgPrice": "0",
+                            "executedQty": "0",
+                            "msg": "Insufficient margin",
+                        },
+                        "tp_order": None,
+                        "sl_order": None,
+                        "cancelled_old_orders": cancelled,
+                        "entry_price": 0,
+                        "tp_trigger_price": None,
+                        "sl_trigger_price": None,
+                        "reduce_only": is_reduce,
+                    }
+
+        # Market order slippage (optional)
+        if fill_price > 0 and self._slippage_bps_market > 0:
+            fill_price = self._apply_slippage(req.side.value, fill_price, self._slippage_bps_market)
+
         main_order: dict = {
             "orderId": self._order_id_counter,
             "symbol": sym,
@@ -401,9 +757,18 @@ class BinanceFuturesSimulatedClient:
             self._order_id_counter += 1
 
             qty_signed = req.quantity if req.side == OrderSide.BUY else -req.quantity
-            fee = req.quantity * fill_price * self._fee_rate
+            # Fee is charged on executed quantity.
+            # For reduce orders, cap executed qty at current position size.
+            old_pos_for_fee = self._positions.get(sym)
+            old_amt_for_fee = float(old_pos_for_fee.get("positionAmt", 0)) if old_pos_for_fee else 0.0
+            executed_qty = req.quantity
+            if is_reduce and old_amt_for_fee != 0:
+                executed_qty = min(req.quantity, abs(old_amt_for_fee))
+
+            fee = executed_qty * fill_price * self._fee_rate
             self._total_fee += fee
             self._balance_usdt -= fee
+            main_order["fee"] = fee
 
             pos = self._positions.get(sym, {
                 "symbol": sym,
@@ -425,22 +790,43 @@ class BinanceFuturesSimulatedClient:
                 new_amt = old_amt - reduce_amt if old_amt > 0 else old_amt + abs(reduce_amt)
                 new_entry = old_entry if new_amt != 0 else 0
             else:
-                new_amt = old_amt + qty_signed
-                if old_amt == 0:
-                    new_entry = fill_price
-                elif (old_amt > 0) == (new_amt > 0):
-                    new_entry = (old_entry * old_amt + fill_price * qty_signed) / new_amt
-                else:
-                    closed_amt = old_amt if old_amt > 0 else -old_amt
-                    pnl = (fill_price - old_entry) * old_amt if old_amt > 0 else (old_entry - fill_price) * abs(old_amt)
+                # 非 reduce_only 的反向下单在合约里依然可能“先减仓/平仓，再反向开仓”。
+                # 这里必须正确处理三种情况:
+                #   1) 同向加仓 → 均价入场
+                #   2) 反向减仓（未翻仓）→ 实现盈亏仅来自被减掉的部分，entryPrice 保持不变
+                #   3) 反向翻仓 → 旧仓位全部平掉实现盈亏，新仓位 entryPrice=fill_price
+                if old_amt != 0 and (old_amt > 0) != (qty_signed > 0):
+                    close_qty = min(abs(old_amt), abs(qty_signed))
+                    # realized pnl on the closed part
+                    if old_amt > 0:
+                        pnl = (fill_price - old_entry) * close_qty
+                    else:
+                        pnl = (old_entry - fill_price) * close_qty
                     self._balance_usdt += pnl
                     self._realized_pnl += pnl
-                    new_entry = fill_price if new_amt != 0 else 0
+
+                    remaining = abs(qty_signed) - close_qty
+                    if remaining <= 1e-12:
+                        # pure reduce / flat (no flip)
+                        new_amt = old_amt + qty_signed
+                        new_entry = old_entry if abs(new_amt) > 1e-12 else 0
+                    else:
+                        # flip: closed old completely, open remaining opposite
+                        new_amt = remaining if qty_signed > 0 else -remaining
+                        new_entry = fill_price
+                else:
+                    # Same direction: average entry (add / add after flat)
+                    new_amt = old_amt + qty_signed
+                    if old_amt == 0:
+                        new_entry = fill_price
+                    else:
+                        new_entry = (old_entry * abs(old_amt) + fill_price * abs(qty_signed)) / abs(new_amt)
 
             pos["positionAmt"] = new_amt
             pos["entryPrice"] = new_entry
             pos["markPrice"] = fill_price
             pos["unRealizedProfit"] = 0
+            pos["leverage"] = str(self._leverage.get(sym, 1))
             self._positions[sym] = pos
 
         result: dict = {
@@ -458,7 +844,14 @@ class BinanceFuturesSimulatedClient:
         if is_reduce:
             return result
 
+        # For ROI/PNL modes, TP/SL should be resolved from the position's entryPrice
+        # (which may be old_entry when this order is effectively a reduce).
         entry_price = fill_price
+        with self._lock:
+            pos_after = self._positions.get(sym)
+            if pos_after and float(pos_after.get("positionAmt", 0)) != 0:
+                entry_price = float(pos_after.get("entryPrice", fill_price) or fill_price)
+
         result["entry_price"] = entry_price
         tp_price, sl_price = self._resolve_tp_sl_prices(req, entry_price)
         result["tp_trigger_price"] = tp_price
@@ -487,10 +880,6 @@ class BinanceFuturesSimulatedClient:
         return result
 
     def cancel_order(self, symbol: str, order_id: int) -> dict:
-        """模拟取消订单（无挂单时返回成功）。"""
-        return {"orderId": order_id, "symbol": symbol.upper()}
-
-    def cancel_order(self, symbol: str, order_id: int) -> dict:
         """取消订单（含 TP/SL 条件订单）。"""
         sym = symbol.upper()
         with self._lock:
@@ -509,6 +898,10 @@ class BinanceFuturesSimulatedClient:
             orders = [o for o in orders if o.get("symbol", "").upper() == sym]
         return orders
 
+    def get_open_algo_orders(self, symbol: Optional[str] = None) -> list:
+        """返回待执行的 TP/SL 条件订单 (alias for compatibility)。"""
+        return self.get_open_conditional_orders(symbol)
+
     def get_open_conditional_orders(self, symbol: Optional[str] = None) -> list:
         """返回待执行的 TP/SL 条件订单。"""
         all_orders = self.get_open_orders(symbol)
@@ -518,16 +911,34 @@ class BinanceFuturesSimulatedClient:
         ]
 
     def get_funding_rate(self, symbol: str) -> dict:
-        """返回资金费率。mark_price 取自当前 bar；funding_rate 优先用 bar 中的 funding_rate/lastFundingRate，否则用 default_funding_rate（0.01%）。"""
+        """返回资金费率。
+
+        优先从共享数据库查询当前 bar 时间戳对应的历史资金费率（市场统一费率，
+        与账号无关）。数据库无记录时退回 bar 字段或默认值。
+        """
         sym = symbol.upper()
         with self._lock:
             bar = self._current_bars.get(sym)
             mark = float(bar.get("close", 0)) if bar else 0
-            rate = self._default_funding_rate
-            if bar:
-                rate = float(
-                    bar.get("funding_rate") or bar.get("lastFundingRate") or rate
-                )
+            timestamp = self._current_timestamp
+
+        rate = self._default_funding_rate
+
+        # 1. Try the shared OHLCV database (historical funding rates table)
+        if timestamp is not None:
+            try:
+                db_rate = self.db.get_funding_rate_at(sym, timestamp)
+                if db_rate is not None:
+                    rate = db_rate
+            except Exception:
+                pass  # DB may not have the table yet; fall through
+
+        # 2. Fallback: funding_rate field embedded in bar (rare, custom data)
+        if rate == self._default_funding_rate and bar:
+            embedded = bar.get("funding_rate") or bar.get("lastFundingRate")
+            if embedded:
+                rate = float(embedded)
+
         return {
             "symbol": sym,
             "funding_rate": rate,
@@ -544,9 +955,15 @@ class BinanceFuturesSimulatedClient:
     def get_simulated_stats(self) -> dict:
         """返回模拟交易统计（回测用）。"""
         with self._lock:
+            self._update_position_marks()
+            unrealized = self._get_total_unrealized_pnl()
             return {
-                "balance_usdt": self._balance_usdt,
-                "realized_pnl": self._realized_pnl,
-                "total_fee": self._total_fee,
-                "net_pnl": self._realized_pnl - self._total_fee,
+                "balance_usdt": round(self._balance_usdt, 4),
+                "equity": round(self._balance_usdt + unrealized, 4),
+                "unrealized_pnl": round(unrealized, 4),
+                "realized_pnl": round(self._realized_pnl, 4),
+                "funding_pnl": round(self._funding_pnl, 4),
+                "total_fee": round(self._total_fee, 4),
+                "net_pnl": round(self._realized_pnl - self._total_fee, 4),
+                "liquidation_count": self._liquidation_count,
             }

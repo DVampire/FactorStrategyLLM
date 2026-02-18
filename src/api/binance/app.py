@@ -46,13 +46,19 @@ def create_app(
     symbols: List[str],
     data_dir: str = "data",
     poll_interval: int = 60,
+    shared_db_path: Optional[str] = None,
+    interval: str = "1m",
 ) -> FastAPI:
     """Build and return the FastAPI application instance.
 
     Args:
         symbols: 交易对列表
         data_dir: 数据目录 (shared.db 及 sessions/ 子目录)
-        poll_interval: OHLCV 采集间隔（秒）
+        poll_interval: OHLCV REST 轮询间隔（秒，WebSocket 模式下为健康检查间隔）
+        shared_db_path: 可选，覆盖 shared DB 路径。未指定时根据 interval 自动
+                        选择 shared.db（1m）/ shared_15m.db / shared_1h.db 等。
+        interval: K 线周期，e.g. "1m"（默认）, "15m", "1h"。影响 OHLCVCollector
+                  订阅的 WebSocket 流和 REST 回补请求。
     """
     os.makedirs(data_dir, exist_ok=True)
     sessions_dir = os.path.join(data_dir, "sessions")
@@ -75,8 +81,15 @@ def create_app(
         allow_headers=["*"],
     )
 
-    shared_db = OHLCVDatabase(os.path.join(data_dir, "shared.db"))
-    collector = OHLCVCollector(symbols, shared_db, poll_interval)
+    # Derive DB path from interval when not explicitly provided
+    if shared_db_path:
+        _shared_db_path = shared_db_path
+    else:
+        db_suffix = "" if interval == "1m" else f"_{interval}"
+        _shared_db_path = os.path.join(data_dir, f"shared{db_suffix}.db")
+
+    shared_db = OHLCVDatabase(_shared_db_path)
+    collector = OHLCVCollector(symbols, shared_db, poll_interval, interval=interval)
     session_manager = SessionManager(shared_db, sessions_dir, symbols=symbols)
 
     # Store on app.state for access in dependencies
@@ -222,6 +235,31 @@ def create_app(
     ):
         """Return the most recent OHLCV bars within the requested window (minutes)."""
         rows = shared_db.query_latest(symbol.upper(), window_minutes=window)
+        return OHLCVResponse(
+            symbol=symbol.upper(),
+            interval="1m",
+            count=len(rows),
+            data=[OHLCVRecord(**r) for r in rows],
+        )
+
+    @app.get("/api/ohlcv/{symbol}/range", response_model=OHLCVResponse, tags=["OHLCV"])
+    async def get_ohlcv_range(
+        symbol: str,
+        start: str = Query(..., description="Start timestamp (UTC) e.g. 2026-02-10T00:00:00"),
+        end: str = Query(..., description="End timestamp (UTC) e.g. 2026-02-17T00:00:00"),
+        max_bars: int = Query(2000, ge=1, le=10000, description="Max bars to return (downsampled if needed)"),
+    ):
+        """Return OHLCV bars in [start, end] range — used by backtest dashboard."""
+        start_db = start.replace("T", " ").replace("Z", "").split("+")[0][:19]
+        end_db = end.replace("T", " ").replace("Z", "").split("+")[0][:19]
+        rows = shared_db.query_range(symbol.upper(), start_db, end_db)
+        # Downsample to max_bars while preserving first and last
+        if len(rows) > max_bars:
+            step = max(1, len(rows) // max_bars)
+            sampled = [rows[i] for i in range(0, len(rows), step)]
+            if sampled and sampled[-1] is not rows[-1]:
+                sampled.append(rows[-1])
+            rows = sampled
         return OHLCVResponse(
             symbol=symbol.upper(),
             interval="1m",
@@ -406,12 +444,14 @@ def create_app(
         _sync_sim_bar(session, req.symbol)
         try:
             pos_before = position_before
+            pos_before_entry = 0.0
             if pos_before is None:
                 try:
                     positions = fc.get_positions()
                     for p in positions:
                         if p.get("symbol", "").upper() == req.symbol.upper():
                             pos_before = float(p.get("positionAmt", 0))
+                            pos_before_entry = float(p.get("entryPrice", 0) or 0)
                             break
                     if pos_before is None:
                         pos_before = 0.0
@@ -441,10 +481,8 @@ def create_app(
 
                 notional = fill_price * req.quantity if fill_price else 0.0
                 is_reduce = req.reduce_only is True
-                if req.side == OrderSide.BUY:
-                    pos_after = pos_before + req.quantity
-                else:
-                    pos_after = pos_before - req.quantity
+                signed_qty = req.quantity if req.side == OrderSide.BUY else -req.quantity
+                pos_after = (pos_before or 0.0) + signed_qty
 
                 lev = leverage or 0
                 if lev <= 0:
@@ -461,50 +499,145 @@ def create_app(
                     else:
                         auto_signal = req.side.value
 
-                resolved_entry_price = result.get("entry_price") or fill_price
+                now_ts = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                fee_total = float(main_order.get("fee", 0) or 0)
+                if fee_total <= 0:
+                    fee_total = notional * 0.0004
 
-                trade_record = {
-                    "timestamp": datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-                    "symbol": req.symbol.upper(),
-                    "side": req.side.value,
-                    "signal": auto_signal,
-                    "order_type": req.order_type.value,
-                    "quantity": req.quantity,
-                    "price": fill_price,
-                    "leverage": lev,
-                    "notional": round(notional, 4),
-                    "take_profit": result.get("tp_trigger_price"),
-                    "stop_loss": result.get("sl_trigger_price"),
-                    "position_before": pos_before,
-                    "position_after": round(pos_after, 8),
-                    "entry_price": resolved_entry_price,
-                    "strategy_name": strategy_name,
-                    "order_id": order_id,
-                    "status": order_status,
-                    "note": note,
-                }
-                if is_reduce and fill_price and pos_before != 0:
-                    recent = sdb.query_trades(
-                        symbol=req.symbol.upper(), limit=1,
-                        signal="BUY" if pos_before > 0 else "SELL",
-                    )
-                    if recent and recent[0].get("entry_price"):
-                        entry_p = recent[0]["entry_price"]
-                        trade_record["entry_price"] = entry_p
-                        trade_record["exit_price"] = fill_price
-                        if pos_before > 0:
-                            pnl = (fill_price - entry_p) * req.quantity
-                        else:
-                            pnl = (entry_p - fill_price) * req.quantity
-                        trade_record["realized_pnl"] = round(pnl, 4)
-                        if entry_p != 0:
+                # 记录规则：
+                # - reduce_only: 走原逻辑（CLOSE）
+                # - 非 reduce_only 但反向下单：拆成 CLOSE(平旧仓部分) + OPEN(新仓部分) 两条 executed_trades
+                #   这样 report 能正确配对，且 realized_pnl 不会丢失。
+                opposite = (pos_before or 0.0) != 0.0 and (
+                    ((pos_before or 0.0) > 0 and req.side == OrderSide.SELL)
+                    or ((pos_before or 0.0) < 0 and req.side == OrderSide.BUY)
+                )
+
+                # ── 1) reduce_only：保持原有逻辑 ───────────────────
+                if is_reduce:
+                    trade_record = {
+                        "timestamp": now_ts,
+                        "symbol": req.symbol.upper(),
+                        "side": req.side.value,
+                        "signal": auto_signal or "CLOSE",
+                        "order_type": req.order_type.value,
+                        "quantity": req.quantity,
+                        "price": fill_price,
+                        "leverage": lev,
+                        "notional": round(notional, 4),
+                        "position_before": pos_before,
+                        "position_after": round(pos_after, 8),
+                        "strategy_name": strategy_name,
+                        "order_id": order_id,
+                        "status": order_status,
+                        "note": note,
+                        "fee": round(fee_total, 4),
+                    }
+                    if fill_price and (pos_before or 0) != 0:
+                        entry_p = pos_before_entry
+                        if entry_p:
+                            trade_record["entry_price"] = entry_p
+                            trade_record["exit_price"] = fill_price
+                            qty = req.quantity
+                            pnl = (fill_price - entry_p) * qty if (pos_before or 0) > 0 else (entry_p - fill_price) * qty
+                            trade_record["realized_pnl"] = round(pnl, 4)
                             trade_record["pnl_pct"] = round(
-                                pnl / (entry_p * req.quantity) * 100 * lev, 4
-                            )
+                                pnl / (entry_p * qty) * 100 * lev, 4
+                            ) if entry_p and qty else None
+                    trade_id = sdb.insert_trade(trade_record)
+                    result["trade_log_id"] = trade_id
+                # ── 2) 反向下单：拆分 close/open ───────────────────
+                elif opposite and fill_price:
+                    closed_qty = min(abs(pos_before or 0.0), req.quantity)
+                    open_qty = max(req.quantity - closed_qty, 0.0)
+                    close_fee = fee_total * (closed_qty / req.quantity) if req.quantity > 0 else 0.0
+                    open_fee = fee_total - close_fee
 
-                trade_record["fee"] = round(notional * 0.0004, 4)
-                trade_id = sdb.insert_trade(trade_record)
-                result["trade_log_id"] = trade_id
+                    pos_after_close = (pos_before or 0.0) + (closed_qty if (pos_before or 0.0) < 0 else -closed_qty)
+
+                    # CLOSE record (realized pnl on closed part)
+                    entry_p = pos_before_entry
+                    pnl = 0.0
+                    if entry_p:
+                        pnl = (fill_price - entry_p) * closed_qty if (pos_before or 0.0) > 0 else (entry_p - fill_price) * closed_qty
+                    close_record = {
+                        "timestamp": now_ts,
+                        "symbol": req.symbol.upper(),
+                        "side": req.side.value,
+                        "signal": "CLOSE",
+                        "order_type": req.order_type.value,
+                        "quantity": round(closed_qty, 8),
+                        "price": fill_price,
+                        "leverage": lev,
+                        "notional": round(fill_price * closed_qty, 4),
+                        "position_before": pos_before,
+                        "position_after": round(pos_after_close, 8),
+                        "entry_price": entry_p if entry_p else None,
+                        "exit_price": fill_price,
+                        "realized_pnl": round(pnl, 4),
+                        "pnl_pct": round(pnl / (entry_p * closed_qty) * 100 * lev, 4) if entry_p and closed_qty else None,
+                        "fee": round(close_fee, 4),
+                        "strategy_name": strategy_name,
+                        "order_id": order_id,
+                        "status": order_status,
+                        "note": (note + " | flip-close").strip(" |"),
+                    }
+                    close_id = sdb.insert_trade(close_record)
+
+                    # OPEN record (remaining qty)
+                    if open_qty > 1e-12:
+                        open_signal = req.side.value
+                        open_record = {
+                            "timestamp": now_ts,
+                            "symbol": req.symbol.upper(),
+                            "side": req.side.value,
+                            "signal": open_signal,
+                            "order_type": req.order_type.value,
+                            "quantity": round(open_qty, 8),
+                            "price": fill_price,
+                            "leverage": lev,
+                            "notional": round(fill_price * open_qty, 4),
+                            "take_profit": result.get("tp_trigger_price"),
+                            "stop_loss": result.get("sl_trigger_price"),
+                            "position_before": round(pos_after_close, 8),
+                            "position_after": round(pos_after, 8),
+                            "entry_price": result.get("entry_price") or fill_price,
+                            "fee": round(open_fee, 4),
+                            "strategy_name": strategy_name,
+                            "order_id": order_id,
+                            "status": order_status,
+                            "note": (note + " | flip-open").strip(" |"),
+                        }
+                        open_id = sdb.insert_trade(open_record)
+                        result["trade_log_ids"] = [close_id, open_id]
+                    else:
+                        result["trade_log_ids"] = [close_id]
+                # ── 3) 普通开仓/加仓：单条记录 ─────────────────────
+                else:
+                    resolved_entry_price = result.get("entry_price") or fill_price
+                    trade_record = {
+                        "timestamp": now_ts,
+                        "symbol": req.symbol.upper(),
+                        "side": req.side.value,
+                        "signal": auto_signal,
+                        "order_type": req.order_type.value,
+                        "quantity": req.quantity,
+                        "price": fill_price,
+                        "leverage": lev,
+                        "notional": round(notional, 4),
+                        "take_profit": result.get("tp_trigger_price"),
+                        "stop_loss": result.get("sl_trigger_price"),
+                        "position_before": pos_before,
+                        "position_after": round(pos_after, 8),
+                        "entry_price": resolved_entry_price,
+                        "strategy_name": strategy_name,
+                        "order_id": order_id,
+                        "status": order_status,
+                        "note": note,
+                        "fee": round(fee_total, 4),
+                    }
+                    trade_id = sdb.insert_trade(trade_record)
+                    result["trade_log_id"] = trade_id
             except Exception as ex:
                 logger.warning(f"[TradeLog] 写入交易记录失败: {ex}")
                 result["trade_log_error"] = str(ex)
@@ -711,7 +844,7 @@ def create_app(
 
         # ── 3. Executed trades (from session DB) ──
         try:
-            trades = session.session_db.query_executed_trades(symbol=sym, limit=50)
+            trades = session.session_db.query_trades(symbol=sym, limit=50)
         except Exception:
             trades = []
 

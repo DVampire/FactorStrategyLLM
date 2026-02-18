@@ -75,6 +75,21 @@ class OHLCVDatabase:
             CREATE INDEX IF NOT EXISTS idx_ohlcv_symbol_ts
             ON ohlcv (symbol, timestamp DESC)
         """)
+        # Funding rates table — Binance perpetual settlement every 8h (00/08/16 UTC).
+        # Rate is market-wide (same for all accounts on the same side).
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS funding_rates (
+                symbol          TEXT    NOT NULL,
+                funding_time    TEXT    NOT NULL,
+                funding_rate    REAL    NOT NULL,
+                mark_price      REAL    DEFAULT 0,
+                PRIMARY KEY (symbol, funding_time)
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_funding_symbol_ts
+            ON funding_rates (symbol, funding_time DESC)
+        """)
 
     @contextmanager
     def _connect(self):
@@ -264,4 +279,143 @@ class OHLCVDatabase:
             time.sleep(0.1)  # rate-limit
 
         _log.info("[OHLCVDatabase] %s: %d bars saved", symbol, total_saved)
+        return total_saved
+
+    # ==================================================================
+    # Funding Rate methods
+    # ==================================================================
+
+    def upsert_funding_rates(self, symbol: str, records: List[dict]):
+        """Insert or replace funding rate records.
+
+        Each record must contain:
+            funding_time (str, UTC '%Y-%m-%d %H:%M:%S'),
+            funding_rate (float),
+            mark_price   (float, optional).
+        """
+        if not records:
+            return
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO funding_rates
+                    (symbol, funding_time, funding_rate, mark_price)
+                VALUES (:symbol, :funding_time, :funding_rate, :mark_price)
+                """,
+                [
+                    {
+                        "symbol": symbol,
+                        "funding_time": r["funding_time"],
+                        "funding_rate": float(r["funding_rate"]),
+                        "mark_price": float(r.get("mark_price", 0)),
+                    }
+                    for r in records
+                ],
+            )
+            conn.commit()
+
+    def get_funding_rate_at(
+        self, symbol: str, timestamp: str
+    ) -> Optional[float]:
+        """Return the most-recent funding rate at or before *timestamp*.
+
+        Binance applies funding every 8 hours.  For any bar timestamp that
+        falls between two settlement times the *previous* settlement rate
+        applies.  Returns None if no data is available.
+        """
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                SELECT funding_rate FROM funding_rates
+                WHERE symbol = ? AND funding_time <= ?
+                ORDER BY funding_time DESC
+                LIMIT 1
+                """,
+                (symbol.upper(), timestamp),
+            )
+            row = cur.fetchone()
+            return float(row[0]) if row else None
+
+    def get_latest_funding_time(self, symbol: str) -> Optional[str]:
+        """Return the most-recent funding_time stored for *symbol*."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "SELECT MAX(funding_time) FROM funding_rates WHERE symbol = ?",
+                (symbol.upper(),),
+            )
+            row = cur.fetchone()
+            return row[0] if row and row[0] else None
+
+    def download_funding_rates(
+        self,
+        symbol: str,
+        start: datetime,
+        end: datetime,
+        batch_size: int = 1000,
+    ) -> int:
+        """从 Binance Futures 公开 REST API 下载历史资金费率并写入 DB.
+
+        使用 `GET /fapi/v1/fundingRate` 接口（无需 API Key）。
+        Binance 每 8 小时结算一次，因此每天约 3 条记录。
+
+        Returns:
+            写入 DB 的记录总数
+        """
+        import urllib.request
+        import json as _json
+
+        sym = symbol.upper()
+        start_ms = int(start.timestamp() * 1000)
+        end_ms = int(end.timestamp() * 1000)
+        current_start = start_ms
+        total_saved = 0
+
+        _log.info(
+            "[OHLCVDatabase] Downloading funding rates %s: %s → %s",
+            sym, start.isoformat(), end.isoformat(),
+        )
+
+        while current_start <= end_ms:
+            url = (
+                f"https://fapi.binance.com/fapi/v1/fundingRate"
+                f"?symbol={sym}&startTime={current_start}"
+                f"&endTime={end_ms}&limit={batch_size}"
+            )
+            try:
+                with urllib.request.urlopen(url, timeout=15) as resp:
+                    raw = _json.loads(resp.read())
+            except Exception as e:
+                _log.error(
+                    "[OHLCVDatabase] Funding rate request failed for %s: %s", sym, e
+                )
+                break
+
+            if not raw:
+                break
+
+            records = []
+            for item in raw:
+                ft_ms = int(item["fundingTime"])
+                ft_str = datetime.fromtimestamp(
+                    ft_ms / 1000, tz=timezone.utc
+                ).strftime("%Y-%m-%d %H:%M:%S")
+                records.append({
+                    "funding_time": ft_str,
+                    "funding_rate": float(item["fundingRate"]),
+                    "mark_price": float(item.get("markPrice", 0)),
+                })
+
+            if records:
+                self.upsert_funding_rates(sym, records)
+                total_saved += len(records)
+
+            last_ms = int(raw[-1]["fundingTime"])
+            if last_ms <= current_start or len(raw) < batch_size:
+                break
+            current_start = last_ms + 1
+            time.sleep(0.05)
+
+        _log.info(
+            "[OHLCVDatabase] %s: %d funding rate records saved", sym, total_saved
+        )
         return total_saved

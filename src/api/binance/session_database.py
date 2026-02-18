@@ -49,6 +49,24 @@ class SessionDatabase:
     # ------------------------------------------------------------------
 
     def _create_tables(self, conn: sqlite3.Connection):
+        # ===== 0. equity_curve =====
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS equity_curve (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp       TEXT    NOT NULL,
+                symbol          TEXT    NOT NULL DEFAULT '',
+                balance_usdt    REAL    DEFAULT 0,
+                equity          REAL    DEFAULT 0,
+                initial_equity  REAL    DEFAULT 0,
+                return_pct      REAL    DEFAULT 0,
+                unrealized_pnl  REAL    DEFAULT 0
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_equity_curve_symbol_ts
+            ON equity_curve (symbol, timestamp ASC)
+        """)
+
         # ===== 1. trade_log =====
         conn.execute("""
             CREATE TABLE IF NOT EXISTS trade_log (
@@ -556,6 +574,78 @@ class SessionDatabase:
             }
 
     # ==================================================================
+    # equity_curve
+    # ==================================================================
+
+    _EQUITY_CURVE_COLS = [
+        "timestamp", "symbol", "balance_usdt", "equity",
+        "initial_equity", "return_pct", "unrealized_pnl",
+    ]
+
+    def insert_equity_point(self, record: dict) -> int:
+        """插入一条权益曲线数据点，返回自增 id。"""
+        cols = [c for c in self._EQUITY_CURVE_COLS if c in record]
+        placeholders = ", ".join(f":{c}" for c in cols)
+        col_names = ", ".join(cols)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"INSERT INTO equity_curve ({col_names}) VALUES ({placeholders})",
+                {c: record[c] for c in cols},
+            )
+            conn.commit()
+            return cur.lastrowid  # type: ignore[return-value]
+
+    def query_equity_curve(
+        self,
+        symbol: Optional[str] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        max_points: int = 2000,
+    ) -> List[dict]:
+        """查询权益曲线，自动降采样至 max_points 个数据点。"""
+        clauses: List[str] = []
+        params: List = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol)
+        if start:
+            clauses.append("timestamp >= ?")
+            params.append(start)
+        if end:
+            clauses.append("timestamp <= ?")
+            params.append(end)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+
+        with self._connect() as conn:
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM equity_curve {where}", params
+            ).fetchone()[0]
+
+            if total == 0:
+                return []
+
+            # Downsample: pick every Nth row
+            step = max(1, total // max_points)
+            cur = conn.execute(
+                f"""
+                SELECT timestamp, symbol, balance_usdt, equity, initial_equity,
+                       return_pct, unrealized_pnl
+                FROM equity_curve {where}
+                ORDER BY timestamp ASC
+                """,
+                params,
+            )
+            cols = [d[0] for d in cur.description]
+            rows = cur.fetchall()
+
+        result = []
+        for i, row in enumerate(rows):
+            # Always include first and last row; skip intermediate by step
+            if i == 0 or i == len(rows) - 1 or i % step == 0:
+                result.append(dict(zip(cols, row)))
+        return result
+
+    # ==================================================================
     # Dashboard 聚合查询
     # ==================================================================
 
@@ -566,36 +656,106 @@ class SessionDatabase:
     ) -> dict:
         """为 dashboard 返回 session DB 中的聚合数据: equity_curve + signals + positions.
 
+        equity_curve 优先从 equity_curve 表读取（包含真实 wallet+unrealized PnL）；
+        若无 equity_curve 数据，回退到 strategy_decisions.equity。
+        时间窗口同时适用于 equity_curve 表和 equity_curve 回退逻辑。
         positions 返回每个 symbol 最新一条快照，供 Positions 面板使用。
         """
-        cutoff = (
+        now_cutoff = (
             datetime.now(tz=timezone.utc) - timedelta(minutes=window_minutes)
         ).strftime("%Y-%m-%d %H:%M:%S")
 
         sym_clause = "AND symbol = ?" if symbol else ""
         sym_params: list = [symbol] if symbol else []
+        # signals_cutoff is used for trade/signal queries — defaults to now_cutoff
+        # but may be overridden to the earliest data timestamp for historical backtests
+        signals_cutoff = now_cutoff
 
         with self._connect() as conn:
-            # ── 1. Equity curve: 每个时间点的总未实现盈亏（按 timestamp 聚合） ──
+            # ── 1. Equity curve: 优先读 equity_curve 表 ──
+            # Determine effective cutoff: use datetime.now()-based cutoff,
+            # but if the equity_curve data is entirely outside that window
+            # (historical backtest), fall back to the earliest data timestamp.
             equity_curve: list = []
-            cur = conn.execute(
-                f"""
-                SELECT timestamp,
-                       SUM(pnl)         AS total_pnl,
-                       AVG(pnl_roi_pct) AS avg_roi
-                FROM positions
-                WHERE timestamp >= ? {sym_clause}
-                GROUP BY timestamp
-                ORDER BY timestamp ASC
-                """,
-                [cutoff] + sym_params,
-            )
-            for ts, total_pnl, avg_roi in cur.fetchall():
-                equity_curve.append({
-                    "timestamp": ts,
-                    "equity": round(float(total_pnl or 0), 4),
-                    "return_pct": round(float(avg_roi or 0), 4),
-                })
+            try:
+                first_ts_row = conn.execute(
+                    f"SELECT MIN(timestamp) FROM equity_curve WHERE 1=1 {sym_clause}",
+                    sym_params,
+                ).fetchone()
+                first_ts = first_ts_row[0] if first_ts_row and first_ts_row[0] else None
+
+                # If data is historical (oldest record < cutoff), use oldest record as cutoff
+                if first_ts and first_ts < now_cutoff:
+                    cutoff = first_ts
+                    signals_cutoff = first_ts
+                else:
+                    cutoff = now_cutoff
+
+                total_eq = conn.execute(
+                    f"SELECT COUNT(*) FROM equity_curve WHERE timestamp >= ? {sym_clause}",
+                    [cutoff] + sym_params,
+                ).fetchone()[0]
+
+                if total_eq > 0:
+                    step = max(1, total_eq // 2000)
+                    cur = conn.execute(
+                        f"""
+                        SELECT timestamp, equity, return_pct, balance_usdt
+                        FROM equity_curve
+                        WHERE timestamp >= ? {sym_clause}
+                        ORDER BY timestamp ASC
+                        """,
+                        [cutoff] + sym_params,
+                    )
+                    rows = cur.fetchall()
+                    for i, (ts, eq, ret, bal) in enumerate(rows):
+                        if i == 0 or i == len(rows) - 1 or i % step == 0:
+                            equity_curve.append({
+                                "timestamp": ts,
+                                "equity": round(float(eq or 0), 4),
+                                "return_pct": round(float(ret or 0), 4),
+                                "balance_usdt": round(float(bal or 0), 4),
+                            })
+            except Exception:
+                pass
+
+            # ── 1b. Fallback: derive equity curve from strategy_decisions.equity ──
+            if not equity_curve:
+                try:
+                    sym_clause2 = "AND symbol = ?" if symbol else ""
+                    # Determine cutoff for strategy_decisions (same historical-aware logic)
+                    first_dec_row = conn.execute(
+                        f"SELECT MIN(timestamp) FROM strategy_decisions WHERE 1=1 {sym_clause2}",
+                        sym_params,
+                    ).fetchone()
+                    first_dec_ts = first_dec_row[0] if first_dec_row and first_dec_row[0] else None
+                    dec_cutoff = first_dec_ts if (first_dec_ts and first_dec_ts < now_cutoff) else now_cutoff
+
+                    cur = conn.execute(
+                        f"""
+                        SELECT timestamp, equity
+                        FROM strategy_decisions
+                        WHERE timestamp >= ? {sym_clause2}
+                        ORDER BY timestamp ASC
+                        """,
+                        [dec_cutoff] + sym_params,
+                    )
+                    dec_rows = cur.fetchall()
+                    if dec_rows:
+                        initial = float(dec_rows[0][1] or 0)
+                        step = max(1, len(dec_rows) // 2000)
+                        for i, (ts, eq) in enumerate(dec_rows):
+                            if i == 0 or i == len(dec_rows) - 1 or i % step == 0:
+                                eq_val = float(eq or 0)
+                                ret = ((eq_val - initial) / initial * 100) if initial and initial != 0 else 0.0
+                                equity_curve.append({
+                                    "timestamp": ts,
+                                    "equity": round(eq_val, 4),
+                                    "return_pct": round(ret, 4),
+                                    "balance_usdt": round(eq_val, 4),
+                                })
+                except Exception:
+                    pass
 
             # ── 2. Signals: trade_log + executed_trades ──
             cur = conn.execute(
@@ -606,7 +766,7 @@ class SessionDatabase:
                   AND signal != 'HOLD' AND signal != ''
                 ORDER BY timestamp ASC
                 """,
-                [cutoff] + sym_params,
+                [signals_cutoff] + sym_params,
             )
             log_cols = [d[0] for d in cur.description]
             signals_from_log = [dict(zip(log_cols, row)) for row in cur.fetchall()]
@@ -620,7 +780,7 @@ class SessionDatabase:
                 WHERE timestamp >= ? {sym_clause}
                 ORDER BY timestamp ASC
                 """,
-                [cutoff] + sym_params,
+                [signals_cutoff] + sym_params,
             )
             trade_cols = [d[0] for d in cur.description]
             executed = [dict(zip(trade_cols, row)) for row in cur.fetchall()]

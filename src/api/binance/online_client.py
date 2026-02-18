@@ -5,8 +5,10 @@ Thin wrapper around binance-connector UMFutures with WebSocket cache support.
 """
 
 import os
+from datetime import datetime, timezone
 from typing import List, Optional
 
+from src.api.binance.database import OHLCVDatabase
 from src.api.binance.models import (
     FuturesOrderWithTPSLRequest,
     OrderSide,
@@ -35,7 +37,24 @@ class BinanceFuturesOnlineClient:
     will read from a local WebSocket cache instead of issuing REST API calls.
     """
 
-    def __init__(self, api_key: str = "", api_secret: str = ""):
+    def __init__(
+        self,
+        api_key: str = "",
+        api_secret: str = "",
+        db: Optional[OHLCVDatabase] = None,
+        interval: str = "1m",
+    ):
+        """
+        Args:
+            api_key: Binance API key (falls back to env BINANCE_API_KEY).
+            api_secret: Binance API secret (falls back to env BINANCE_API_SECRET).
+            db: Shared OHLCVDatabase instance.  When provided, real-time funding
+                rates received via WebSocket are persisted to the DB, and
+                ``get_funding_rate()`` reads from the DB — the same path used by
+                the simulated client during backtesting.
+            interval: K 线周期，传给 FuturesWebSocketManager 用于行情订阅。
+                      默认 "1m"；支持 "15m"、"1h" 等。
+        """
         if not api_key:
             api_key = os.getenv("BINANCE_API_KEY", "")
         if not api_secret:
@@ -51,13 +70,19 @@ class BinanceFuturesOnlineClient:
                 "Install with: pip install binance-connector>=3.6"
             )
         self.client = UMFutures(key=api_key, secret=api_secret)
+        self._db: Optional[OHLCVDatabase] = db
+        self._interval: str = interval
         self._ws_manager: Optional[FuturesWebSocketManager] = None
 
     def start_websocket(self, symbols: List[str]):
-        """Start WebSocket streams for real-time position / balance / price data."""
+        """Start WebSocket streams for real-time position / balance / price data.
+
+        If a DB was provided at construction, funding rates received via the
+        markPrice stream are automatically persisted to it.
+        """
         if self._ws_manager:
             self._ws_manager.stop()
-        self._ws_manager = FuturesWebSocketManager(self.client, symbols)
+        self._ws_manager = FuturesWebSocketManager(self.client, symbols, db=self._db)
         self._ws_manager.start()
 
     def stop_websocket(self):
@@ -404,27 +429,74 @@ class BinanceFuturesOnlineClient:
         ]
 
     def get_funding_rate(self, symbol: str) -> dict:
-        """获取指定交易对的当前资金费率。"""
+        """获取指定交易对的当前资金费率。
+
+        读取优先级（统一与模拟环境相同的逻辑）：
+          1. 共享 DB — 由 WebSocket 实时写入，最新一条即当前费率
+          2. WebSocket 内存缓存 — DB 不可用时的快速路径
+          3. REST API — 最终兜底，并将结果回写 DB
+        """
+        sym = symbol.upper()
+        now_str = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+        # 1. DB (primary — same source as simulated client)
+        if self._db is not None:
+            try:
+                rate = self._db.get_funding_rate_at(sym, now_str)
+                if rate is not None:
+                    cached = self._ws_manager.get_cached_mark_price(sym) if self._ws_manager else None
+                    mark = float(cached.get("markPrice", 0)) if cached else 0.0
+                    logger.debug(f"[Futures] get_funding_rate({sym}) → DB")
+                    return {
+                        "symbol": sym,
+                        "funding_rate": rate,
+                        "mark_price": mark,
+                        "index_price": mark,
+                        "next_funding_time": 0,
+                        "time": 0,
+                    }
+            except Exception as e:
+                logger.warning(f"[Futures] DB funding rate lookup failed: {e}")
+
+        # 2. WebSocket memory cache
         if self._ws_manager:
-            cached = self._ws_manager.get_cached_mark_price(symbol)
+            cached = self._ws_manager.get_cached_mark_price(sym)
             if cached:
-                logger.debug(
-                    f"[Futures] get_funding_rate({symbol}) → WebSocket cache"
-                )
+                logger.debug(f"[Futures] get_funding_rate({sym}) → WebSocket cache")
                 return {
-                    "symbol": cached.get("symbol", symbol.upper()),
+                    "symbol": cached.get("symbol", sym),
                     "funding_rate": cached.get("lastFundingRate", 0.0),
                     "mark_price": cached.get("markPrice", 0.0),
                     "index_price": cached.get("indexPrice", 0.0),
                     "next_funding_time": cached.get("nextFundingTime", 0),
                     "time": cached.get("time", 0),
                 }
-        data = self.client.mark_price(symbol=symbol.upper())
+
+        # 3. REST API fallback — also persist to DB for future reads
+        data = self.client.mark_price(symbol=sym)
+        funding_rate = float(data.get("lastFundingRate", 0.0))
+        next_ft_ms = data.get("nextFundingTime", 0)
+        if self._db is not None and next_ft_ms:
+            try:
+                ft_str = datetime.fromtimestamp(
+                    next_ft_ms / 1000, tz=timezone.utc
+                ).strftime("%Y-%m-%d %H:%M:%S")
+                self._db.upsert_funding_rates(
+                    sym,
+                    [{
+                        "funding_time": ft_str,
+                        "funding_rate": funding_rate,
+                        "mark_price": float(data.get("markPrice", 0.0)),
+                    }],
+                )
+            except Exception as e:
+                logger.warning(f"[Futures] Failed to persist REST funding rate: {e}")
+
         return {
-            "symbol": data.get("symbol", symbol.upper()),
-            "funding_rate": float(data.get("lastFundingRate", 0.0)),
+            "symbol": data.get("symbol", sym),
+            "funding_rate": funding_rate,
             "mark_price": float(data.get("markPrice", 0.0)),
             "index_price": float(data.get("indexPrice", 0.0)),
-            "next_funding_time": data.get("nextFundingTime", 0),
+            "next_funding_time": next_ft_ms,
             "time": data.get("time", 0),
         }
