@@ -5,7 +5,7 @@
 因子计算请使用 src/factor/factors/ 中的因子类。
 """
 
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Literal
 import numpy as np
 
 # ---------------------------------------------------------------------------
@@ -29,6 +29,34 @@ def safe_float(val, default: float = 0.0) -> float:
         return default if np.isnan(f) else f
     except (ValueError, TypeError):
         return default
+
+
+# ---------------------------------------------------------------------------
+# ROI / price conversion helpers
+# ---------------------------------------------------------------------------
+
+def price_move_to_roi_pct(entry_price: float, price_move: float, leverage: int) -> float:
+    """Convert absolute price move to ROI% (on margin) given leverage.
+
+    ROI% = (price_move / entry_price) * leverage * 100
+    """
+    if entry_price <= 0 or leverage <= 0:
+        return 0.0
+    return max(0.0, float(price_move) / float(entry_price) * float(leverage) * 100.0)
+
+
+def price_target_to_roi_pct(entry_price: float, target_price: float, signal: int, leverage: int) -> float:
+    """Convert a TP/SL target price to ROI% given direction.
+
+    signal: +1 (long) or -1 (short)
+    """
+    if entry_price <= 0 or target_price <= 0 or signal not in (1, -1) or leverage <= 0:
+        return 0.0
+    if signal == 1:
+        move = target_price - entry_price
+    else:
+        move = entry_price - target_price
+    return price_move_to_roi_pct(entry_price, max(move, 0.0), leverage)
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +188,10 @@ def build_order(
     atr_sl_multiplier: float,
     atr_tp_multiplier: float = 0.0,
     use_trailing_stop: bool = True,
+    flip_mode: Literal["flip", "close_only", "close_then_wait"] = "flip",
+    tp_sl_mode: Literal["PRICE", "ROI"] = "PRICE",
+    take_profit_price: Optional[float] = None,
+    stop_loss_price: Optional[float] = None,
     fee_rate: float = DEFAULT_TAKER_FEE,
     quantity_precision: int = 3,
 ) -> Dict[str, Any]:
@@ -176,9 +208,30 @@ def build_order(
 
     meta: Dict[str, Any] = {}
 
-    # BUY / SELL
+    meta: Dict[str, Any] = {"flip_mode": flip_mode}
+
+    # CLOSE-ONLY: reverse signal but do not flip
+    if cur_side != 0 and cur_side != signal and flip_mode in ("close_only", "close_then_wait"):
+        close_side = "SELL" if cur_side == 1 else "BUY"
+        close_qty = round(cur_amt, quantity_precision)
+        order: Dict[str, Any] = {
+            "symbol": symbol,
+            "side": close_side,
+            "type": "MARKET",
+            "quantity": close_qty,
+            "position_side": "BOTH",
+            "reduce_only": True,
+        }
+        meta.update({
+            "mode": "close_only",
+            "reduce_only": True,
+            "close_qty": close_qty,
+        })
+        return {"signal": "CLOSE", "order": order, "meta": meta}
+
+    # BUY / SELL (open or flip)
     order_side = "BUY" if signal == 1 else "SELL"
-    open_qty = sizing["quantity"]
+    open_qty = float(sizing["quantity"])
 
     # 反向持仓: 需要先平旧仓再开新仓 → 实际下单 = 旧仓量 + 新仓量
     # 同向 / 空仓: 直接下新仓量
@@ -199,27 +252,56 @@ def build_order(
     sl_distance = 0.0
     tp_distance = 0.0
 
-    if atr > 0:
-        sl_distance = atr * atr_sl_multiplier
-        sl_price = round(price - sl_distance, 2) if signal == 1 else round(price + sl_distance, 2)
-        order["tp_sl_mode"] = "PRICE"
-        order["stop_loss"] = sl_price
-        meta["sl_price"] = sl_price
-        meta["sl_distance"] = round(sl_distance, 2)
+    if atr > 0 and price > 0:
+        sl_distance = float(atr) * float(atr_sl_multiplier)
+        sl_price_calc = round(price - sl_distance, 2) if signal == 1 else round(price + sl_distance, 2)
+        sl_price_final = float(stop_loss_price) if (stop_loss_price is not None and stop_loss_price > 0) else sl_price_calc
 
-        if not use_trailing_stop and atr_tp_multiplier > 0:
-            tp_distance = atr * atr_tp_multiplier
-            tp_price = round(price + tp_distance, 2) if signal == 1 else round(price - tp_distance, 2)
-            order["take_profit"] = tp_price
-            meta["tp_price"] = tp_price
-            meta["tp_distance"] = round(tp_distance, 2)
-            meta["raw_rr"] = round(atr_tp_multiplier / atr_sl_multiplier, 2)
+        # TP: fixed only when not trailing; can be overridden by take_profit_price
+        tp_price_final: Optional[float] = None
+        if not use_trailing_stop:
+            if take_profit_price is not None and take_profit_price > 0:
+                tp_price_final = float(take_profit_price)
+            elif atr_tp_multiplier > 0:
+                tp_distance = float(atr) * float(atr_tp_multiplier)
+                tp_price_final = round(price + tp_distance, 2) if signal == 1 else round(price - tp_distance, 2)
+
+        # Mode: PRICE vs ROI
+        if tp_sl_mode == "ROI":
+            lev = int(sizing.get("leverage", 1) or 1)
+            sl_roi = price_move_to_roi_pct(price, abs(price - sl_price_final), lev)
+            order["tp_sl_mode"] = "ROI"
+            order["stop_loss"] = sl_roi
+            meta["sl_roi_pct"] = round(sl_roi, 4)
+            meta["sl_price_equiv"] = round(sl_price_final, 2)
+
+            if tp_price_final is not None:
+                tp_roi = price_target_to_roi_pct(price, tp_price_final, signal, lev)
+                if tp_roi > 0:
+                    order["take_profit"] = tp_roi
+                    meta["tp_roi_pct"] = round(tp_roi, 4)
+                    meta["tp_price_equiv"] = round(tp_price_final, 2)
+        else:
+            order["tp_sl_mode"] = "PRICE"
+            order["stop_loss"] = round(sl_price_final, 2)
+            meta["sl_price"] = round(sl_price_final, 2)
+            meta["sl_distance"] = round(sl_distance, 2)
+
+            if tp_price_final is not None:
+                order["take_profit"] = round(tp_price_final, 2)
+                tp_distance = abs(tp_price_final - price)
+                meta["tp_price"] = round(tp_price_final, 2)
+                meta["tp_distance"] = round(tp_distance, 2)
+                if sl_distance > 0 and tp_distance > 0:
+                    meta["raw_rr"] = round(tp_distance / sl_distance, 2)
 
     # 手续费信息
-    meta["fee"] = compute_fee_info(price, open_qty, sl_distance, tp_distance, fee_rate)
+    # Fee estimate uses executed qty (flip may execute > open_qty)
+    meta["fee"] = compute_fee_info(price, total_qty, sl_distance, tp_distance, fee_rate)
     meta["entry_price"] = price
     meta["open_qty"] = open_qty
     meta["mode"] = "trailing_stop" if use_trailing_stop else "fixed_tpsl"
+    meta["tp_sl_mode"] = order.get("tp_sl_mode", "PRICE")
 
     sig_name = "BUY" if signal == 1 else "SELL"
     return {"signal": sig_name, "order": order, "meta": meta}

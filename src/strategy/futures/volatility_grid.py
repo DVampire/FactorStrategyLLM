@@ -101,6 +101,12 @@ class VolatilityGridStrategy(Strategy):
         description="手续费安全倍数: spacing 必须 > round_trip_fee × fee_safety_mult 才入场",
     )
 
+    # ── 反向处理（网格策略只允许平仓，不反手）────────────────────
+    flip_mode: str = Field(
+        default="close_only",
+        description="反向信号处理模式（网格策略默认 close_only，避免反手追单）。",
+    )
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         # 网格状态
@@ -256,13 +262,13 @@ class VolatilityGridStrategy(Strategy):
 
             # 价格超出网格范围（基于入场网格）→ 止损
             if abs(hold_level) > self.grid_levels + self.max_breach_levels:
-                return 0.0  # 平仓止损
+                return float(-curr_side)  # 平仓止损
 
             # 止盈: 价格回到入场网格中心附近
             if curr_side == 1 and hold_level >= 0:
-                return 0.0
+                return float(-curr_side)
             if curr_side == -1 and hold_level <= 0:
-                return 0.0
+                return float(-curr_side)
 
             return 0.0
 
@@ -337,7 +343,9 @@ class VolatilityGridStrategy(Strategy):
             symbol=self.symbol, signal=sig_int, current_pos=current_pos,
             sizing=sizing, price=price, atr=atr,
             atr_sl_multiplier=sl_mult, atr_tp_multiplier=0.0,
-            use_trailing_stop=False, fee_rate=self.fee_rate,
+            use_trailing_stop=False,
+            flip_mode=self.flip_mode,
+            fee_rate=self.fee_rate,
             quantity_precision=self.quantity_precision,
         )
 

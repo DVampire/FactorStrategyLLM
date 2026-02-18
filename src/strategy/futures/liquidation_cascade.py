@@ -71,9 +71,9 @@ class LiquidationCascadeStrategy(Strategy):
     )
     atr_tp_multiplier: float = Field(default=3.0, description="止盈 = 3× ATR")
     min_leverage: int = Field(default=5, description="最小杠杆")
-    max_leverage: int = Field(default=8, description="最大杠杆 8 倍")
-    min_notional_pct: float = Field(default=0.50, description="最小名义价值 50%")
-    max_notional_pct: float = Field(default=1.0, description="最大名义价值 100%")
+    max_leverage: int = Field(default=10, description="最大杠杆 10 倍")
+    min_notional_pct: float = Field(default=1.0, description="最小名义价值 100%（≈20%保证金@5x，统一仓位风格）")
+    max_notional_pct: float = Field(default=1.0, description="最大名义价值 100%（固定）")
     fee_rate: float = Field(default=DEFAULT_TAKER_FEE, description="单边手续费率")
 
     # ── 瀑布检测参数 ──────────────────────────────────────────
@@ -133,6 +133,31 @@ class LiquidationCascadeStrategy(Strategy):
     max_consecutive_losses: int = Field(default=2, description="最多连续 2 次亏损")
     loss_pause_timeout: int = Field(default=300, description="暂停 300 bar")
 
+    # ── 反向处理（从 adaptive 迁移）───────────────────────────
+    flip_mode: str = Field(
+        default="close_then_wait",
+        description=(
+            "反向信号处理模式: "
+            "'flip' = 直接反手；"
+            "'close_only' = 只平仓，不反手；"
+            "'close_then_wait' = 只平仓，并等待 reverse_cooldown_bars 后才允许再次开仓（默认）。"
+        ),
+    )
+    reverse_cooldown_bars: int = Field(
+        default=60,
+        description="close_then_wait 触发后，平仓后等待的 bar 数（1m 上默认 60 分钟）。",
+    )
+
+    # ── 瀑布后稳定性过滤（减少二次扫损）──────────────────────────
+    stabilize_min_wait_bars: int = Field(
+        default=2,
+        description="瀑布检测后至少等待 N 根 bar 才允许回调入场（让市场先冷却）。",
+    )
+    stabilize_vol_max_mult: float = Field(
+        default=2.2,
+        description="回调入场时要求当前成交量不超过最近均值×此倍数（过滤仍在剧烈波动期）。",
+    )
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         # 持仓状态
@@ -150,6 +175,7 @@ class LiquidationCascadeStrategy(Strategy):
         self._cascade_origin: float = 0.0      # 瀑布起始价格
         self._cascade_range: float = 0.0       # 瀑布幅度 |peak - origin|
         self._pullback_wait_bars: int = 0      # 已等待回调 bar 数
+        self._reverse_cooldown_remaining: int = 0
 
     # ==================================================================
     # 风控
@@ -343,6 +369,16 @@ class LiquidationCascadeStrategy(Strategy):
         self._pullback_wait_bars += 1
         price = safe_float(df[PRICE_COL].iloc[-1])
 
+        # 稳定性过滤：至少等待 N 根 bar，且成交量不再处于极端爆发
+        if self._pullback_wait_bars < self.stabilize_min_wait_bars:
+            return 0
+        if VOL_COL in df.columns and len(df) > self.vol_lookback + 1:
+            volumes = df[VOL_COL].astype(float)
+            curr_vol = safe_float(volumes.iloc[-1])
+            vol_avg = float(volumes.iloc[-self.vol_lookback - 1:-1].mean())
+            if vol_avg > 0 and curr_vol > vol_avg * self.stabilize_vol_max_mult:
+                return 0
+
         # 超时 → 取消
         if self._pullback_wait_bars >= self.pullback_timeout_bars:
             self._cascade_direction = 0
@@ -447,6 +483,11 @@ class LiquidationCascadeStrategy(Strategy):
         """
         curr_side = 1 if current_pos > 0 else (-1 if current_pos < 0 else 0)
 
+        # ── 反向平仓后的等待期（close_then_wait）──────────────────
+        if curr_side == 0 and self._reverse_cooldown_remaining > 0:
+            self._reverse_cooldown_remaining -= 1
+            return 0.0
+
         # ── 冷却/暂停 ────────────────────────────────────────
         if self._cooldown_remaining > 0:
             self._cooldown_remaining -= 1
@@ -474,7 +515,7 @@ class LiquidationCascadeStrategy(Strategy):
                 self._last_side = curr_side
 
             if self._hold_bars >= self.max_hold_bars:
-                return 0.0
+                return float(-curr_side)
 
             return 0.0
 
@@ -538,8 +579,13 @@ class LiquidationCascadeStrategy(Strategy):
             atr_sl_multiplier=self.atr_sl_multiplier,
             atr_tp_multiplier=self.atr_tp_multiplier,
             use_trailing_stop=False, fee_rate=self.fee_rate,
+            flip_mode=self.flip_mode,
+            tp_sl_mode="ROI",
             quantity_precision=self.quantity_precision,
         )
+
+        if result["signal"] == "CLOSE" and self.flip_mode == "close_then_wait":
+            self._reverse_cooldown_remaining = int(self.reverse_cooldown_bars)
 
         if result["signal"] in ("BUY", "SELL"):
             self._entry_price = price

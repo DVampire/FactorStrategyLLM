@@ -123,12 +123,12 @@ class MomentumBreakoutStrategy(Strategy):
         ),
     )
     min_leverage: int = Field(default=5, description="最小杠杆 5 倍")
-    max_leverage: int = Field(default=8, description="最大杠杆 8 倍")
+    max_leverage: int = Field(default=10, description="最大杠杆 10 倍")
     min_notional_pct: float = Field(
-        default=0.15,
-        description="最小名义价值 15% 权益（单边手续费 ≈ 0.6 USDT / 1万本金）",
+        default=1.0,
+        description="最小名义价值 100% 权益（≈20%保证金@5x，统一仓位风格）",
     )
-    max_notional_pct: float = Field(default=0.50, description="最大名义价值 50% 权益")
+    max_notional_pct: float = Field(default=1.0, description="最大名义价值 100% 权益（固定）")
     fee_rate: float = Field(default=DEFAULT_TAKER_FEE, description="单边手续费率")
 
     # ── Squeeze / Keltner Channel 参数 ─────────────────────────
@@ -328,6 +328,28 @@ class MomentumBreakoutStrategy(Strategy):
     max_consecutive_losses: int = Field(default=2, description="最多连续 2 次亏损")
     loss_pause_timeout: int = Field(default=200, description="暂停 200 bar")
 
+    # ── 反向处理（从 adaptive 迁移）───────────────────────────
+    flip_mode: str = Field(
+        default="close_then_wait",
+        description=(
+            "反向信号处理模式: "
+            "'flip' = 直接反手；"
+            "'close_only' = 只平仓，不反手；"
+            "'close_then_wait' = 只平仓，并等待 reverse_cooldown_bars 后才允许再次开仓（默认）。"
+        ),
+    )
+    reverse_cooldown_bars: int = Field(
+        default=60,
+        description="close_then_wait 触发后，平仓后等待的 bar 数（1m 上默认 60 分钟）。",
+    )
+
+    # ── 反追价过滤（breakout 专用，更宽松）──────────────────────
+    use_no_chase_filter: bool = Field(default=True, description="是否启用不追价过滤（仅入场时）")
+    max_chase_pct: float = Field(
+        default=0.008,
+        description="相对 EMA50 最大追价偏离（0.008=0.8%）。超过则拒绝入场，等待更好回踩。",
+    )
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         # 状态
@@ -340,6 +362,7 @@ class MomentumBreakoutStrategy(Strategy):
         self._entry_price: Optional[float] = None
         self._best_price: Optional[float] = None
         self._trailing_active: bool = False
+        self._reverse_cooldown_remaining: int = 0
 
     # ==================================================================
     # 风控
@@ -413,6 +436,11 @@ class MomentumBreakoutStrategy(Strategy):
         """
         curr_side = 1 if current_pos > 0 else (-1 if current_pos < 0 else 0)
 
+        # ── 反向平仓后的等待期（close_then_wait）──────────────────
+        if curr_side == 0 and self._reverse_cooldown_remaining > 0:
+            self._reverse_cooldown_remaining -= 1
+            return 0.0
+
         # ── 冷却/暂停 ────────────────────────────────────────
         if self._cooldown_remaining > 0:
             self._cooldown_remaining -= 1
@@ -447,7 +475,7 @@ class MomentumBreakoutStrategy(Strategy):
 
             # (1) 最大持仓 → 平仓
             if self._hold_bars >= self.max_hold_bars:
-                return 0.0
+                return float(-curr_side)
 
             # (2) 两阶段追踪止损 — 策略层自主管理
             if self._entry_price is not None and atr > 0:
@@ -462,7 +490,7 @@ class MomentumBreakoutStrategy(Strategy):
                         if self._best_price is None:
                             self._best_price = price
                     elif unrealized >= self.atr_tp_multiplier * atr:
-                        return 0.0  # 保底 TP（跳空等极端情况）
+                        return float(-curr_side)  # 保底 TP（跳空等极端情况）
 
                 if self._trailing_active:
                     if curr_side == 1:
@@ -470,13 +498,13 @@ class MomentumBreakoutStrategy(Strategy):
                             self._best_price = price
                         trail_sl = self._best_price - self.trailing_atr_mult * atr
                         if price <= trail_sl and self._hold_bars >= self.min_hold_bars:
-                            return 0.0
+                            return float(-curr_side)
                     else:
                         if self._best_price is None or price < self._best_price:
                             self._best_price = price
                         trail_sl = self._best_price + self.trailing_atr_mult * atr
                         if price >= trail_sl and self._hold_bars >= self.min_hold_bars:
-                            return 0.0
+                            return float(-curr_side)
 
             return 0.0
 
@@ -571,6 +599,17 @@ class MomentumBreakoutStrategy(Strategy):
                 return 0.0  # 已超涨，入场成本过高，R:R 恶化
             if bb_bear_break and price < bb_lower - self.bb_extension_max * atr:
                 return 0.0  # 已超跌，入场成本过低（对空头），R:R 恶化
+
+        # ── 不追价过滤（breakout 专用）────────────────────────────
+        if self.use_no_chase_filter and ema_fast_val > 0:
+            if bb_bull_break:
+                chase = (price - ema_fast_val) / ema_fast_val
+                if chase > self.max_chase_pct:
+                    return 0.0
+            if bb_bear_break:
+                chase = (ema_fast_val - price) / ema_fast_val
+                if chase > self.max_chase_pct:
+                    return 0.0
 
         # ── 评分 ────────────────────────────────────────────
         # 满分 5.0，min_entry_score = 3.5
@@ -720,10 +759,14 @@ class MomentumBreakoutStrategy(Strategy):
             atr_sl_multiplier=self.atr_sl_multiplier,
             atr_tp_multiplier=self.atr_tp_multiplier,
             use_trailing_stop=self.use_trailing_stop_mode,
+            flip_mode=self.flip_mode,
+            tp_sl_mode=("PRICE" if self.use_trailing_stop_mode else "ROI"),
             fee_rate=self.fee_rate,
             quantity_precision=self.quantity_precision,
         )
 
+        if result["signal"] == "CLOSE" and self.flip_mode == "close_then_wait":
+            self._reverse_cooldown_remaining = int(self.reverse_cooldown_bars)
         if result["signal"] in ("BUY", "SELL"):
             self._entry_price = price
             self._best_price = price

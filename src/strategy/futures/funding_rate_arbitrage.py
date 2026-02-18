@@ -139,6 +139,12 @@ class FundingRateArbitrageStrategy(Strategy):
     max_consecutive_losses: int = Field(default=3, description="最多连续亏损 3 次")
     loss_pause_timeout: int = Field(default=480, description="暂停 480 bar（~8 小时）")
 
+    # ── 反向处理（资金费率策略只允许平仓，不反手）────────────────
+    flip_mode: str = Field(
+        default="close_only",
+        description="反向信号处理模式（资金费率策略默认 close_only，避免反手追单）。",
+    )
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         # 内部状态
@@ -414,13 +420,13 @@ class FundingRateArbitrageStrategy(Strategy):
 
             # (1) 超过最大持仓时间 → 强制平仓
             if self._hold_bars >= self.max_hold_bars:
-                return 0.0
+                return float(-curr_side)
 
             # (2) 已收取至少一次结算费率 → 评估退出
             if self._settlements_collected >= 1:
                 # 费率回归正常 → 退出（使命完成）
                 if abs(funding_rate) < self.entry_threshold:
-                    return 0.0
+                    return float(-curr_side)
 
                 # 费率仍极端
                 if self.allow_multi_settlement:
@@ -429,13 +435,13 @@ class FundingRateArbitrageStrategy(Strategy):
                 else:
                     # 不允许: 结算后等 exit_after_minutes 退出
                     if minutes_since_last >= self.exit_after_minutes:
-                        return 0.0
+                        return float(-curr_side)
                     return 0.0
 
             # (3) 未过结算但费率大幅回落 → 退出（等到结算也收不到多少）
             if self._hold_bars >= self.min_hold_bars:
                 if abs(funding_rate) < self.entry_threshold * 0.3:
-                    return 0.0
+                    return float(-curr_side)
 
             return 0.0
 
@@ -553,7 +559,9 @@ class FundingRateArbitrageStrategy(Strategy):
             symbol=self.symbol, signal=sig_int, current_pos=current_pos,
             sizing=sizing, price=price, atr=atr,
             atr_sl_multiplier=self.atr_sl_multiplier, atr_tp_multiplier=0.0,
-            use_trailing_stop=False, fee_rate=self.fee_rate,
+            use_trailing_stop=False,
+            flip_mode=self.flip_mode,
+            fee_rate=self.fee_rate,
             quantity_precision=self.quantity_precision,
         )
 

@@ -50,7 +50,7 @@ class MeanReversionStrategy(Strategy):
         description="策略描述",
     )
     factor_names: List[str] = Field(
-        default=["rsi", "bb", "atr", "adx", "vwap", "zscore_price"],
+        default=["rsi", "bb", "atr", "adx", "vwap", "zscore_price", "er"],
         description="使用的因子",
     )
 
@@ -70,10 +70,10 @@ class MeanReversionStrategy(Strategy):
         description="信号强度仓位加成系数 — score 每超出阈值 100% → risk 增加此系数倍（如 score=4.0, 阈值=2.0 → risk×1.5）",
     )
     atr_sl_multiplier: float = Field(default=2.0, description="止损 = 2× ATR")
-    min_leverage: int = Field(default=3, description="最小杠杆")
-    max_leverage: int = Field(default=5, description="最大杠杆 5 倍")
-    min_notional_pct: float = Field(default=0.50, description="最小名义价值 50%")
-    max_notional_pct: float = Field(default=1.0, description="最大名义价值 100%")
+    min_leverage: int = Field(default=5, description="最小杠杆 5 倍")
+    max_leverage: int = Field(default=10, description="最大杠杆 10 倍")
+    min_notional_pct: float = Field(default=1.0, description="最小名义价值 100%（≈20%保证金@5x，统一仓位风格）")
+    max_notional_pct: float = Field(default=1.0, description="最大名义价值 100%（固定）")
 
     # ── 手续费 ────────────────────────────────────────────────
     fee_rate: float = Field(default=DEFAULT_TAKER_FEE, description="单边手续费率")
@@ -164,6 +164,34 @@ class MeanReversionStrategy(Strategy):
     max_consecutive_losses: int = Field(default=3, description="最多连续亏损 3 次")
     loss_pause_timeout: int = Field(default=300, description="连续亏损暂停超时 300 bar")
 
+    # ── 反向处理（从 adaptive 迁移）───────────────────────────
+    flip_mode: str = Field(
+        default="close_then_wait",
+        description=(
+            "反向信号处理模式: "
+            "'flip' = 直接反手；"
+            "'close_only' = 只平仓，不反手；"
+            "'close_then_wait' = 只平仓，并等待 reverse_cooldown_bars 后才允许再次开仓（默认）。"
+        ),
+    )
+    reverse_cooldown_bars: int = Field(
+        default=60,
+        description="close_then_wait 触发后，平仓后等待的 bar 数（1m 上默认 60 分钟）。",
+    )
+
+    # ── ER 过滤（均值回归更偏好震荡：ER 越低越好）────────────────
+    er_period: int = Field(default=60, description="ER 周期（60=1小时）")
+    er_max_entry: float = Field(
+        default=0.22,
+        description="ER 上限：ER 高于该值视为偏趋势，不做均值回归入场。",
+    )
+
+    # ── 入场锁定 TP（把“策略层动态TP”硬化为交易所条件单）──────────
+    lock_tp_on_entry: bool = Field(
+        default=True,
+        description="是否在入场时锁定 TP 目标并下发 take_profit 条件单。",
+    )
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         # 内部状态
@@ -176,6 +204,7 @@ class MeanReversionStrategy(Strategy):
         self._entry_price: Optional[float] = None
         self._best_price: Optional[float] = None
         self._last_entry_score: float = 0.0   # 记录入场评分用于仓位缩放
+        self._reverse_cooldown_remaining: int = 0
 
     # ==================================================================
     # 风控状态更新
@@ -236,6 +265,11 @@ class MeanReversionStrategy(Strategy):
         """
         curr_side = 1 if current_pos > 0 else (-1 if current_pos < 0 else 0)
 
+        # ── 反向平仓后的等待期（close_then_wait）──────────────────
+        if curr_side == 0 and self._reverse_cooldown_remaining > 0:
+            self._reverse_cooldown_remaining -= 1
+            return 0.0
+
         # ── 冷却/暂停检查 ────────────────────────────────────
         if self._cooldown_remaining > 0:
             self._cooldown_remaining -= 1
@@ -277,9 +311,9 @@ class MeanReversionStrategy(Strategy):
             tp_target = self._calc_tp_target(bb_middle, vwap)
             if tp_target > 0 and self._hold_bars >= self.min_hold_bars:
                 if curr_side == 1 and price >= tp_target * (1 - self.tp_buffer_pct):
-                    return 0.0
+                    return float(-curr_side)
                 if curr_side == -1 and price <= tp_target * (1 + self.tp_buffer_pct):
-                    return 0.0
+                    return float(-curr_side)
 
             # (2) DI 方向不利监控 — 比 ADX 更灵敏的早期退出
             #     DI 变化先于 ADX（ADX = smoothed(DX) 是滞后指标）
@@ -287,23 +321,30 @@ class MeanReversionStrategy(Strategy):
             minus_di = safe_float(df[f"minus_di_{self.adx_period}"].iloc[-1])
             if plus_di > 0 and minus_di > 0:      # 两者均有效时才检查
                 if curr_side == 1 and (minus_di - plus_di) > self.di_adverse_gap:
-                    return 0.0  # 持多仓但卖方力量显著领先 → 退出
+                    return float(-curr_side)  # 持多仓但卖方力量显著领先 → 退出
                 if curr_side == -1 and (plus_di - minus_di) > self.di_adverse_gap:
-                    return 0.0  # 持空仓但买方力量显著领先 → 退出
+                    return float(-curr_side)  # 持空仓但买方力量显著领先 → 退出
 
             # (3) ADX 趋势突然增强 → 平仓
             if adx > self.adx_force_exit:
-                return 0.0
+                return float(-curr_side)
 
             # (4) 达到最大持仓时间 → 平仓
             if self._hold_bars >= self.max_hold_bars:
-                return 0.0
+                return float(-curr_side)
 
             return 0.0
 
         # ── 市场状态过滤: 仅在震荡市交易 ─────────────────────
         if adx > self.adx_max_threshold:
             return 0.0
+
+        # ── ER 过滤：趋势度过高时不做均值回归 ───────────────────
+        er_col = f"er_{self.er_period}"
+        if er_col in df.columns:
+            er_val = safe_float(df[er_col].iloc[-1], np.nan)
+            if (not np.isnan(er_val)) and er_val > self.er_max_entry:
+                return 0.0
 
         # ── BB Width 过滤 — 波动过大不适合均值回归 ────────────
         bb_width = (bb_upper - bb_lower) / bb_middle if bb_middle > 0 else 0.0
@@ -439,6 +480,7 @@ class MeanReversionStrategy(Strategy):
         await factor_manager("atr", df)
         await factor_manager("adx", df)
         await factor_manager("vwap", df)
+        await factor_manager("er", df, periods=[self.er_period])
 
         # Z-Score 使用自定义周期（50），factor_manager 默认只算 20
         #     如果目标列不存在则 inline 计算，兼容任意 zscore_period
@@ -477,13 +519,21 @@ class MeanReversionStrategy(Strategy):
         )
 
         # 4. 构建订单（固定止损 — 止盈由信号层管理，目标动态）
+        tp_target = self._calc_tp_target(bb_middle, vwap)
         result = build_order(
             symbol=self.symbol, signal=sig_int, current_pos=current_pos,
             sizing=sizing, price=price, atr=atr,
             atr_sl_multiplier=self.atr_sl_multiplier, atr_tp_multiplier=0.0,
-            use_trailing_stop=False, fee_rate=self.fee_rate,
+            use_trailing_stop=False,
+            flip_mode=self.flip_mode,
+            tp_sl_mode="ROI",
+            take_profit_price=(tp_target if self.lock_tp_on_entry and sig_int != 0 else None),
+            fee_rate=self.fee_rate,
             quantity_precision=self.quantity_precision,
         )
+
+        if result["signal"] == "CLOSE" and self.flip_mode == "close_then_wait":
+            self._reverse_cooldown_remaining = int(self.reverse_cooldown_bars)
 
         # 记录入场价
         if result["signal"] in ("BUY", "SELL"):
@@ -503,7 +553,6 @@ class MeanReversionStrategy(Strategy):
         )
 
         # 6. 均值回归特有诊断信息
-        tp_target = self._calc_tp_target(bb_middle, vwap)
         bb_width = (bb_upper - bb_lower) / bb_middle if bb_middle > 0 else 0.0
 
         return {

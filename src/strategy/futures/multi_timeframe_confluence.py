@@ -88,9 +88,9 @@ class MultiTimeframeConfluenceStrategy(Strategy):
     )
     trailing_atr_mult: float = Field(default=1.5, description="追踪止损间距 = 1.5× ATR")
     min_leverage: int = Field(default=5, description="最小杠杆")
-    max_leverage: int = Field(default=7, description="最大杠杆 7 倍")
-    min_notional_pct: float = Field(default=0.50, description="最小名义价值 50%")
-    max_notional_pct: float = Field(default=1.0, description="最大名义价值 100%")
+    max_leverage: int = Field(default=10, description="最大杠杆 10 倍")
+    min_notional_pct: float = Field(default=1.0, description="最小名义价值 100%（≈20%保证金@5x，统一仓位风格）")
+    max_notional_pct: float = Field(default=1.0, description="最大名义价值 100%（固定）")
     fee_rate: float = Field(default=DEFAULT_TAKER_FEE, description="单边手续费率")
 
     # ── 多时间框架参数 ────────────────────────────────────────
@@ -131,6 +131,28 @@ class MultiTimeframeConfluenceStrategy(Strategy):
     max_consecutive_losses: int = Field(default=3, description="最多连续亏损")
     loss_pause_timeout: int = Field(default=300, description="暂停超时 300 bar")
 
+    # ── 反向处理（从 adaptive 迁移）───────────────────────────
+    flip_mode: str = Field(
+        default="close_then_wait",
+        description=(
+            "反向信号处理模式: "
+            "'flip' = 直接反手；"
+            "'close_only' = 只平仓，不反手；"
+            "'close_then_wait' = 只平仓，并等待 reverse_cooldown_bars 后才允许再次开仓（默认）。"
+        ),
+    )
+    reverse_cooldown_bars: int = Field(
+        default=60,
+        description="close_then_wait 触发后，平仓后等待的 bar 数（1m 上默认 60 分钟）。",
+    )
+
+    # ── 轻量 no-chase（仅入场时）──────────────────────────────
+    use_no_chase_filter: bool = Field(default=True, description="是否启用不追价过滤（仅入场时）")
+    max_chase_pct: float = Field(
+        default=0.005,
+        description="相对 1m EMA20 最大追价偏离（0.005=0.5%）。超过则拒绝入场，等待回调。",
+    )
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         # 状态
@@ -146,6 +168,7 @@ class MultiTimeframeConfluenceStrategy(Strategy):
         self._last_htf_direction: int = 0  # 上一次 15 分钟方向
         self._last_ema_fast_1m: Optional[float] = None
         self._last_ema_slow_1m: Optional[float] = None
+        self._reverse_cooldown_remaining: int = 0
 
     # ==================================================================
     # 数据重采样
@@ -376,6 +399,11 @@ class MultiTimeframeConfluenceStrategy(Strategy):
         """
         curr_side = 1 if current_pos > 0 else (-1 if current_pos < 0 else 0)
 
+        # ── 反向平仓后的等待期（close_then_wait）──────────────────
+        if curr_side == 0 and self._reverse_cooldown_remaining > 0:
+            self._reverse_cooldown_remaining -= 1
+            return 0.0
+
         # ── 冷却/暂停 ────────────────────────────────────────
         if self._cooldown_remaining > 0:
             self._cooldown_remaining -= 1
@@ -407,12 +435,12 @@ class MultiTimeframeConfluenceStrategy(Strategy):
 
             # (1) 最大持仓时间
             if self._hold_bars >= self.max_hold_bars:
-                return 0.0
+                return float(-curr_side)
 
             # (2) 高时间框架趋势反转 → 平仓（需满足最小持仓）
             if htf_direction != 0 and htf_direction != curr_side:
                 if self._hold_bars >= self.min_hold_bars:
-                    return 0.0
+                    return float(-curr_side)
 
             # (3) 两阶段追踪止损 — 策略层自主管理
             if self._entry_price is not None and atr > 0 and price > 0:
@@ -432,7 +460,7 @@ class MultiTimeframeConfluenceStrategy(Strategy):
                     elif unrealized >= self.atr_tp_multiplier * atr:
                         # 保底 TP: 追踪未激活但利润已极高（跳空等）
                         if self._hold_bars >= self.min_hold_bars:
-                            return 0.0
+                            return float(-curr_side)
 
                 if self._trailing_active:
                     # Phase 2: 追踪止损管理
@@ -441,13 +469,13 @@ class MultiTimeframeConfluenceStrategy(Strategy):
                             self._best_price = price
                         trail_sl = self._best_price - self.trailing_atr_mult * atr
                         if price <= trail_sl and self._hold_bars >= self.min_hold_bars:
-                            return 0.0  # 追踪止损触发
+                            return float(-curr_side)  # 追踪止损触发
                     else:
                         if self._best_price is None or price < self._best_price:
                             self._best_price = price
                         trail_sl = self._best_price + self.trailing_atr_mult * atr
                         if price >= trail_sl and self._hold_bars >= self.min_hold_bars:
-                            return 0.0  # 追踪止损触发
+                            return float(-curr_side)  # 追踪止损触发
 
             return 0.0
 
@@ -465,6 +493,18 @@ class MultiTimeframeConfluenceStrategy(Strategy):
         ltf_triggered = self._analyze_ltf(df, htf_direction)
         if not ltf_triggered:
             return 0.0
+
+        # ── 轻量不追价过滤（只对空仓入场）────────────────────────
+        if self.use_no_chase_filter:
+            ema_col = f"ema_{self.ltf_ema_fast}"
+            ema_val = safe_float(df[ema_col].iloc[-1]) if ema_col in df.columns else 0.0
+            if ema_val > 0 and price > 0:
+                if htf_direction == 1:
+                    chase = (price - ema_val) / ema_val
+                else:
+                    chase = (ema_val - price) / ema_val
+                if chase > self.max_chase_pct:
+                    return 0.0
 
         # ── 三重确认通过 → 入场 ──────────────────────────────
         self._hold_bars = 0
@@ -521,9 +561,13 @@ class MultiTimeframeConfluenceStrategy(Strategy):
             atr_sl_multiplier=self.atr_sl_multiplier,
             atr_tp_multiplier=self.atr_tp_multiplier,
             use_trailing_stop=True,  # 不设交易所 TP, 策略管理退出
+            flip_mode=self.flip_mode,
             fee_rate=self.fee_rate,
             quantity_precision=self.quantity_precision,
         )
+
+        if result["signal"] == "CLOSE" and self.flip_mode == "close_then_wait":
+            self._reverse_cooldown_remaining = int(self.reverse_cooldown_bars)
 
         if result["signal"] in ("BUY", "SELL"):
             self._entry_price = price
