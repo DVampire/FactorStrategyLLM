@@ -90,6 +90,20 @@ class EquityCurveDatabase(Database):
             if i == 0 or i == len(rows) - 1 or i % step == 0
         ]
 
+    def get_current(self) -> Optional[dict]:
+        """返回最新的权益快照（供实时状态查询）。"""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "SELECT timestamp, symbol, balance_usdt, equity, initial_equity, "
+                "return_pct, unrealized_pnl "
+                "FROM equity_curve ORDER BY timestamp DESC LIMIT 1",
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            cols = [d[0] for d in cur.description]
+            return dict(zip(cols, row))
+
     # ------------------------------------------------------------------
     # 采集器接口 — ACCOUNT_UPDATE 余额部分
     # ------------------------------------------------------------------

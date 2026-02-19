@@ -577,12 +577,6 @@ class BacktestEngine:
             # 7. Place order
             if order and signal != "HOLD" and not self.dry_run:
                 try:
-                    if leverage > 0:
-                        try:
-                            sim_client.set_leverage(self.symbol, leverage)
-                        except Exception:
-                            pass
-
                     # Capture entry BEFORE placing order (critical for flip-close PnL)
                     entry_before = current_entry_price
 
@@ -591,6 +585,7 @@ class BacktestEngine:
                         symbol=order["symbol"],
                         side=OrderSide(order["side"]),
                         quantity=order["quantity"],
+                        leverage=leverage if leverage > 0 else None,
                         take_profit=order.get("take_profit"),
                         stop_loss=order.get("stop_loss"),
                         tp_sl_mode=order.get("tp_sl_mode", "PRICE"),

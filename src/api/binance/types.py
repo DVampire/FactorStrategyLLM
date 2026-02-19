@@ -67,7 +67,7 @@ class PositionSnapshot(BaseModel):
     take_profit: Optional[float] = Field(None, description="止盈价")
     stop_loss: Optional[float] = Field(None, description="止损价")
     leverage: int = Field(default=1, description="杠杆")
-    margin_type: str = Field(default="CROSSED", description="CROSSED / ISOLATED")
+    margin_type: str = Field(default="ISOLATED", description="ISOLATED / CROSSED")
 
 
 # ---------- strategy_decisions ----------
@@ -139,6 +139,8 @@ class FuturesOrderWithTPSLRequest(BaseModel):
     time_in_force: Optional[str] = Field(None, description="GTC, IOC, FOK")
     position_side: PositionSide = Field(PositionSide.BOTH, description="Position side for hedge mode")
     reduce_only: Optional[bool] = Field(None, description="Reduce-only flag")
+    leverage: Optional[int] = Field(None, ge=1, le=125, description="Leverage (1-125), auto-set before order")
+    margin_type: Optional[str] = Field("ISOLATED", description="ISOLATED or CROSSED, auto-set before order")
     tp_sl_mode: TPSLMode = Field(TPSLMode.ROI, description="PRICE / ROI / PNL")
     take_profit: Optional[float] = Field(None, description="TP value")
     stop_loss: Optional[float] = Field(None, description="SL value")

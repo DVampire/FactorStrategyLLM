@@ -1,15 +1,19 @@
 """
-Binance API - Futures client wrapper
+Binance API - Futures client wrapper (实盘)
 
-Thin wrapper around binance-connector UMFutures with WebSocket cache support.
+与 BinanceFuturesSimulatedClient 接口一致:
+- 市场数据（funding rate / OI 等）从 MarketDatabaseManager 读取
+- 用户数据（equity / positions / trades）由 UserDatabaseManager 通过
+  User Data Stream WebSocket 自动采集
+- 仓位、余额等实时状态走 Binance REST API 查询
 """
 
 import os
-from datetime import datetime, timezone
 from typing import List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from src.api.binance.market.manager import MarketDatabaseManager
+    from src.api.binance.user.manager import UserDatabaseManager
 
 from src.api.binance.types import (
     FuturesOrderWithTPSLRequest,
@@ -21,44 +25,31 @@ from src.api.binance.types import (
 from src.logger import logger
 
 try:
-    from src.api.binance.websocket import FuturesWebSocketManager
-except ImportError:
-    FuturesWebSocketManager = None  # type: ignore[misc,assignment]
-
-try:
     from binance.um_futures import UMFutures
 except ImportError:
     UMFutures = None
 
 
 # ===========================================================================
-# Futures client wrapper
+# Futures client wrapper (实盘)
 # ===========================================================================
 
 class BinanceFuturesOnlineClient:
     """Thin wrapper around binance-connector UMFutures client.
 
-    When ``start_websocket(symbols)`` is called, high-frequency read methods
-    (``get_positions``, ``get_balance``, ``get_funding_rate``, ``get_leverage``)
-    will read from a local WebSocket cache instead of issuing REST API calls.
+    数据层:
+      - market_db: MarketDatabaseManager — 读取 funding rate / OI 等市场数据
+      - user_db:   UserDatabaseManager   — 通过 User Data Stream WS 自动采集
+                   equity / positions / executed_trades
     """
 
     def __init__(
         self,
         api_key: str = "",
         api_secret: str = "",
-        db: Optional["MarketDatabaseManager"] = None,
-        interval: str = "1m",
+        market_db: Optional["MarketDatabaseManager"] = None,
+        user_db: Optional["UserDatabaseManager"] = None,
     ):
-        """
-        Args:
-            api_key: Binance API key (falls back to env BINANCE_API_KEY).
-            api_secret: Binance API secret (falls back to env BINANCE_API_SECRET).
-            db: MarketDatabaseManager 实例。提供后 funding rate / OI 会持久化到 DB，
-                get_funding_rate() 优先从 DB 读取。
-            interval: K 线周期，传给 FuturesWebSocketManager 用于行情订阅。
-                      默认 "1m"；支持 "15m"、"1h" 等。
-        """
         if not api_key:
             api_key = os.getenv("BINANCE_API_KEY", "")
         if not api_secret:
@@ -74,137 +65,166 @@ class BinanceFuturesOnlineClient:
                 "Install with: pip install binance-connector>=3.6"
             )
         self.client = UMFutures(key=api_key, secret=api_secret)
-        self._db: Optional["MarketDatabaseManager"] = db
-        self._interval: str = interval
-        self._ws_manager: Optional[FuturesWebSocketManager] = None
+        self._api_key = api_key
+        self._api_secret = api_secret
+        self.market_db: Optional["MarketDatabaseManager"] = market_db
+        self.user_db: Optional["UserDatabaseManager"] = user_db
+
+    # ------------------------------------------------------------------
+    # WebSocket 生命周期 — 委托给 UserDatabaseManager
+    # ------------------------------------------------------------------
 
     def start_websocket(self, symbols: List[str]):
-        """Start WebSocket streams for real-time position / balance / price data.
-
-        If a DB was provided at construction, funding rates received via the
-        markPrice stream are automatically persisted to it.
-        """
-        if self._ws_manager:
-            self._ws_manager.stop()
-        self._ws_manager = FuturesWebSocketManager(self.client, symbols, db=self._db)
-        self._ws_manager.start()
+        """启动 User Data Stream WebSocket（equity / positions / trades 自动采集）。"""
+        if self.user_db:
+            self.user_db.start_collecting(self._api_key, self._api_secret)
 
     def stop_websocket(self):
-        """Stop WebSocket streams."""
-        if self._ws_manager:
-            self._ws_manager.stop()
-            self._ws_manager = None
+        """停止 User Data Stream WebSocket。"""
+        if self.user_db:
+            self.user_db.stop_collecting()
+
+    # ------------------------------------------------------------------
+    # 账户 / 余额 / 仓位（优先 user_db，REST 兜底）
+    # ------------------------------------------------------------------
 
     def get_account_info(self) -> dict:
-        """Return full futures account information (always REST)."""
+        """Return full futures account information (REST)."""
         return self.client.account()
 
     def get_balance(self) -> list:
-        """Return futures account balances. Reads from WebSocket cache when available."""
-        if self._ws_manager:
-            cached = self._ws_manager.get_cached_balance()
-            if cached is not None:
-                logger.debug("[Futures] get_balance → WebSocket cache")
-                return cached
+        """Return futures account balances.
+
+        优先从 user_db 读取最新权益快照（WS + REST poll 持续更新），
+        user_db 无数据时 fallback 到 REST。
+        """
+        if self.user_db:
+            try:
+                latest = self.user_db.equity.get_current()
+                if latest:
+                    bal = latest.get("balance_usdt", 0)
+                    equity = latest.get("equity", 0)
+                    unrealized = latest.get("unrealized_pnl", 0)
+                    return [{
+                        "asset": "USDT",
+                        "balance": str(round(bal, 4)),
+                        "availableBalance": str(round(equity, 4)),
+                        "crossWalletBalance": str(round(bal, 4)),
+                        "crossUnPnl": str(round(unrealized, 4)),
+                    }]
+            except Exception as e:
+                logger.debug("[Futures] get_balance from user_db failed: %s", e)
         return self.client.balance()
 
     def get_positions(self) -> list:
-        """Return active positions. Reads from WebSocket cache when available."""
-        active: Optional[list] = None
-        if self._ws_manager:
-            cached = self._ws_manager.get_cached_positions()
-            if cached is not None:
-                logger.debug("[Futures] get_positions → WebSocket cache")
-                active = cached
-        if active is None:
+        """Return active positions.
+
+        优先从 user_db 读取最新仓位快照（含 leverage, mark_price, liq_price），
+        user_db 无数据时 fallback 到 REST。
+        """
+        if self.user_db:
             try:
-                positions = self.client.get_position_risk()
-                active = [
-                    p for p in positions
-                    if float(p.get("positionAmt", 0)) != 0
-                ]
+                rows = self.user_db.positions.get_current()
+                if rows:
+                    active = []
+                    for r in rows:
+                        size = float(r.get("size", 0))
+                        if size == 0:
+                            continue
+                        mark = float(r.get("mark_price", 0))
+                        entry = float(r.get("entry_price", 0))
+                        lev = int(r.get("leverage", 1))
+                        notional = abs(size) * mark if mark > 0 else abs(size) * entry
+                        active.append({
+                            "symbol": r.get("symbol", ""),
+                            "positionAmt": str(size),
+                            "entryPrice": str(entry),
+                            "breakEvenPrice": str(r.get("break_even_price", 0)),
+                            "markPrice": str(mark),
+                            "unRealizedProfit": str(r.get("pnl", 0)),
+                            "liquidationPrice": str(r.get("liq_price", 0)),
+                            "leverage": str(lev),
+                            "marginType": r.get("margin_type", "cross"),
+                            "notional": str(round(notional, 4)),
+                            "initialMargin": str(round(notional / lev, 4)) if lev > 0 else "0",
+                            "positionInitialMargin": str(round(notional / lev, 4)) if lev > 0 else "0",
+                            "positionSide": "BOTH",
+                        })
+                    if active:
+                        return active
             except Exception as e:
-                logger.warning(
-                    f"[Futures] get_position_risk failed ({e}), "
-                    f"falling back to account()"
-                )
-                account = self.client.account()
-                positions = account.get("positions", [])
-                active = [
-                    p for p in positions
-                    if float(p.get("positionAmt", 0)) != 0
-                ]
-        for p in active:
-            if "leverage" not in p or not p["leverage"]:
-                try:
-                    notional = abs(float(p.get("notional", 0)))
-                    initial_margin = float(
-                        p.get("initialMargin", 0)
-                        or p.get("positionInitialMargin", 0)
-                    )
-                    if initial_margin > 0:
-                        p["leverage"] = str(round(notional / initial_margin))
-                    else:
-                        p["leverage"] = "1"
-                except (ValueError, ZeroDivisionError):
-                    p["leverage"] = "1"
-        return active
+                logger.debug("[Futures] get_positions from user_db failed: %s", e)
+        # Fallback to REST
+        try:
+            positions = self.client.get_position_risk()
+            return [p for p in positions if float(p.get("positionAmt", 0)) != 0]
+        except Exception as e:
+            logger.warning("[Futures] get_position_risk failed: %s", e)
+            account = self.client.account()
+            return [
+                p for p in account.get("positions", [])
+                if float(p.get("positionAmt", 0)) != 0
+            ]
 
     def get_leverage(self, symbol: str) -> dict:
-        """Return current leverage and margin type for a symbol."""
-        if self._ws_manager:
-            cached = self._ws_manager.get_cached_leverage(symbol)
-            if cached is not None:
-                logger.debug(f"[Futures] get_leverage({symbol}) → WebSocket cache")
-                return cached
-        try:
-            positions = self.client.get_position_risk(symbol=symbol.upper())
-            for p in positions:
-                if p["symbol"] == symbol.upper():
-                    lev = int(p.get("leverage", 0))
-                    if lev == 0:
-                        try:
-                            notional = abs(float(p.get("notional", 0)))
-                            initial_margin = float(
-                                p.get("initialMargin", 0)
-                                or p.get("positionInitialMargin", 0)
-                            )
-                            if initial_margin > 0:
-                                lev = round(notional / initial_margin)
-                        except (ValueError, ZeroDivisionError):
-                            lev = 1
+        """Return current leverage and margin type for a symbol.
+
+        优先从 user_db 最新仓位读取，fallback 到 account() REST。
+        """
+        sym = symbol.upper()
+        if self.user_db:
+            try:
+                rows = self.user_db.positions.get_current(sym)
+                if rows:
+                    r = rows[0]
                     return {
-                        "symbol": symbol.upper(),
-                        "leverage": lev or 1,
-                        "marginType": p.get("marginType", "cross"),
-                        "isolated": p.get("isolated", False),
+                        "symbol": sym,
+                        "leverage": int(float(r.get("leverage", 1))),
+                        "marginType": r.get("margin_type", "cross"),
+                        "isolated": r.get("margin_type", "").upper() == "ISOLATED",
                     }
-        except Exception:
-            pass
-        account = self.client.account()
-        for p in account.get("positions", []):
-            if p["symbol"] == symbol.upper():
-                return {
-                    "symbol": symbol.upper(),
-                    "leverage": int(p.get("leverage", 1)),
-                    "marginType": p.get("marginType", "cross"),
-                    "isolated": p.get("isolated", False),
-                }
-        return {"symbol": symbol.upper(), "leverage": None, "marginType": None}
+            except Exception as e:
+                logger.debug("[Futures] get_leverage from user_db failed: %s", e)
+        # REST fallback: account() positions 包含所有 symbol 的 leverage
+        try:
+            account = self.client.account()
+            for p in account.get("positions", []):
+                if p.get("symbol") == sym:
+                    return {
+                        "symbol": sym,
+                        "leverage": int(float(p.get("leverage", "1"))),
+                        "marginType": "isolated" if p.get("isolated") else "cross",
+                        "isolated": bool(p.get("isolated", False)),
+                    }
+        except Exception as e:
+            logger.warning("[Futures] get_leverage REST failed: %s", e)
+        return {"symbol": sym, "leverage": 1, "marginType": "cross"}
 
-    def set_leverage(self, symbol: str, leverage: int) -> dict:
-        """Change leverage for a symbol."""
-        return self.client.change_leverage(symbol=symbol.upper(), leverage=leverage)
+    def _apply_leverage(self, symbol: str, leverage: int) -> dict:
+        """Set leverage for a symbol via Binance REST API."""
+        try:
+            return self.client.change_leverage(symbol=symbol.upper(), leverage=leverage)
+        except Exception as e:
+            if "No need to change" in str(e):
+                return {"symbol": symbol.upper(), "leverage": leverage}
+            raise
 
-    def set_margin_type(self, symbol: str, margin_type: str) -> dict:
-        """Change margin type (ISOLATED or CROSSED) for a symbol."""
-        return self.client.change_margin_type(
-            symbol=symbol.upper(), marginType=margin_type.upper()
-        )
+    def _apply_margin_type(self, symbol: str, margin_type: str) -> dict:
+        """Set margin type via Binance REST API."""
+        try:
+            return self.client.change_margin_type(
+                symbol=symbol.upper(), marginType=margin_type.upper()
+            )
+        except Exception as e:
+            msg = str(e)
+            if "No need to change" in msg or "4046" in msg or "4067" in msg:
+                return {"symbol": symbol.upper(), "marginType": margin_type.upper()}
+            logger.warning("[Futures] _apply_margin_type failed: %s", e)
+            return {"symbol": symbol.upper(), "marginType": margin_type.upper()}
 
-    # ── Algo (conditional) order helpers ─────────────────────
-    # Since 2025-12-09 Binance migrated STOP_MARKET / TAKE_PROFIT_MARKET
-    # to the Algo Service.  Must use /fapi/v1/algoOrder endpoints.
+    # ------------------------------------------------------------------
+    # Algo (conditional) order helpers
+    # ------------------------------------------------------------------
 
     def _algo_request(self, method: str, path: str, params: dict) -> dict:
         return self.client.sign_request(method, path, params)
@@ -214,7 +234,7 @@ class BinanceFuturesOnlineClient:
         symbol: str,
         side: str,
         order_type: str,
-        trigger_price: float,
+        stop_price: float,
         quantity: Optional[float] = None,
         close_position: bool = False,
         position_side: str = "BOTH",
@@ -230,7 +250,7 @@ class BinanceFuturesOnlineClient:
             "symbol": symbol.upper(),
             "side": side,
             "type": order_type,
-            "triggerPrice": trigger_price,
+            "triggerPrice": stop_price,
             "positionSide": position_side,
             "workingType": working_type,
         }
@@ -252,12 +272,15 @@ class BinanceFuturesOnlineClient:
         if symbol:
             params["symbol"] = symbol.upper()
         resp = self._algo_request("GET", "/fapi/v1/openAlgoOrders", params)
-        # Response may be a list or {"orders": [...]}
         if isinstance(resp, list):
             return resp
         if isinstance(resp, dict):
             return resp.get("orders", [])
         return []
+
+    # ------------------------------------------------------------------
+    # TP/SL 价格解析（与 SimulatedClient 完全一致）
+    # ------------------------------------------------------------------
 
     def _resolve_tp_sl_prices(
         self,
@@ -274,8 +297,7 @@ class BinanceFuturesOnlineClient:
             tp_price = req.take_profit
             sl_price = req.stop_loss
         elif mode == TPSLMode.ROI:
-            lev_info = self.get_leverage(req.symbol)
-            leverage = lev_info.get("leverage") or 1
+            leverage = req.leverage or self.get_leverage(req.symbol).get("leverage") or 1
             if req.take_profit is not None:
                 roi = req.take_profit / 100.0
                 if is_long:
@@ -284,7 +306,6 @@ class BinanceFuturesOnlineClient:
                     tp_price = entry_price * (1 - roi / leverage)
             if req.stop_loss is not None:
                 roi = req.stop_loss / 100.0
-                # loss: use abs so SL is below entry (long) or above entry (short)
                 drop = abs(roi) / leverage
                 if is_long:
                     sl_price = entry_price * (1 - drop)
@@ -298,8 +319,6 @@ class BinanceFuturesOnlineClient:
                 else:
                     tp_price = entry_price - req.take_profit / qty
             if req.stop_loss is not None:
-                # stop_loss is negative (e.g. -100 USDT); use abs so SL
-                # is below entry (long) or above entry (short)
                 loss = abs(req.stop_loss)
                 if is_long:
                     sl_price = entry_price - loss / qty
@@ -312,10 +331,7 @@ class BinanceFuturesOnlineClient:
         return tp_price, sl_price
 
     def _cancel_existing_tpsl(self, symbol: str, side: str) -> List[dict]:
-        """Cancel all open algo TP/SL orders for *symbol* on the given *side*.
-
-        Uses GET /fapi/v1/openAlgoOrders + DELETE /fapi/v1/algoOrder.
-        """
+        """Cancel all open algo TP/SL orders for *symbol* on the given *side*."""
         cancelled: List[dict] = []
         try:
             open_algos = self.get_open_algo_orders(symbol)
@@ -331,16 +347,30 @@ class BinanceFuturesOnlineClient:
                     try:
                         resp = self.cancel_algo_order(int(algo_id))
                         cancelled.append(resp)
-                        logger.info(f"[Futures] Cancelled old algo TP/SL {algo_id} ({order_type} {order_side})")
+                        logger.info("[Futures] Cancelled old algo TP/SL %s (%s %s)",
+                                    algo_id, order_type, order_side)
                     except Exception as e:
-                        logger.warning(f"[Futures] Failed to cancel algo {algo_id}: {e}")
+                        logger.warning("[Futures] Failed to cancel algo %s: %s", algo_id, e)
         except Exception as e:
-            logger.warning(f"[Futures] Failed to query open algo orders: {e}")
+            logger.warning("[Futures] Failed to query open algo orders: %s", e)
         return cancelled
 
+    # ------------------------------------------------------------------
+    # 下单 + TP/SL
+    # ------------------------------------------------------------------
+
     def place_order_with_tpsl(self, req: FuturesOrderWithTPSLRequest) -> dict:
-        """Place a main order + optional TP / SL algo orders in one call."""
+        """Place a main order + optional TP / SL algo orders in one call.
+
+        If req.leverage / req.margin_type is set, they are applied before placing the order
+        (only for non-reduce orders).
+        """
         is_reduce = req.reduce_only is True
+        if not is_reduce:
+            if req.margin_type is not None:
+                self._apply_margin_type(req.symbol, req.margin_type)
+            if req.leverage is not None:
+                self._apply_leverage(req.symbol, req.leverage)
         if is_reduce:
             cancelled = self._cancel_existing_tpsl(req.symbol, req.side.value)
         else:
@@ -381,6 +411,13 @@ class BinanceFuturesOnlineClient:
 
         entry_price = float(main_order.get("avgPrice", 0))
         if entry_price == 0:
+            fills = main_order.get("fills") or []
+            if fills:
+                total_qty = sum(float(f.get("qty", 0)) for f in fills)
+                total_cost = sum(float(f.get("price", 0)) * float(f.get("qty", 0)) for f in fills)
+                if total_qty > 0:
+                    entry_price = total_cost / total_qty
+        if entry_price == 0:
             entry_price = req.price or float(
                 self.client.mark_price(symbol=req.symbol.upper()).get("markPrice", 0)
             )
@@ -397,7 +434,7 @@ class BinanceFuturesOnlineClient:
                 symbol=req.symbol,
                 side=close_side,
                 order_type="TAKE_PROFIT_MARKET",
-                trigger_price=tp_price,
+                stop_price=tp_price,
                 close_position=True,
                 position_side=pos_side,
             )
@@ -406,18 +443,22 @@ class BinanceFuturesOnlineClient:
                 symbol=req.symbol,
                 side=close_side,
                 order_type="STOP_MARKET",
-                trigger_price=sl_price,
+                stop_price=sl_price,
                 close_position=True,
                 position_side=pos_side,
             )
         return result
+
+    # ------------------------------------------------------------------
+    # 订单管理
+    # ------------------------------------------------------------------
 
     def cancel_order(self, symbol: str, order_id: int) -> dict:
         """Cancel a regular order."""
         return self.client.cancel_order(symbol=symbol.upper(), orderId=order_id)
 
     def get_open_orders(self, symbol: Optional[str] = None) -> list:
-        """List all open orders (including TP/SL conditional orders)."""
+        """List all open orders."""
         params = {}
         if symbol:
             params["symbol"] = symbol.upper()
@@ -432,17 +473,16 @@ class BinanceFuturesOnlineClient:
             in ("STOP_MARKET", "TAKE_PROFIT_MARKET", "STOP", "TAKE_PROFIT")
         ]
 
-    def get_market_data(self, symbol: str, window: int = 1) -> list:
-        """通用市场数据接口：从 market_db 查询最近 window 分钟的 enriched bars。
+    # ------------------------------------------------------------------
+    # 通用市场数据接口（与 SimulatedClient 一致）
+    # ------------------------------------------------------------------
 
-        返回的每条 bar 包含全部辅助数据（funding_rate, open_interest,
-        long_short_ratio, taker_buy_sell_ratio, basis, liq_long_usd 等）。
-        """
+    def get_market_data(self, symbol: str, window: int = 1) -> list:
+        """从 market_db 查询最近 window 分钟的 enriched bars。"""
         sym = symbol.upper()
-        if self._db is not None:
+        if self.market_db is not None:
             try:
-                return self._db.query_latest(sym, window=window)
+                return self.market_db.query_latest(sym, window=window)
             except Exception as e:
                 logger.warning("[Futures] get_market_data failed: %s", e)
         return []
-

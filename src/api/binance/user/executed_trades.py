@@ -231,6 +231,37 @@ class ExecutedTradesDatabase(Database):
         }
 
     # ------------------------------------------------------------------
+    # enrich 接口
+    # ------------------------------------------------------------------
+
+    def attach(self, symbol: str, bars: List[dict]):
+        """对每个 bar 附加该时间点的成交记录列表。"""
+        if not bars:
+            return
+        sym = symbol.upper()
+        start_ts = bars[0]["timestamp"]
+        end_ts = bars[-1]["timestamp"]
+
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"SELECT id, {', '.join(self._COLS)} FROM executed_trades "
+                "WHERE symbol = ? AND timestamp >= ? AND timestamp <= ? "
+                "ORDER BY timestamp ASC",
+                (sym, start_ts, end_ts),
+            )
+            cols = [d[0] for d in cur.description]
+            rows = [dict(zip(cols, row)) for row in cur.fetchall()]
+
+        trade_map: dict = {}
+        for t in rows:
+            ts = t.get("timestamp")
+            if ts:
+                trade_map.setdefault(ts, []).append(t)
+
+        for bar in bars:
+            bar["trades"] = trade_map.get(bar["timestamp"], [])
+
+    # ------------------------------------------------------------------
     # 采集器接口 — ORDER_TRADE_UPDATE
     # ------------------------------------------------------------------
 

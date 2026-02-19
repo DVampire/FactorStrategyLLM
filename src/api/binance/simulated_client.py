@@ -720,7 +720,7 @@ class BinanceFuturesSimulatedClient:
         sym = symbol.upper()
         with self._lock:
             lev = self._leverage.get(sym, 1)
-            mt = self._margin_type.get(sym, "cross")
+            mt = self._margin_type.get(sym, "ISOLATED")
             pos = self._positions.get(sym)
             if pos and float(pos.get("positionAmt", 0)) != 0:
                 lev = int(pos.get("leverage", lev))
@@ -731,15 +731,15 @@ class BinanceFuturesSimulatedClient:
             "isolated": mt.lower() == "isolated",
         }
 
-    def set_leverage(self, symbol: str, leverage: int) -> dict:
-        """设置杠杆。"""
+    def _apply_leverage(self, symbol: str, leverage: int) -> dict:
+        """设置杠杆（内部调用）。"""
         sym = symbol.upper()
         with self._lock:
             self._leverage[sym] = leverage
         return {"symbol": sym, "leverage": leverage}
 
-    def set_margin_type(self, symbol: str, margin_type: str) -> dict:
-        """设置保证金类型。"""
+    def _apply_margin_type(self, symbol: str, margin_type: str) -> dict:
+        """设置保证金类型（内部调用）。"""
         sym = symbol.upper()
         with self._lock:
             self._margin_type[sym] = margin_type.upper()
@@ -795,8 +795,7 @@ class BinanceFuturesSimulatedClient:
             tp_price = req.take_profit
             sl_price = req.stop_loss
         elif mode == TPSLMode.ROI:
-            lev_info = self.get_leverage(req.symbol)
-            leverage = lev_info.get("leverage") or 1
+            leverage = req.leverage or self.get_leverage(req.symbol).get("leverage") or 1
             if req.take_profit is not None:
                 roi = req.take_profit / 100.0
                 if is_long:
@@ -853,10 +852,16 @@ class BinanceFuturesSimulatedClient:
     def place_order_with_tpsl(self, req: FuturesOrderWithTPSLRequest) -> dict:
         """下主单 + 可选 TP/SL，模拟成交。
 
-        新增: 下单前检查可用保证金是否足够，不足时拒绝订单。
+        If req.leverage / req.margin_type is set, they are applied before placing the order
+        (only for non-reduce orders).
         """
         sym = req.symbol.upper()
         is_reduce = req.reduce_only is True
+        if not is_reduce:
+            if req.margin_type is not None:
+                self._apply_margin_type(req.symbol, req.margin_type)
+            if req.leverage is not None:
+                self._apply_leverage(req.symbol, req.leverage)
         # NOTE: TP/SL 取消放在 margin check 之后（Step 3），防止 reject 时丢失保护。
         # ── Step 1 + 2: 读取价格 + margin check ──
         with self._lock:
@@ -1126,6 +1131,10 @@ class BinanceFuturesSimulatedClient:
             sym = symbol.upper()
             orders = [o for o in orders if o.get("symbol", "").upper() == sym]
         return orders
+
+    def cancel_algo_order(self, algo_id: int) -> dict:
+        """取消指定 algo 条件订单（与 online_client 接口一致）。"""
+        return self.cancel_order("", algo_id)
 
     def get_open_algo_orders(self, symbol: Optional[str] = None) -> list:
         """返回待执行的 TP/SL 条件订单 (alias for compatibility)。"""

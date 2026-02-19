@@ -219,11 +219,6 @@ def main():
             else:
                 fail += 1
 
-            if run("set_leverage", "PUT", "/api/leverage/BTCUSDT", params={"leverage": 10}):
-                ok += 1
-            else:
-                fail += 1
-
             if run(
                 "place_order_with_tpsl",
                 "POST",
@@ -232,6 +227,7 @@ def main():
                     "symbol": "BTCUSDT",
                     "side": "BUY",
                     "quantity": 0.01,
+                    "leverage": 10,
                     "take_profit": 2.0,
                     "stop_loss": -1.0,
                     "tp_sl_mode": "ROI",

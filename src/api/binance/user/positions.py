@@ -84,6 +84,66 @@ class PositionsDatabase(Database):
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, row)) for row in cur.fetchall()]
 
+    def get_current(self, symbol: Optional[str] = None) -> List[dict]:
+        """返回每个 symbol 最新的仓位快照（仅非零仓位，供实时状态查询）。"""
+        sym_clause = "AND symbol = ?" if symbol else ""
+        sym_params = [symbol.upper()] if symbol else []
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"""
+                SELECT p.*
+                FROM positions p
+                INNER JOIN (
+                    SELECT symbol, MAX(timestamp) AS max_ts
+                    FROM positions
+                    WHERE size != 0 {sym_clause}
+                    GROUP BY symbol
+                ) latest ON p.symbol = latest.symbol AND p.timestamp = latest.max_ts
+                WHERE p.size != 0
+                ORDER BY p.symbol
+                """,
+                sym_params,
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    # ------------------------------------------------------------------
+    # enrich 接口
+    # ------------------------------------------------------------------
+
+    def attach(self, symbol: str, bars: List[dict]):
+        """Backward-fill: 对每个 bar 附加最近的仓位快照。"""
+        if not bars:
+            return
+        sym = symbol.upper()
+        end_ts = bars[-1]["timestamp"]
+
+        with self._connect() as conn:
+            cur = conn.execute(
+                "SELECT * FROM positions "
+                "WHERE symbol = ? AND timestamp <= ? "
+                "ORDER BY timestamp ASC",
+                (sym, end_ts),
+            )
+            cols = [d[0] for d in cur.description]
+            records = [dict(zip(cols, row)) for row in cur.fetchall()]
+
+        if not records:
+            for bar in bars:
+                bar["position"] = None
+            return
+
+        idx = 0
+        n = len(records)
+        last_pos: Optional[dict] = None
+        for bar in bars:
+            ts = bar["timestamp"]
+            while idx < n - 1 and records[idx + 1]["timestamp"] <= ts:
+                idx += 1
+            if records[idx]["timestamp"] <= ts:
+                last_pos = records[idx]
+            bar["position"] = dict(last_pos) if last_pos else None
+
     # ------------------------------------------------------------------
     # 采集器接口 — ACCOUNT_UPDATE 仓位部分
     # ------------------------------------------------------------------

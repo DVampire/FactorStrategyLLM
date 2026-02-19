@@ -96,6 +96,49 @@ class StrategyDecisionsDatabase(Database):
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, row)) for row in cur.fetchall()]
 
+    # ------------------------------------------------------------------
+    # enrich 接口
+    # ------------------------------------------------------------------
+
+    def attach(self, symbol: str, bars: List[dict]):
+        """Backward-fill: 对每个 bar 附加最近的策略决策。"""
+        if not bars:
+            return
+        sym = symbol.upper()
+        end_ts = bars[-1]["timestamp"]
+
+        clauses = ["timestamp <= ?"]
+        params: list = [end_ts]
+        if sym:
+            clauses.append("symbol = ?")
+            params.append(sym)
+        where = self._build_where(clauses)
+
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"SELECT * FROM strategy_decisions {where} "
+                "ORDER BY timestamp ASC",
+                params,
+            )
+            cols = [d[0] for d in cur.description]
+            records = [dict(zip(cols, row)) for row in cur.fetchall()]
+
+        if not records:
+            for bar in bars:
+                bar["decision"] = None
+            return
+
+        idx = 0
+        n = len(records)
+        last_dec: Optional[dict] = None
+        for bar in bars:
+            ts = bar["timestamp"]
+            while idx < n - 1 and records[idx + 1]["timestamp"] <= ts:
+                idx += 1
+            if records[idx]["timestamp"] <= ts:
+                last_dec = records[idx]
+            bar["decision"] = dict(last_dec) if last_dec else None
+
     def cleanup(self, keep_count: int = 5000):
         """清理旧的策略决策记录，只保留最近 keep_count 条。"""
         with self._connect() as conn:

@@ -414,22 +414,6 @@ def create_app(
             raise HTTPException(status_code=502, detail=f"仓位快照失败: {e}")
 
     # =======================================================================
-    # Leverage endpoints (per-session)
-    # =======================================================================
-
-    @app.put("/api/leverage/{symbol}", tags=["Leverage"])
-    async def set_leverage(
-        symbol: str,
-        leverage: int = Query(..., ge=1, le=125, description="Leverage (1-125)"),
-        session: TradingSession = Depends(get_session),
-    ):
-        """Set leverage for a symbol."""
-        try:
-            return session.client.set_leverage(symbol, leverage)
-        except Exception as e:
-            raise HTTPException(status_code=502, detail=f"Binance API error: {e}")
-
-    # =======================================================================
     # Order endpoints (per-session)
     # =======================================================================
 
@@ -438,7 +422,6 @@ def create_app(
         req: FuturesOrderWithTPSLRequest,
         strategy_name: str = Query("", description="策略名称（自动记录到 trade_log）"),
         signal: str = Query("", description="策略信号: BUY / SELL / CLOSE / HOLD"),
-        leverage: Optional[int] = Query(None, description="策略使用的杠杆（可选）"),
         position_before: Optional[float] = Query(None, description="下单前仓位数量（可选）"),
         note: str = Query("", description="备注（可选）"),
         session: TradingSession = Depends(get_session),
@@ -489,7 +472,7 @@ def create_app(
                 signed_qty = req.quantity if req.side == OrderSide.BUY else -req.quantity
                 pos_after = (pos_before or 0.0) + signed_qty
 
-                lev = leverage or 0
+                lev = req.leverage or 0
                 if lev <= 0:
                     try:
                         lev_info = fc.get_leverage(req.symbol)

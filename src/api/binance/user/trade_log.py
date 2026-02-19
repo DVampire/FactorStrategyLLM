@@ -37,6 +37,37 @@ class TradeLogDatabase(Database):
         """插入一条策略行为记录，返回自增 id。"""
         return self._generic_insert("trade_log", self._COLS, record)
 
+    # ------------------------------------------------------------------
+    # enrich 接口
+    # ------------------------------------------------------------------
+
+    def attach(self, symbol: str, bars: List[dict]):
+        """对每个 bar 附加该时间点的策略行为记录列表。"""
+        if not bars:
+            return
+        sym = symbol.upper()
+        start_ts = bars[0]["timestamp"]
+        end_ts = bars[-1]["timestamp"]
+
+        with self._connect() as conn:
+            cur = conn.execute(
+                "SELECT * FROM trade_log "
+                "WHERE symbol = ? AND timestamp >= ? AND timestamp <= ? "
+                "ORDER BY timestamp ASC",
+                (sym, start_ts, end_ts),
+            )
+            cols = [d[0] for d in cur.description]
+            rows = [dict(zip(cols, row)) for row in cur.fetchall()]
+
+        log_map: dict = {}
+        for r in rows:
+            ts = r.get("timestamp")
+            if ts:
+                log_map.setdefault(ts, []).append(r)
+
+        for bar in bars:
+            bar["trade_logs"] = log_map.get(bar["timestamp"], [])
+
     def query(
         self,
         symbol: Optional[str] = None,

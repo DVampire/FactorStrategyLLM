@@ -12,9 +12,12 @@ Binance API - 用户数据层管理器
 支持通过 Binance User Data Stream WebSocket 实时采集用户数据。
 """
 
+import hashlib
+import hmac as _hmac
 import json
 import sqlite3
 import threading
+import time as _time
 import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
@@ -76,7 +79,7 @@ class UserDatabaseManager:
         self.positions = PositionsDatabase(self._connect)
         self.decisions = StrategyDecisionsDatabase(self._connect)
         self.trades = ExecutedTradesDatabase(self._connect)
-        self._tables: List[Database] = [
+        self.databases: List[Database] = [
             self.equity, self.trade_logs, self.positions,
             self.decisions, self.trades,
         ]
@@ -86,11 +89,11 @@ class UserDatabaseManager:
 
         # 建表
         with self._connect() as conn:
-            for table in self._tables:
-                table.create_table(conn)
+            for database in self.databases:
+                database.create_table(conn)
             conn.commit()
 
-        # WS 状态
+        # 采集状态
         self._stop_event = threading.Event()
         self._listen_key: Optional[str] = None
         self._api_key: Optional[str] = api_key
@@ -98,6 +101,7 @@ class UserDatabaseManager:
         self._user_ws = None
         self._ws_thread: Optional[threading.Thread] = None
         self._keepalive_thread: Optional[threading.Thread] = None
+        self._poll_thread: Optional[threading.Thread] = None
 
         # 实盘模式：自动启动 User Data Stream WS
         if self.live and self._api_key:
@@ -123,40 +127,61 @@ class UserDatabaseManager:
     # 实时采集（User Data Stream WebSocket）
     # ==================================================================
 
+    POLL_INTERVAL = 60  # REST 轮询间隔 (秒)
+
     def start_collecting(self, api_key: str, api_secret: str = ""):
-        """启动 User Data Stream WebSocket 采集。
+        """启动用户数据采集（WS + REST 轮询）。
 
-        需要 API Key 来创建 listenKey。api_secret 当前不使用（listenKey 无需签名）。
+        WS (User Data Stream):
+          - ACCOUNT_UPDATE  → equity_curve (余额) + positions (仓位变化)
+          - ORDER_TRADE_UPDATE → executed_trades (成交记录)
+
+        REST 轮询 (每 60s):
+          - GET /fapi/v2/account → equity_curve (完整余额) + positions (含 leverage, mark_price, liq_price)
         """
-        if _ws_module is None:
-            logger.warning("[UserData] websocket-client 未安装，跳过 WS 采集")
-            return
-
         self._api_key = api_key
         self._api_secret = api_secret
         self._stop_event.clear()
 
-        self._listen_key = self._create_listen_key()
-        if not self._listen_key:
-            logger.error("[UserData] 无法创建 listenKey，WS 采集未启动")
-            return
+        # 1. 首次轮询（获取初始状态）
+        if self._api_secret:
+            try:
+                self._poll_account_and_positions()
+            except Exception as e:
+                logger.warning("[UserData] 首次轮询失败: %s", e)
 
-        self._keepalive_thread = threading.Thread(
-            target=self._keepalive_loop, daemon=True,
-            name="user-ws-keepalive",
-        )
-        self._keepalive_thread.start()
+        # 2. WS — User Data Stream
+        if _ws_module is not None:
+            self._listen_key = self._create_listen_key()
+            if self._listen_key:
+                self._keepalive_thread = threading.Thread(
+                    target=self._keepalive_loop, daemon=True,
+                    name="user-ws-keepalive",
+                )
+                self._keepalive_thread.start()
 
-        self._ws_thread = threading.Thread(
-            target=self._run_ws, daemon=True,
-            name="user-data-ws",
-        )
-        self._ws_thread.start()
+                self._ws_thread = threading.Thread(
+                    target=self._run_ws, daemon=True,
+                    name="user-data-ws",
+                )
+                self._ws_thread.start()
+            else:
+                logger.error("[UserData] 无法创建 listenKey，WS 采集未启动")
+        else:
+            logger.warning("[UserData] websocket-client 未安装，跳过 WS 采集")
 
-        logger.info("[UserData] User Data Stream 已启动")
+        # 3. REST 轮询 — 完整账户 + 仓位（含 leverage, mark_price, liq_price）
+        if self._api_secret:
+            self._poll_thread = threading.Thread(
+                target=self._poll_loop, daemon=True,
+                name="user-rest-poll",
+            )
+            self._poll_thread.start()
+
+        logger.info("[UserData] 用户数据采集已启动 (WS + REST poll %ds)", self.POLL_INTERVAL)
 
     def stop_collecting(self):
-        """停止 User Data Stream WebSocket。"""
+        """停止所有用户数据采集（WS + REST 轮询）。"""
         self._stop_event.set()
         if self._user_ws:
             try:
@@ -168,10 +193,10 @@ class UserDatabaseManager:
                 self._close_listen_key()
             except Exception:
                 pass
-        for t in (self._ws_thread, self._keepalive_thread):
+        for t in (self._ws_thread, self._keepalive_thread, self._poll_thread):
             if t:
                 t.join(timeout=5)
-        logger.info("[UserData] User Data Stream 已停止")
+        logger.info("[UserData] 用户数据采集已停止")
 
     # ------ Listen Key 管理 ------
 
@@ -302,6 +327,128 @@ class UserDatabaseManager:
                     break
                 self._stop_event.wait(timeout=reconnect_delay)
                 reconnect_delay = min(reconnect_delay * 2, 300)
+
+    # ------ REST 轮询 (补全 WS 拿不到的字段) ------
+
+    def _poll_loop(self):
+        """REST 轮询循环：每 POLL_INTERVAL 秒获取完整账户 + 仓位数据。"""
+        while not self._stop_event.is_set():
+            self._stop_event.wait(timeout=self.POLL_INTERVAL)
+            if self._stop_event.is_set():
+                break
+            try:
+                self._poll_account_and_positions()
+            except Exception as e:
+                logger.error("[UserData-Poll] 轮询失败: %s", e)
+
+    def _poll_account_and_positions(self):
+        """GET /fapi/v2/account → 更新 equity_curve + positions（含 leverage, mark_price 等）。"""
+        data = self._signed_get("/fapi/v2/account")
+        if not data:
+            return
+        ts = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+        # 更新 equity_curve
+        for asset in data.get("assets", []):
+            if asset.get("asset") != "USDT":
+                continue
+            wallet = float(asset.get("walletBalance", 0))
+            margin_bal = float(asset.get("marginBalance", 0))
+            unrealized = float(asset.get("unrealizedProfit", 0))
+            self.equity.insert({
+                "timestamp": ts,
+                "symbol": "",
+                "balance_usdt": wallet,
+                "equity": margin_bal,
+                "unrealized_pnl": unrealized,
+            })
+            logger.debug("[Poll-Equity] balance=%.4f equity=%.4f unrealized=%.4f",
+                         wallet, margin_bal, unrealized)
+            break
+
+        # 更新 positions（含完整字段）
+        for p in data.get("positions", []):
+            amt = float(p.get("positionAmt", 0))
+            if amt == 0:
+                continue
+            sym = p.get("symbol", "")
+            mark = float(p.get("markPrice", 0))
+            entry = float(p.get("entryPrice", 0))
+            lev = int(p.get("leverage", 1))
+            unrealized = float(p.get("unRealizedProfit", 0) or p.get("unrealizedProfit", 0))
+            notional = abs(amt) * mark if mark > 0 else abs(amt) * entry
+            margin = notional / lev if lev > 0 else 0.0
+            roi_pct = round(unrealized / margin * 100, 4) if margin > 0 else 0.0
+            self.positions.insert({
+                "timestamp": ts,
+                "symbol": sym,
+                "size": amt,
+                "entry_price": entry,
+                "break_even_price": float(p.get("breakEvenPrice", 0)),
+                "mark_price": mark,
+                "liq_price": float(p.get("liquidationPrice", 0)),
+                "margin": round(margin, 4),
+                "pnl": unrealized,
+                "pnl_roi_pct": roi_pct,
+                "leverage": lev,
+                "margin_type": p.get("marginType", "cross").upper(),
+            })
+            logger.debug("[Poll-Position] %s size=%.4f lev=%d mark=%.2f liq=%.2f",
+                         sym, amt, lev, mark, float(p.get("liquidationPrice", 0)))
+
+    def _signed_get(self, path: str, extra_params: str = ""):
+        """HMAC-signed GET request to Binance Futures API."""
+        if not self._api_key or not self._api_secret:
+            return None
+        ts_ms = int(_time.time() * 1000)
+        query = f"timestamp={ts_ms}"
+        if extra_params:
+            query = f"{extra_params}&{query}"
+        sig = _hmac.new(
+            self._api_secret.encode(), query.encode(), hashlib.sha256,
+        ).hexdigest()
+        url = f"https://fapi.binance.com{path}?{query}&signature={sig}"
+        try:
+            req = urllib.request.Request(url, headers={"X-MBX-APIKEY": self._api_key})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return json.loads(resp.read())
+        except Exception as e:
+            logger.error("[UserData] signed REST failed %s: %s", path, e)
+            return None
+
+    # ------------------------------------------------------------------
+    # 查询（enrich: 自动附加所有辅助数据）
+    # ------------------------------------------------------------------
+
+    def query_latest(self, symbol: str, window: int = 60) -> List[dict]:
+        """查询最近 window 分钟的 equity，附带全部辅助数据。"""
+        now = datetime.now(tz=timezone.utc)
+        start = (now - timedelta(minutes=window)).strftime("%Y-%m-%d %H:%M:%S")
+        end = now.strftime("%Y-%m-%d %H:%M:%S")
+        bars = self.equity.query(symbol=symbol, start=start, end=end)
+        return self._enrich(symbol, bars)
+
+    def query_range(self, symbol: str, start: str, end: str) -> List[dict]:
+        """查询 [start, end] 范围内的 equity，附带全部辅助数据。"""
+        bars = self.equity.query(symbol=symbol, start=start, end=end)
+        return self._enrich(symbol, bars)
+
+    def _enrich(self, symbol: str, bars: List[dict]) -> List[dict]:
+        """对 equity 列表附加所有辅助数据。"""
+        if not bars:
+            return bars
+        for database in self.databases:
+            database.attach(symbol, bars)
+        return bars
+
+    def clear(self):
+        """清空所有用户数据表（用于测试 reset 等场景）。"""
+        tables = ["equity_curve", "trade_log", "positions",
+                  "strategy_decisions", "executed_trades"]
+        with self._connect() as conn:
+            for t in tables:
+                conn.execute(f"DELETE FROM {t}")
+            conn.commit()
 
     # ------------------------------------------------------------------
     # 代理方法（保持向后兼容）

@@ -13,19 +13,14 @@ from src.api.binance.types import Database
 # ======================================================================
 
 class LiquidationDatabase(Database):
-    """全市场爆仓订单存储。数据源: GET /fapi/v1/allForceOrders。
+    """全市场爆仓订单存储。
 
-    注意:
-      - 该接口需要 API Key（Header: X-MBX-APIKEY）。
-      - 只返回最近的爆仓记录（约最近 1000 条），无历史分页。
-      - 适合定期采集，不适合大范围回测。
-
-    使用时通过构造函数传入 api_key，无 key 时 download 会跳过。
+    历史 REST 接口 /fapi/v1/allForceOrders 已被 Binance 废弃。
+    download() 不再请求 REST，爆仓数据仅通过 WS !forceOrder@arr 实时采集。
     """
 
     def __init__(self, connect, api_key: Optional[str] = None):
         super().__init__(connect)
-        self._api_key = api_key
 
     def create_table(self, conn: sqlite3.Connection):
         conn.execute("""
@@ -117,53 +112,9 @@ class LiquidationDatabase(Database):
 
     def download(self, symbol: str, start: datetime, end: datetime,
                  **kwargs) -> int:
-        """从 GET /fapi/v1/allForceOrders 下载最近的爆仓订单。
-
-        该接口需要 API Key，无 key 时跳过。
-        只能拿到最近的记录，不支持真正的历史分页。
-        可选参数 startTime/endTime 限制范围，但总量有限（~最近 7 天）。
-        """
-        if not self._api_key:
-            logger.info("[Liquidation] 跳过下载（未提供 API Key）")
-            return 0
-
-        sym = symbol.upper()
-        logger.info("[Liquidation] 下载 %s", sym)
-
-        start_ms = int(start.timestamp() * 1000)
-        end_ms = int(end.timestamp() * 1000)
-
-        url = (
-            f"https://fapi.binance.com/fapi/v1/allForceOrders"
-            f"?symbol={sym}&startTime={start_ms}&endTime={end_ms}&limit=1000"
-        )
-        req = urllib.request.Request(url, headers={"X-MBX-APIKEY": self._api_key})
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                raw = _json.loads(resp.read())
-        except Exception as e:
-            logger.error("[Liquidation] 请求失败 %s: %s", sym, e)
-            return 0
-
-        if not raw:
-            return 0
-
-        records = [
-            {
-                "timestamp": self._ts_ms_to_str(int(item["time"])),
-                "side": item.get("side", ""),
-                "order_type": item.get("type", ""),
-                "time_in_force": item.get("timeInForce", ""),
-                "quantity": float(item.get("origQty", 0)),
-                "price": float(item.get("price", 0)),
-                "avg_price": float(item.get("averagePrice", 0)),
-                "status": item.get("status", ""),
-            }
-            for item in raw
-        ]
-        self.upsert(sym, records)
-        logger.info("[Liquidation] %s: 已保存 %d 条", sym, len(records))
-        return len(records)
+        """REST /fapi/v1/allForceOrders 已被 Binance 废弃，爆仓数据仅通过 WS 实时采集。"""
+        logger.info("[Liquidation] REST 接口已废弃，跳过下载（实盘通过 WS 实时采集）")
+        return 0
 
     # ------------------------------------------------------------------
     # 采集器接口
