@@ -11,7 +11,7 @@ Live Trading Strategy Component for Langflow
   1. GET /api/ohlcv/{symbol}?window={ohlcv_window} → DataFrame
   2. GET /api/account/positions → current_pos
   3. GET /api/account/balance → equity
-  4. (funding_rate_arbitrage) GET /api/funding_rate/{symbol} → funding_rate
+  4. (funding_rate_arbitrage) GET /api/market_data/{symbol}?window=1 → funding_rate
   5. result = strategy(df, current_pos, equity, [funding_rate])
   6. 如果有订单且非 dry_run → POST /api/order/tpsl
   7. 追踪止损更新 → POST /api/order/tpsl
@@ -244,22 +244,23 @@ class _StrategyRunner:
         """从 API 获取当前资金费率。
 
         尝试顺序:
-          1. {api_url}/api/funding_rate/{symbol}
+          1. {api_url}/api/market_data/{symbol}?window=1
           2. Binance fapi premiumIndex（公开接口）
           3. 返回 0.0
         """
-        # 尝试从 live data API 获取
         try:
             resp = requests_mod.get(
-                f"{self.api_url}/api/funding_rate/{self.symbol}",
+                f"{self.api_url}/api/market_data/{self.symbol}",
+                params={"window": 1},
                 headers=self._headers,
                 timeout=5,
             )
             if resp.ok:
-                data = resp.json()
-                rate = data.get("funding_rate") or data.get("lastFundingRate") or data.get("rate")
-                if rate is not None:
-                    return float(rate)
+                rows = resp.json()
+                if rows and isinstance(rows, list):
+                    rate = rows[-1].get("funding_rate")
+                    if rate is not None:
+                        return float(rate)
         except Exception:
             pass
 

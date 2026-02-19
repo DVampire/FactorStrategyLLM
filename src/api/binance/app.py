@@ -22,11 +22,10 @@ from fastapi import FastAPI, HTTPException, Query, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
-from src.api.binance.database import OHLCVDatabase
-from src.api.binance.session_database import SessionDatabase
-from src.api.binance.session_manager import SessionManager, TradingSession
-from src.api.binance.websocket import OHLCVCollector
-from src.api.binance.models import (
+from src.api.binance.market.manager import MarketDatabaseManager
+from src.api.binance.session import SessionManager, TradingSession
+from src.api.binance.user.manager import UserDatabaseManager
+from src.api.binance.types import (
     OHLCVRecord,
     OHLCVResponse,
     FuturesOrderWithTPSLRequest,
@@ -48,6 +47,7 @@ def create_app(
     poll_interval: int = 60,
     shared_db_path: Optional[str] = None,
     interval: str = "1m",
+    enable_ws: bool = True,
 ) -> FastAPI:
     """Build and return the FastAPI application instance.
 
@@ -57,8 +57,8 @@ def create_app(
         poll_interval: OHLCV REST 轮询间隔（秒，WebSocket 模式下为健康检查间隔）
         shared_db_path: 可选，覆盖 shared DB 路径。未指定时根据 interval 自动
                         选择 shared.db（1m）/ shared_15m.db / shared_1h.db 等。
-        interval: K 线周期，e.g. "1m"（默认）, "15m", "1h"。影响 OHLCVCollector
-                  订阅的 WebSocket 流和 REST 回补请求。
+        interval: K 线周期，e.g. "1m"（默认）, "15m", "1h"。
+        enable_ws: 是否启动实时采集（live 模式）。回测模式下应设为 False。
     """
     os.makedirs(data_dir, exist_ok=True)
     sessions_dir = os.path.join(data_dir, "sessions")
@@ -88,13 +88,16 @@ def create_app(
         db_suffix = "" if interval == "1m" else f"_{interval}"
         _shared_db_path = os.path.join(data_dir, f"shared{db_suffix}.db")
 
-    shared_db = OHLCVDatabase(_shared_db_path)
-    collector = OHLCVCollector(symbols, shared_db, poll_interval, interval=interval)
+    shared_db = MarketDatabaseManager(
+        db_path=_shared_db_path,
+        symbols=symbols,
+        interval=interval,
+        live=enable_ws,
+    )
     session_manager = SessionManager(shared_db, sessions_dir, symbols=symbols)
 
     # Store on app.state for access in dependencies
     app.state.shared_db = shared_db
-    app.state.collector = collector
     app.state.session_manager = session_manager
     app.state.symbols = symbols
 
@@ -128,7 +131,7 @@ def create_app(
             return
         if not hasattr(session.client, "set_current_bar"):
             return
-        bars = shared_db.query_latest(symbol.upper(), window_minutes=5)
+        bars = shared_db.query_latest(symbol.upper(), window=5)
         if bars:
             session.client.set_current_bar(symbol, bars[-1])
 
@@ -142,9 +145,12 @@ def create_app(
             except Exception:
                 pass
         try:
-            return float(client.get_funding_rate(symbol).get("mark_price", 0))
+            rows = client.get_market_data(symbol, window=1)
+            if rows:
+                return float(rows[-1].get("close", 0))
         except Exception:
-            return 0.0
+            pass
+        return 0.0
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -152,18 +158,19 @@ def create_app(
 
     @app.on_event("startup")
     async def _startup():
-        collector.start()
-        logger.info(f"[App] Background OHLCV collector started (symbols={symbols})")
+        if enable_ws:
+            logger.info("[App] MarketDatabaseManager live mode (symbols=%s)", symbols)
+        else:
+            logger.info("[App] MarketDatabaseManager offline mode (sim/backtest)")
 
     @app.on_event("shutdown")
     async def _shutdown():
-        collector.stop()
-        # Stop WebSocket for all online sessions
+        shared_db.stop_collecting()
         for info in session_manager.list_sessions():
-            session = session_manager.get_session(info["session_id"])
-            if session and session.mode == "online" and hasattr(session.client, "stop_websocket"):
+            sess = session_manager.get_session(info["session_id"])
+            if sess and sess.mode == "online" and hasattr(sess.client, "stop_websocket"):
                 try:
-                    session.client.stop_websocket()
+                    sess.client.stop_websocket()
                 except Exception:
                     pass
         logger.info("[App] All background services stopped")
@@ -234,7 +241,7 @@ def create_app(
         window: int = Query(60, ge=1, le=43200, description="Past N minutes of data to return"),
     ):
         """Return the most recent OHLCV bars within the requested window (minutes)."""
-        rows = shared_db.query_latest(symbol.upper(), window_minutes=window)
+        rows = shared_db.query_latest(symbol.upper(), window=window)
         return OHLCVResponse(
             symbol=symbol.upper(),
             interval="1m",
@@ -270,19 +277,17 @@ def create_app(
     @app.get("/api/symbols", tags=["OHLCV"])
     async def list_symbols():
         """Return the list of symbols being collected."""
-        return {"symbols": collector.symbols}
+        return {"symbols": shared_db.symbols}
 
     @app.get("/api/collector/status", tags=["OHLCV"])
     async def collector_status():
-        """Return collector thread status."""
-        alive = collector._thread is not None and collector._thread.is_alive()
+        """Return market data collector status."""
         latest: dict = {}
-        for sym in collector.symbols:
+        for sym in shared_db.symbols:
             latest[sym] = shared_db.get_latest_timestamp(sym)
         return {
-            "running": alive,
-            "symbols": collector.symbols,
-            "poll_interval_seconds": collector.poll_interval,
+            "running": shared_db.live,
+            "symbols": shared_db.symbols,
             "latest_timestamps": latest,
         }
 
@@ -336,7 +341,7 @@ def create_app(
         即使没有持仓也会写入一条 pnl=0 的记录，以确保 equity_curve 始终有数据点。
         """
         fc = session.client
-        sdb = session.session_db
+        sdb = session.user_db
         try:
             positions_list = fc.get_positions()
             now_ts = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -440,7 +445,7 @@ def create_app(
     ):
         """Place a main order with optional Take-Profit and Stop-Loss."""
         fc = session.client
-        sdb = session.session_db
+        sdb = session.user_db
         _sync_sim_bar(session, req.symbol)
         try:
             pos_before = position_before
@@ -726,7 +731,7 @@ def create_app(
         session: TradingSession = Depends(get_session),
     ):
         """查询交易记录列表。"""
-        return session.session_db.query_trades(
+        return session.user_db.query_trades(
             symbol=symbol.upper() if symbol else None,
             limit=limit,
             offset=offset,
@@ -745,7 +750,7 @@ def create_app(
         session: TradingSession = Depends(get_session),
     ):
         """获取交易统计汇总。"""
-        return session.session_db.get_trade_stats(
+        return session.user_db.get_trade_stats(
             symbol=symbol.upper() if symbol else None,
             start=start,
             end=end,
@@ -753,18 +758,46 @@ def create_app(
         )
 
     # =======================================================================
-    # Funding Rate (per-session, needs client for online)
+    # Market Data (通用接口，替代 get_funding_rate / get_open_interest)
     # =======================================================================
+
+    @app.get("/api/market_data/{symbol}", tags=["Market"])
+    async def get_market_data(
+        symbol: str,
+        window: int = 1,
+        session: TradingSession = Depends(get_session),
+    ):
+        """查询最近 window 分钟的 enriched 市场数据。
+
+        返回列表，每条 bar 包含: OHLCV + funding_rate + open_interest +
+        long_short_ratio + taker_buy_sell_ratio + basis + liq_long/short_usd
+        """
+        _sync_sim_bar(session, symbol)
+        try:
+            return session.client.get_market_data(symbol, window=window)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"获取市场数据失败: {e}")
 
     @app.get("/api/funding_rate/{symbol}", tags=["Market"])
     async def get_funding_rate(
         symbol: str,
         session: TradingSession = Depends(get_session),
     ):
-        """获取指定交易对的当前资金费率。"""
+        """获取最新资金费率（向后兼容，内部委托 get_market_data）。"""
         _sync_sim_bar(session, symbol)
         try:
-            return session.client.get_funding_rate(symbol)
+            rows = session.client.get_market_data(symbol, window=1)
+            if rows:
+                latest = rows[-1]
+                return {
+                    "symbol": symbol.upper(),
+                    "funding_rate": latest.get("funding_rate"),
+                    "mark_price": latest.get("close", 0),
+                    "index_price": latest.get("close", 0),
+                    "next_funding_time": 0,
+                    "time": 0,
+                }
+            return {"symbol": symbol.upper(), "funding_rate": None, "mark_price": 0}
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"获取资金费率失败: {e}")
 
@@ -781,9 +814,9 @@ def create_app(
         if "timestamp" not in record:
             record["timestamp"] = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         try:
-            row_id = session.session_db.insert_decision(record)
+            row_id = session.user_db.insert_decision(record)
             if row_id and row_id % 500 == 0:
-                session.session_db.cleanup_old_decisions(keep_count=5000)
+                session.user_db.cleanup_old_decisions(keep_count=5000)
             return {"id": row_id}
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
@@ -800,7 +833,7 @@ def create_app(
         数据库已使用平铺结构，直接返回查询结果。
         额外添加 strategy_name 字段供前端使用。
         """
-        rows = session.session_db.query_decisions(
+        rows = session.user_db.query_decisions(
             symbol=symbol.upper() if symbol else None,
             limit=limit,
             offset=offset,
@@ -831,26 +864,26 @@ def create_app(
         sym = symbol.upper() if symbol else None
 
         # ── 1. Session DB 数据 (equity_curve, signals, positions, decisions) ──
-        db_data = session.session_db.get_dashboard_performance(
+        db_data = session.user_db.get_dashboard_performance(
             symbol=sym,
-            window_minutes=window,
+            window=window,
         )
 
         # ── 2. Trade stats (from session DB) ──
         try:
-            trade_stats = session.session_db.get_trade_stats(symbol=sym)
+            trade_stats = session.user_db.get_trade_stats(symbol=sym)
         except Exception:
             trade_stats = {}
 
         # ── 3. Executed trades (from session DB) ──
         try:
-            trades = session.session_db.query_trades(symbol=sym, limit=50)
+            trades = session.user_db.query_trades(symbol=sym, limit=50)
         except Exception:
             trades = []
 
         # ── 4. Decisions (from session DB) ──
         try:
-            decisions = session.session_db.query_decisions(symbol=sym, limit=30)
+            decisions = session.user_db.query_decisions(symbol=sym, limit=30)
             for r in decisions:
                 r.setdefault("strategy_name", r.get("selected_strategy", ""))
         except Exception:
@@ -876,16 +909,14 @@ def create_app(
         except Exception:
             algo_orders = []
 
-        # ── 7. Collector status ──
+        # ── 7. Market data status ──
         try:
-            alive = collector._thread is not None and collector._thread.is_alive()
             latest_ts: dict = {}
-            for s in collector.symbols:
+            for s in shared_db.symbols:
                 latest_ts[s] = shared_db.get_latest_timestamp(s)
             collector_data = {
-                "running": alive,
-                "symbols": collector.symbols,
-                "poll_interval_seconds": collector.poll_interval,
+                "running": shared_db.live,
+                "symbols": shared_db.symbols,
                 "latest_timestamps": latest_ts,
             }
         except Exception:

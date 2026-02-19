@@ -73,9 +73,9 @@ AVAILABLE_STRATEGIES = {
 }
 
 AVAILABLE_FACTOR_NAMES = [
-    'adx', 'atr', 'bb_width', 'bb', 'beta', 'cci', 'cnt', 'cord', 'corr',
+    'adx', 'atr', 'atr_percentile', 'bb_width', 'bb', 'beta', 'cci', 'cnt', 'cord', 'corr',
     'chop', 'hurst',
-    'ema', 'imax', 'imin', 'imxd', 'kdj', 'klen', 'klow', 'kmid', 'kup',
+    'ema', 'funding_percentile', 'imax', 'imin', 'imxd', 'kdj', 'klen', 'klow', 'kmid', 'kup',
     'ksft', 'logvol', 'ma', 'macd', 'max', 'mfi', 'min', 'obv', 'qtld',
     'qtlu', 'rank', 'roc', 'rsi', 'rsv', 'sma', 'std', 'sum', 'vsum',
     'vma', 'vstd', 'vwap', 'wvma', 'zscore_price','er',
@@ -221,7 +221,7 @@ def parse_args():
     parser.add_argument(
         "--strategy", "-s",
         type=str,
-        default="mean_reversion",
+        default="funding_rate_arbitrage",
         choices=list(AVAILABLE_STRATEGIES.keys()),
         help="策略名称 (default: momentum_breakout)",
     )
@@ -380,9 +380,9 @@ class BacktestEngine:
 
     async def run(
         self,
-        db,
+        market_db,
         sim_client,
-        session_db,
+        user_db,
         all_bars: List[dict],
         loop: asyncio.AbstractEventLoop,
     ):
@@ -443,32 +443,9 @@ class BacktestEngine:
                     _avg = fo.get("avgPrice", 0)
                     if _avg:
                         last_exit_price = float(_avg)
-                # Record TP/SL execution to session DB
+                # TP/SL trades 已由 sim_client._sync_trade 自动同步到 user_db
                 try:
-                    exit_price = fo.get("avgPrice", 0)
-                    session_db.insert_trade({
-                        "timestamp": ts,
-                        "symbol": self.symbol,
-                        "side": side_str,
-                        "signal": "CLOSE",
-                        "order_type": fo.get("type", "STOP_MARKET"),
-                        "quantity": fo.get("executedQty", 0),
-                        "price": exit_price,
-                        "position_before": pos_before_bar,
-                        "position_after": 0.0,
-                        "entry_price": entry_before_bar if entry_before_bar else None,
-                        "exit_price": exit_price,
-                        "realized_pnl": pnl,
-                        "fee": fee,
-                        "strategy_name": self.strategy_name,
-                        "order_id": fo.get("orderId"),
-                        "status": "FILLED",
-                        "note": f"TP/SL auto-close ({fo.get('type', '')})",
-                    })
-                except Exception:
-                    pass
-                try:
-                    session_db.insert_trade_log({
+                    user_db.insert_trade_log({
                         "timestamp": ts,
                         "symbol": self.symbol,
                         "signal": "CLOSE",
@@ -522,8 +499,11 @@ class BacktestEngine:
             }
             if needs_funding_rate:
                 try:
-                    fr_data = sim_client.get_funding_rate(self.symbol)
-                    call_kwargs["funding_rate"] = float(fr_data.get("funding_rate", 0.0001))
+                    rows = sim_client.get_market_data(self.symbol, window=1)
+                    if rows and rows[-1].get("funding_rate") is not None:
+                        call_kwargs["funding_rate"] = float(rows[-1]["funding_rate"])
+                    else:
+                        call_kwargs["funding_rate"] = 0.0001
                 except Exception:
                     call_kwargs["funding_rate"] = 0.0001
 
@@ -606,7 +586,7 @@ class BacktestEngine:
                     # Capture entry BEFORE placing order (critical for flip-close PnL)
                     entry_before = current_entry_price
 
-                    from src.api.binance.models import FuturesOrderWithTPSLRequest, OrderSide
+                    from src.api.binance.types import FuturesOrderWithTPSLRequest, OrderSide
                     req = FuturesOrderWithTPSLRequest(
                         symbol=order["symbol"],
                         side=OrderSide(order["side"]),
@@ -649,160 +629,10 @@ class BacktestEngine:
                     notional = fill_price * order["quantity"]
                     fee = float(main_order.get("fee", 0))
 
-                    # Record to executed_trades (split flips into CLOSE + OPEN so report is correct)
-                    qty = float(order["quantity"] or 0)
-                    eps = 1e-12
-                    is_reduce = bool(order.get("reduce_only") is True)
-                    is_opposite = (
-                        abs(current_pos) > eps
-                        and ((current_pos > 0 and order["side"] == "SELL") or (current_pos < 0 and order["side"] == "BUY"))
-                    )
-                    note_base = f"backtest bar {i+1}/{self._total_bars}"
-
-                    # reduce_only CLOSE: 单条 CLOSE 记录（不视为 flip）
-                    if is_reduce and qty > 0:
-                        closed_qty = min(abs(current_pos), qty)
-                        realized_pnl = None
-                        pnl_pct = None
-                        if entry_before and closed_qty > 0:
-                            if current_pos > 0:
-                                realized_pnl = (fill_price - entry_before) * closed_qty
-                            else:
-                                realized_pnl = (entry_before - fill_price) * closed_qty
-                            pnl_pct = (realized_pnl / (entry_before * closed_qty) * 100 * leverage) if entry_before else None
-
-                        close_record = {
-                            "timestamp": ts,
-                            "symbol": self.symbol,
-                            "side": order["side"],
-                            "signal": "CLOSE",
-                            "order_type": "MARKET",
-                            "quantity": closed_qty,
-                            "price": fill_price,
-                            "leverage": leverage,
-                            "notional": fill_price * closed_qty,
-                            "position_before": current_pos,
-                            "position_after": pos_after,
-                            "entry_price": entry_before if entry_before else None,
-                            "exit_price": fill_price,
-                            "realized_pnl": round(realized_pnl, 4) if realized_pnl is not None else None,
-                            "pnl_pct": round(pnl_pct, 4) if pnl_pct is not None else None,
-                            "fee": fee,
-                            "strategy_name": agent_active_strategy or self.strategy_name,
-                            "order_id": main_order.get("orderId"),
-                            "status": "FILLED",
-                            "note": f"{note_base} | reduce-only close",
-                        }
-                        try:
-                            session_db.insert_trade(close_record)
-                        except Exception:
-                            pass
-
-                    elif is_opposite and qty > 0:
-                        closed_qty = min(abs(current_pos), qty)
-                        open_qty = max(qty - closed_qty, 0.0)
-                        close_fee = fee * (closed_qty / qty) if qty > 0 else 0.0
-                        open_fee = fee - close_fee
-
-                        # CLOSE record: realize pnl for closed part
-                        realized_pnl = None
-                        pnl_pct = None
-                        if entry_before and closed_qty > 0:
-                            if current_pos > 0:
-                                realized_pnl = (fill_price - entry_before) * closed_qty
-                            else:
-                                realized_pnl = (entry_before - fill_price) * closed_qty
-                            pnl_pct = (realized_pnl / (entry_before * closed_qty) * 100 * leverage) if entry_before else None
-
-                        # Position after closing the old side (may be flat or flipped)
-                        if current_pos > 0:
-                            pos_after_close = current_pos - closed_qty
-                        else:
-                            pos_after_close = current_pos + closed_qty
-
-                        close_record = {
-                            "timestamp": ts,
-                            "symbol": self.symbol,
-                            "side": order["side"],
-                            "signal": "CLOSE",
-                            "order_type": "MARKET",
-                            "quantity": closed_qty,
-                            "price": fill_price,
-                            "leverage": leverage,
-                            "notional": fill_price * closed_qty,
-                            "position_before": current_pos,
-                            "position_after": pos_after_close,
-                            "entry_price": entry_before if entry_before else None,
-                            "exit_price": fill_price,
-                            "realized_pnl": round(realized_pnl, 4) if realized_pnl is not None else None,
-                            "pnl_pct": round(pnl_pct, 4) if pnl_pct is not None else None,
-                            "fee": close_fee,
-                            "strategy_name": agent_active_strategy or self.strategy_name,
-                            "order_id": main_order.get("orderId"),
-                            "status": "FILLED",
-                            "note": f"{note_base} | flip-close",
-                        }
-                        try:
-                            session_db.insert_trade(close_record)
-                        except Exception:
-                            pass
-
-                        if open_qty > eps and abs(pos_after) > eps:
-                            open_record = {
-                                "timestamp": ts,
-                                "symbol": self.symbol,
-                                "side": order["side"],
-                                "signal": signal,
-                                "order_type": "MARKET",
-                                "quantity": abs(pos_after),
-                                "price": fill_price,
-                                "leverage": leverage,
-                                "notional": fill_price * abs(pos_after),
-                                "take_profit": order.get("take_profit"),
-                                "stop_loss": order.get("stop_loss"),
-                                "position_before": 0.0,
-                                "position_after": pos_after,
-                                "entry_price": fill_price,
-                                "fee": open_fee,
-                                "strategy_name": agent_active_strategy or self.strategy_name,
-                                "order_id": main_order.get("orderId"),
-                                "status": "FILLED",
-                                "note": f"{note_base} | flip-open",
-                            }
-                            try:
-                                session_db.insert_trade(open_record)
-                            except Exception:
-                                pass
-                    else:
-                        executed_record = {
-                            "timestamp": ts,
-                            "symbol": self.symbol,
-                            "side": order["side"],
-                            "signal": signal,
-                            "order_type": "MARKET",
-                            "quantity": order["quantity"],
-                            "price": fill_price,
-                            "leverage": leverage,
-                            "notional": notional,
-                            "take_profit": order.get("take_profit"),
-                            "stop_loss": order.get("stop_loss"),
-                            "position_before": current_pos,
-                            "position_after": pos_after,
-                            "entry_price": fill_price,
-                            "fee": fee,
-                            "strategy_name": agent_active_strategy or self.strategy_name,
-                            "order_id": main_order.get("orderId"),
-                            "status": "FILLED",
-                            "note": note_base,
-                        }
-                        try:
-                            session_db.insert_trade(executed_record)
-                        except Exception:
-                            pass
-
-                    # Also record to trade_log
+                    # executed_trades 已由 sim_client._sync_trade 自动同步到 user_db
+                    # 这里只需补充 trade_log（策略级日志）
                     try:
-                        session_db.insert_trade_log({
+                        user_db.insert_trade_log({
                             "timestamp": ts,
                             "symbol": self.symbol,
                             "signal": signal,
@@ -838,75 +668,13 @@ class BacktestEngine:
             else:
                 decision_record["status"] = "HOLD"
 
-            # 8. Record decision
+            # 8. Record decision (策略级，sim_client 无法感知)
             try:
-                session_db.insert_decision(decision_record)
+                user_db.insert_decision(decision_record)
             except Exception:
                 pass
 
-            # 9. Snapshot positions + equity curve (every bar)
-            try:
-                cur_stats = sim_client.get_simulated_stats()
-                cur_equity = cur_stats.get("equity", self.initial_equity)
-                cur_wallet = cur_stats.get("balance_usdt", self.initial_equity)
-                cur_upnl = cur_stats.get("unrealized_pnl", 0.0)
-                ret_pct = round(
-                    (cur_equity - self.initial_equity) / self.initial_equity * 100
-                    if self.initial_equity > 0 else 0.0,
-                    4,
-                )
-                session_db.insert_equity_point({
-                    "timestamp": ts,
-                    "symbol": self.symbol,
-                    "balance_usdt": round(cur_wallet, 4),
-                    "equity": round(cur_equity, 4),
-                    "initial_equity": self.initial_equity,
-                    "return_pct": ret_pct,
-                    "unrealized_pnl": round(cur_upnl, 4),
-                })
-            except Exception:
-                pass
-
-            try:
-                positions_list = sim_client.get_positions()
-                has_open = False
-                for p in positions_list:
-                    size = float(p.get("positionAmt", 0))
-                    if size == 0:
-                        continue
-                    has_open = True
-                    mark = float(p.get("markPrice", 0) or 0)
-                    entry_p = float(p.get("entryPrice", 0) or 0)
-                    unrealized = float(p.get("unRealizedProfit", 0) or 0)
-                    margin = float(p.get("initialMargin", 0) or p.get("positionInitialMargin", 0) or 0)
-                    lev_val = int(p.get("leverage", 1) or 1)
-                    roi_pct = round(unrealized / margin * 100, 4) if margin > 0 else 0.0
-                    session_db.insert_position({
-                        "timestamp": ts,
-                        "symbol": p.get("symbol", "").upper(),
-                        "size": size,
-                        "entry_price": entry_p,
-                        "break_even_price": float(p.get("breakEvenPrice", 0) or 0),
-                        "mark_price": mark,
-                        "liq_price": float(p.get("liquidationPrice", 0) or 0),
-                        "margin": round(margin, 4),
-                        "pnl": round(unrealized, 4),
-                        "pnl_roi_pct": roi_pct,
-                        "leverage": lev_val,
-                        "margin_type": p.get("marginType", "CROSSED") or "CROSSED",
-                    })
-                if not has_open:
-                    session_db.insert_position({
-                        "timestamp": ts,
-                        "symbol": self.symbol,
-                        "size": 0.0, "entry_price": 0.0, "break_even_price": 0.0,
-                        "mark_price": float(bar.get("close", 0)),
-                        "liq_price": 0.0, "margin": 0.0,
-                        "pnl": 0.0, "pnl_roi_pct": 0.0,
-                        "leverage": 1, "margin_type": "CROSSED",
-                    })
-            except Exception:
-                pass
+            # 9. equity / positions 快照由 sim_client.process_bar 自动同步到 user_db
 
             # 10. Handle trailing stop updates
             # Only update the conditional SL order — do NOT create a new market order.
@@ -1483,8 +1251,8 @@ def main():
     sessions_dir = os.path.join(data_dir, "sessions")
     os.makedirs(sessions_dir, exist_ok=True)
 
-    from src.api.binance.database import OHLCVDatabase
-    from src.api.binance.session_database import SessionDatabase
+    from src.api.binance.market.manager import MarketDatabaseManager
+    from src.api.binance.user.manager import UserDatabaseManager
     from src.api.binance.simulated_client import BinanceFuturesSimulatedClient
 
     session_id = f"backtest_{args.strategy}_{args.symbol}"
@@ -1494,8 +1262,8 @@ def main():
     db_suffix = "" if interval == "1m" else f"_{interval}"
     shared_db_path = os.path.join(data_dir, f"shared{db_suffix}.db")
 
-    print(f"\n  Loading OHLCV data ({interval})...")
-    shared_db = OHLCVDatabase(
+    print(f"\n  Loading market data ({interval})...")
+    market_db = MarketDatabaseManager(
         db_path=shared_db_path,
         symbols=args.symbols,
         start=start_dt,
@@ -1504,7 +1272,7 @@ def main():
     )
 
     # Query all bars for the backtest symbol
-    all_bars = shared_db.query_range(
+    all_bars = market_db.query_range(
         args.symbol,
         start_dt.strftime("%Y-%m-%d %H:%M:%S"),
         end_dt.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1515,38 +1283,36 @@ def main():
         sys.exit(1)
     print(f"  Loaded {len(all_bars)} bars for {args.symbol}")
 
-    # ── 2. Create sim client & session DB ──
+    # ── 2. Create sim client & user DB ──
+    user_db_path = os.path.join(sessions_dir, f"{session_id}.db")
+    if os.path.exists(user_db_path):
+        os.remove(user_db_path)
+    user_db = UserDatabaseManager(user_db_path)
+
     sim_client = BinanceFuturesSimulatedClient(
-        db=shared_db,
+        market_db=market_db,
         initial_balance_usdt=args.balance,
         symbols=args.symbols,
+        user_db=user_db,
     )
-
-    session_db_path = os.path.join(sessions_dir, f"{session_id}.db")
-    # Remove old session DB for clean backtest
-    if os.path.exists(session_db_path):
-        os.remove(session_db_path)
-    session_db = SessionDatabase(session_db_path)
 
     # ── 3. Start API server (for dashboard proxy) ──
     from src.api.binance.app import create_app
-    from src.api.binance.session_manager import SessionManager, TradingSession
+    from src.api.binance.session import SessionManager, TradingSession
 
     api_app = create_app(
         symbols=args.symbols,
         data_dir=data_dir,
         shared_db_path=shared_db_path,
         interval=interval,
+        enable_ws=False,
     )
 
-    # Register the backtest session directly via session manager
     sm: SessionManager = api_app.state.session_manager
 
-    # If session already exists (from restored config), remove it first
     if sm.get_session(session_id) is not None:
         sm.remove_session(session_id)
 
-    # Register fresh sim session then replace client/db with our instances
     try:
         sm.register_sim(
             session_id=session_id,
@@ -1554,12 +1320,11 @@ def main():
             symbols=args.symbols,
         )
     except ValueError:
-        pass  # already registered
+        pass
 
     session = sm.get_session(session_id)
-    # Replace with our sim client and session DB so backtest state is shared
     session.client = sim_client
-    session.session_db = session_db
+    session.user_db = user_db
 
     api_url = f"http://localhost:{args.api_port}"
 
@@ -1616,7 +1381,7 @@ def main():
     loop = asyncio.new_event_loop()
     try:
         result = loop.run_until_complete(
-            engine.run(shared_db, sim_client, session_db, all_bars, loop)
+            engine.run(market_db, sim_client, user_db, all_bars, loop)
         )
     except KeyboardInterrupt:
         print("\n  Backtest interrupted by user.")
@@ -1632,7 +1397,7 @@ def main():
     if not args.no_report:
         try:
             generate_report(
-                session_db_path=session_db_path,
+                session_db_path=user_db_path,
                 args=args,
                 result=result,
                 all_bars=all_bars,

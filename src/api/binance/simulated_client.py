@@ -1,19 +1,23 @@
 """
 Binance API - Simulated (Paper) Futures client for backtesting
 
-与 BinanceFuturesClient 接口完全一致，用于历史回测：
-- OHLCV 从 database 读取（由回测引擎通过 set_current_bar 注入）
+与 BinanceFuturesOnlineClient 接口完全一致，用于历史回测：
+- 市场数据（funding rate / OI）从 MarketDatabaseManager 读取
 - 仓位、余额、PnL 由本 client 内部维护
 - 订单成交、TP/SL 均按当前 bar 价格模拟
 - 带强制平仓 (liquidation) 机制，防止余额为负
+- 当提供 UserDatabaseManager 时，自动同步 trades / equity / positions
 """
 
 import threading
 from datetime import datetime, timezone, timedelta
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
 
-from src.api.binance.database import OHLCVDatabase
-from src.api.binance.models import (
+if TYPE_CHECKING:
+    from src.api.binance.market.manager import MarketDatabaseManager
+    from src.api.binance.user.manager import UserDatabaseManager
+
+from src.api.binance.types import (
     FuturesOrderWithTPSLRequest,
     OrderSide,
     TPSLMode,
@@ -40,7 +44,13 @@ class BinanceFuturesSimulatedClient:
     """永续合约模拟 Client，用于历史回测。
 
     接口与 BinanceFuturesOnlineClient 完全一致。OHLCV 由回测引擎通过 set_current_bar
-    注入（通常从 db.query_range 读取），仓位、PnL 由本 client 内部维护。
+    注入（通常从 MarketDatabaseManager.query_range 读取），仓位、PnL 由本 client
+    内部维护。
+
+    数据层:
+      - market_db: MarketDatabaseManager — 读取 funding rate / OI 等市场数据
+      - user_db:   UserDatabaseManager   — 自动同步 trades / equity / positions
+                   （可选，为 None 时不同步）
 
     风控机制:
       - 下单前检查可用保证金是否足够
@@ -50,16 +60,23 @@ class BinanceFuturesSimulatedClient:
 
     def __init__(
         self,
-        db: OHLCVDatabase,
+        market_db: "MarketDatabaseManager",
         initial_balance_usdt: float = 10000.0,
         symbols: Optional[List[str]] = None,
         fee_rate: float = 0.0004,
         default_funding_rate: float = 0.0001,
         slippage_bps_market: float = 0.0,
         slippage_bps_conditional: float = 0.0,
+        user_db: Optional["UserDatabaseManager"] = None,
     ):
-        """default_funding_rate: 资金费率默认值，对应 Binance 典型 0.01%（无历史数据时使用）。"""
-        self.db = db
+        """
+        Args:
+            market_db: 市场数据管理器，用于查询 funding rate / OI 等。
+            user_db: 用户数据管理器（可选）。提供后自动同步 trades / equity / positions。
+            default_funding_rate: 资金费率默认值，对应 Binance 典型 0.01%（无历史数据时使用）。
+        """
+        self.market_db = market_db
+        self.user_db = user_db
         self._initial_balance = initial_balance_usdt
         self._balance_usdt = initial_balance_usdt
         self._symbols = [s.upper() for s in (symbols or ["BTCUSDT"])]
@@ -87,8 +104,9 @@ class BinanceFuturesSimulatedClient:
         self._realized_pnl = 0.0
         # 资金费率结算累计（可能为负：支付；可能为正：收取）
         self._funding_pnl = 0.0
-        # 资金费率结算去重：每个 symbol 记录最近一次结算的 funding slot 起点
-        self._last_funding_slot: Dict[str, str] = {}
+        # 资金费率结算去重：每个 symbol 记录最近一次已结算 funding_time
+        # (UTC '%Y-%m-%d %H:%M:%S'，对应 00:00/08:00/16:00)
+        self._last_funding_time: Dict[str, str] = {}
         # 强平次数
         self._liquidation_count = 0
 
@@ -124,41 +142,48 @@ class BinanceFuturesSimulatedClient:
         return price * (1 - m)
 
     def _maybe_settle_funding(self, sym: str, mark_price: float, ts: Optional[str]):
-        """Settle funding once per 8h slot, using current bar as closest proxy."""
+        """Settle funding at Binance settlement timestamps (00/08/16 UTC).
+
+        Only settle when the current bar timestamp is a settlement time, and
+        only if the position was opened strictly before the settlement time.
+        """
         dt = self._parse_ts_utc(ts)
         if dt is None:
             return
-        slot = self._funding_slot_start(dt)
-        slot_key = slot.strftime("%Y-%m-%d %H:%M:%S")
-
-        last_key = self._last_funding_slot.get(sym)
-        if last_key == slot_key:
+        if not (dt.minute == 0 and dt.second == 0 and dt.hour in (0, 8, 16)):
             return
 
-        # If we don't have a position, still update slot key to avoid repeated checks.
+        funding_time_key = dt.strftime("%Y-%m-%d %H:%M:%S")
+        if self._last_funding_time.get(sym) == funding_time_key:
+            return
+
         pos = self._positions.get(sym)
         amt = float(pos.get("positionAmt", 0)) if pos else 0.0
         if amt == 0 or mark_price <= 0:
-            self._last_funding_slot[sym] = slot_key
+            self._last_funding_time[sym] = funding_time_key
             return
 
-        # Use the best available funding rate at current timestamp.
+        open_ts = pos.get("openTime") if pos else None
+        open_dt = self._parse_ts_utc(open_ts) if open_ts else None
+        if open_dt is not None and open_dt >= dt:
+            self._last_funding_time[sym] = funding_time_key
+            return
+
         rate = self._default_funding_rate
         try:
-            db_rate = self.db.get_funding_rate_at(sym, ts) if ts else None
+            db_rate = self.market_db.get_funding_rate_at(sym, funding_time_key)
             if db_rate is not None:
                 rate = float(db_rate)
         except Exception:
             pass
 
         notional = abs(amt) * mark_price
-        # Positive rate: longs pay shorts. Funding PnL for position = -notional*rate*sign(position)
         sign = 1.0 if amt > 0 else -1.0
         funding_pnl = -notional * rate * sign
 
         self._balance_usdt += funding_pnl
         self._funding_pnl += funding_pnl
-        self._last_funding_slot[sym] = slot_key
+        self._last_funding_time[sym] = funding_time_key
 
     # -------------------------------------------------------------------------
     # Internal helpers
@@ -302,7 +327,7 @@ class BinanceFuturesSimulatedClient:
             sym, side_str, qty, mark_price, pnl, fee,
         )
 
-        return {
+        liq_record = {
             "orderId": -1,
             "symbol": sym,
             "side": side_str,
@@ -312,6 +337,115 @@ class BinanceFuturesSimulatedClient:
             "realizedPnl": pnl,
             "fee": fee,
         }
+
+        self._sync_trade({
+            "timestamp": self._current_timestamp,
+            "symbol": sym,
+            "side": side_str,
+            "signal": "CLOSE",
+            "order_type": "LIQUIDATION",
+            "quantity": qty,
+            "price": mark_price,
+            "entry_price": entry,
+            "exit_price": mark_price,
+            "realized_pnl": round(pnl, 4),
+            "fee": round(fee, 4),
+            "order_id": -1,
+            "status": "FILLED",
+            "note": "liquidation",
+        })
+
+        return liq_record
+
+    # -------------------------------------------------------------------------
+    # user_db 自动同步（trades / equity / positions）
+    # -------------------------------------------------------------------------
+
+    def _sync_trade(self, record: dict):
+        """将成交记录同步到 user_db（静默跳过当 user_db 为 None）。"""
+        if self.user_db is None:
+            return
+        try:
+            self.user_db.insert_trade(record)
+        except Exception as e:
+            logger.debug("[SimFutures] _sync_trade 失败: %s", e)
+
+    def _sync_equity(self, timestamp: Optional[str] = None):
+        """将当前权益快照同步到 user_db。必须在持有 _lock 时调用。"""
+        if self.user_db is None:
+            return
+        try:
+            self._update_position_marks()
+            unrealized = self._get_total_unrealized_pnl()
+            wallet = self._balance_usdt
+            equity = wallet + unrealized
+            ret_pct = round(
+                (equity - self._initial_balance) / self._initial_balance * 100
+                if self._initial_balance > 0 else 0.0,
+                4,
+            )
+            ts = timestamp or self._current_timestamp
+            for sym in self._symbols:
+                self.user_db.insert_equity_point({
+                    "timestamp": ts,
+                    "symbol": sym,
+                    "balance_usdt": round(wallet, 4),
+                    "equity": round(equity, 4),
+                    "initial_equity": self._initial_balance,
+                    "return_pct": ret_pct,
+                    "unrealized_pnl": round(unrealized, 4),
+                })
+        except Exception as e:
+            logger.debug("[SimFutures] _sync_equity 失败: %s", e)
+
+    def _sync_positions(self, timestamp: Optional[str] = None):
+        """将当前仓位快照同步到 user_db。必须在持有 _lock 时调用。"""
+        if self.user_db is None:
+            return
+        try:
+            ts = timestamp or self._current_timestamp
+            has_open = False
+            for sym, pos in self._positions.items():
+                size = float(pos.get("positionAmt", 0))
+                if size == 0:
+                    continue
+                has_open = True
+                mark = float(pos.get("markPrice", 0) or 0)
+                entry_p = float(pos.get("entryPrice", 0) or 0)
+                unrealized = float(pos.get("unRealizedProfit", 0) or 0)
+                lev_val = max(1, int(pos.get("leverage", 1) or 1))
+                notional = abs(size) * mark if mark > 0 else abs(size) * entry_p
+                margin = notional / lev_val if lev_val > 0 else 0.0
+                roi_pct = round(unrealized / margin * 100, 4) if margin > 0 else 0.0
+                self.user_db.insert_position({
+                    "timestamp": ts,
+                    "symbol": sym,
+                    "size": size,
+                    "entry_price": entry_p,
+                    "break_even_price": entry_p,
+                    "mark_price": mark,
+                    "liq_price": float(pos.get("liquidationPrice", 0) or 0),
+                    "margin": round(margin, 4),
+                    "pnl": round(unrealized, 4),
+                    "pnl_roi_pct": roi_pct,
+                    "leverage": lev_val,
+                    "margin_type": pos.get("marginType", "CROSSED") or "CROSSED",
+                })
+            if not has_open:
+                for sym in self._symbols:
+                    bar = self._current_bars.get(sym)
+                    close_p = float(bar.get("close", 0)) if bar else 0.0
+                    self.user_db.insert_position({
+                        "timestamp": ts,
+                        "symbol": sym,
+                        "size": 0.0, "entry_price": 0.0, "break_even_price": 0.0,
+                        "mark_price": close_p,
+                        "liq_price": 0.0, "margin": 0.0,
+                        "pnl": 0.0, "pnl_roi_pct": 0.0,
+                        "leverage": 1, "margin_type": "CROSSED",
+                    })
+        except Exception as e:
+            logger.debug("[SimFutures] _sync_positions 失败: %s", e)
 
     # -------------------------------------------------------------------------
     # 回测专用接口（BinanceFuturesClient 无）
@@ -347,16 +481,16 @@ class BinanceFuturesSimulatedClient:
         filled: List[dict] = []
         with self._lock:
             pos = self._positions.get(sym)
-            if not pos:
+            ts = bar.get("timestamp", self._current_timestamp)
+
+            if not pos or float(pos.get("positionAmt", 0)) == 0:
+                self._sync_equity(ts)
+                self._sync_positions(ts)
                 return filled
 
             amt = float(pos.get("positionAmt", 0))
-            if amt == 0:
-                return filled
-
             entry = float(pos.get("entryPrice", 0))
             is_long = amt > 0
-            ts = bar.get("timestamp", self._current_timestamp)
             # Funding settlement (once per 8h slot, best-effort)
             self._maybe_settle_funding(sym, close, ts)
 
@@ -373,6 +507,8 @@ class BinanceFuturesSimulatedClient:
                     liq_result = self._force_liquidate(sym, worst_price)
                     if liq_result:
                         filled.append(liq_result)
+                    self._sync_equity(ts)
+                    self._sync_positions(ts)
                     return filled
 
             # ── Step 2: Check TP/SL triggers (SL first) ──
@@ -445,7 +581,7 @@ class BinanceFuturesSimulatedClient:
                     "positionSide": algo.get("positionSide", "BOTH"),
                 }
 
-                filled.append({
+                tpsl_fill = {
                     "orderId": algo.get("orderId"),
                     "symbol": sym,
                     "side": "SELL" if is_long else "BUY",
@@ -454,7 +590,8 @@ class BinanceFuturesSimulatedClient:
                     "executedQty": qty,
                     "realizedPnl": pnl,
                     "fee": fee,
-                })
+                }
+                filled.append(tpsl_fill)
                 self._pending_algo_orders.pop(triggered_algo_idx)
 
                 # Cancel remaining algo orders for this symbol
@@ -462,6 +599,27 @@ class BinanceFuturesSimulatedClient:
                     a for a in self._pending_algo_orders
                     if a.get("symbol", "").upper() != sym
                 ]
+
+                self._sync_trade({
+                    "timestamp": ts,
+                    "symbol": sym,
+                    "side": "SELL" if is_long else "BUY",
+                    "signal": "CLOSE",
+                    "order_type": algo.get("type", "STOP_MARKET"),
+                    "quantity": qty,
+                    "price": fill_price,
+                    "entry_price": entry,
+                    "exit_price": fill_price,
+                    "realized_pnl": round(pnl, 4),
+                    "fee": round(fee, 4),
+                    "order_id": algo.get("orderId"),
+                    "status": "FILLED",
+                    "note": f"TP/SL auto-close ({algo.get('type', '')})",
+                })
+
+            # 同步权益和仓位快照
+            self._sync_equity(ts)
+            self._sync_positions(ts)
 
         return filled
 
@@ -475,7 +633,7 @@ class BinanceFuturesSimulatedClient:
             self._total_fee = 0.0
             self._realized_pnl = 0.0
             self._funding_pnl = 0.0
-            self._last_funding_slot.clear()
+            self._last_funding_time.clear()
             self._liquidation_count = 0
             self._current_timestamp = None
 
@@ -699,7 +857,6 @@ class BinanceFuturesSimulatedClient:
         """
         sym = req.symbol.upper()
         is_reduce = req.reduce_only is True
-
         # NOTE: TP/SL 取消放在 margin check 之后（Step 3），防止 reject 时丢失保护。
         # ── Step 1 + 2: 读取价格 + margin check ──
         with self._lock:
@@ -787,6 +944,7 @@ class BinanceFuturesSimulatedClient:
 
             old_amt = float(pos.get("positionAmt", 0))
             old_entry = float(pos.get("entryPrice", 0))
+            old_open_time = pos.get("openTime")
 
             # Fee: charged on actual executed qty (capped for reduce_only)
             executed_qty = req.quantity
@@ -849,6 +1007,17 @@ class BinanceFuturesSimulatedClient:
             pos["markPrice"] = fill_price
             pos["unRealizedProfit"] = 0
             pos["leverage"] = str(self._leverage.get(sym, 1))
+            # Track position open timestamp for correct funding settlement behavior
+            if abs(new_amt) <= 1e-12:
+                pos.pop("openTime", None)
+            else:
+                if old_amt == 0:
+                    pos["openTime"] = self._current_timestamp
+                elif (old_amt > 0) != (new_amt > 0):
+                    pos["openTime"] = self._current_timestamp
+                else:
+                    if old_open_time is not None:
+                        pos["openTime"] = old_open_time
             self._positions[sym] = pos
 
         main_order: dict = {
@@ -862,6 +1031,32 @@ class BinanceFuturesSimulatedClient:
             "fee": fee,
             "realizedPnl": round(pnl, 4),
         }
+
+        # 同步成交记录到 user_db
+        self._sync_trade({
+            "timestamp": self._current_timestamp,
+            "symbol": sym,
+            "side": req.side.value,
+            "signal": "CLOSE" if is_reduce else ("CLOSE" if pnl != 0 and abs(new_amt) < 1e-12 else req.side.value),
+            "order_type": req.order_type.value,
+            "quantity": executed_qty,
+            "price": fill_price,
+            "leverage": self._leverage.get(sym, 1),
+            "notional": round(executed_qty * fill_price, 4),
+            "position_before": old_amt,
+            "position_after": new_amt,
+            "entry_price": old_entry if pnl != 0 else fill_price,
+            "exit_price": fill_price if pnl != 0 else None,
+            "realized_pnl": round(pnl, 4) if pnl != 0 else None,
+            "fee": round(fee, 4),
+            "order_id": oid,
+            "status": "FILLED",
+        })
+
+        # 成交后立即同步 equity / positions
+        with self._lock:
+            self._sync_equity()
+            self._sync_positions()
 
         result: dict = {
             "main_order": main_order,
@@ -944,43 +1139,19 @@ class BinanceFuturesSimulatedClient:
             if o.get("type", "") in ("STOP_MARKET", "TAKE_PROFIT_MARKET", "STOP", "TAKE_PROFIT")
         ]
 
-    def get_funding_rate(self, symbol: str) -> dict:
-        """返回资金费率。
+    def get_market_data(self, symbol: str, window: int = 1) -> List[dict]:
+        """通用市场数据接口：从 market_db 查询最近 window 分钟的 enriched bars。
 
-        优先从共享数据库查询当前 bar 时间戳对应的历史资金费率（市场统一费率，
-        与账号无关）。数据库无记录时退回 bar 字段或默认值。
+        返回的每条 bar 包含全部辅助数据（funding_rate, open_interest,
+        long_short_ratio, taker_buy_sell_ratio, basis, liq_long_usd 等）。
+
+        策略可直接通过此接口获取所需的任何市场数据字段。
         """
         sym = symbol.upper()
-        with self._lock:
-            bar = self._current_bars.get(sym)
-            mark = float(bar.get("close", 0)) if bar else 0
-            timestamp = self._current_timestamp
-
-        rate = self._default_funding_rate
-
-        # 1. Try the shared OHLCV database (historical funding rates table)
-        if timestamp is not None:
-            try:
-                db_rate = self.db.get_funding_rate_at(sym, timestamp)
-                if db_rate is not None:
-                    rate = db_rate
-            except Exception:
-                pass  # DB may not have the table yet; fall through
-
-        # 2. Fallback: funding_rate field embedded in bar (rare, custom data)
-        if rate == self._default_funding_rate and bar:
-            embedded = bar.get("funding_rate") or bar.get("lastFundingRate")
-            if embedded:
-                rate = float(embedded)
-
-        return {
-            "symbol": sym,
-            "funding_rate": rate,
-            "mark_price": mark,
-            "index_price": mark,
-            "next_funding_time": 0,
-            "time": 0,
-        }
+        try:
+            return self.market_db.query_latest(sym, window=window)
+        except Exception:
+            return []
 
     # -------------------------------------------------------------------------
     # 回测统计

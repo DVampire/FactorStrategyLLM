@@ -115,13 +115,12 @@ def main():
 
     from fastapi.testclient import TestClient
     from src.api.binance.app import create_app
-    from src.api.binance.database import OHLCVDatabase
+    from src.api.binance.market.manager import MarketDatabaseManager
 
     workdir = Path(__file__).resolve().parents[1] / "workdir"
     data_dir = str(workdir / "binance_sim_data")
     os.makedirs(data_dir, exist_ok=True)
 
-    # 解析时间参数 (None = 离线模式)
     start_dt = (
         datetime.fromisoformat(args.start).replace(tzinfo=timezone.utc)
         if args.start else None
@@ -131,8 +130,8 @@ def main():
         if args.end else None
     )
 
-    # OHLCVDatabase: 有 start → 自动下载; 无 start → 纯离线
-    shared_db = OHLCVDatabase(
+    # MarketDatabaseManager: 有 start → 自动下载; 无 start → 纯离线
+    market_db = MarketDatabaseManager(
         db_path=os.path.join(data_dir, "shared.db"),
         symbols=args.symbols,
         start=start_dt,
@@ -140,7 +139,7 @@ def main():
     )
 
     ohlcv_window = args.window
-    
+
     app = create_app(
         symbols=args.symbols,
         data_dir=data_dir,
@@ -263,7 +262,7 @@ def main():
             else:
                 fail += 1
 
-            if run("get_funding_rate", "GET", "/api/funding_rate/BTCUSDT", expect_keys=["mark_price"]):
+            if run("get_market_data", "GET", "/api/market_data/BTCUSDT?window=1"):
                 ok += 1
             else:
                 fail += 1

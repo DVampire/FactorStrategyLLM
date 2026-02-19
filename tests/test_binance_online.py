@@ -190,7 +190,7 @@ def main():
         else:
             fail += 1
 
-        if run("get_funding_rate", "GET", "/api/funding_rate/BTCUSDT", expect_keys=["mark_price"]):
+        if run("get_market_data", "GET", "/api/market_data/BTCUSDT?window=1"):
             ok += 1
         else:
             fail += 1

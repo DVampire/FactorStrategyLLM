@@ -6,18 +6,24 @@ Thin wrapper around binance-connector UMFutures with WebSocket cache support.
 
 import os
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List, Optional, TYPE_CHECKING
 
-from src.api.binance.database import OHLCVDatabase
-from src.api.binance.models import (
+if TYPE_CHECKING:
+    from src.api.binance.market.manager import MarketDatabaseManager
+
+from src.api.binance.types import (
     FuturesOrderWithTPSLRequest,
     OrderSide,
     OrderType,
     PositionSide,
     TPSLMode,
 )
-from src.api.binance.websocket import FuturesWebSocketManager
 from src.logger import logger
+
+try:
+    from src.api.binance.websocket import FuturesWebSocketManager
+except ImportError:
+    FuturesWebSocketManager = None  # type: ignore[misc,assignment]
 
 try:
     from binance.um_futures import UMFutures
@@ -41,17 +47,15 @@ class BinanceFuturesOnlineClient:
         self,
         api_key: str = "",
         api_secret: str = "",
-        db: Optional[OHLCVDatabase] = None,
+        db: Optional["MarketDatabaseManager"] = None,
         interval: str = "1m",
     ):
         """
         Args:
             api_key: Binance API key (falls back to env BINANCE_API_KEY).
             api_secret: Binance API secret (falls back to env BINANCE_API_SECRET).
-            db: Shared OHLCVDatabase instance.  When provided, real-time funding
-                rates received via WebSocket are persisted to the DB, and
-                ``get_funding_rate()`` reads from the DB — the same path used by
-                the simulated client during backtesting.
+            db: MarketDatabaseManager 实例。提供后 funding rate / OI 会持久化到 DB，
+                get_funding_rate() 优先从 DB 读取。
             interval: K 线周期，传给 FuturesWebSocketManager 用于行情订阅。
                       默认 "1m"；支持 "15m"、"1h" 等。
         """
@@ -70,7 +74,7 @@ class BinanceFuturesOnlineClient:
                 "Install with: pip install binance-connector>=3.6"
             )
         self.client = UMFutures(key=api_key, secret=api_secret)
-        self._db: Optional[OHLCVDatabase] = db
+        self._db: Optional["MarketDatabaseManager"] = db
         self._interval: str = interval
         self._ws_manager: Optional[FuturesWebSocketManager] = None
 
@@ -428,75 +432,17 @@ class BinanceFuturesOnlineClient:
             in ("STOP_MARKET", "TAKE_PROFIT_MARKET", "STOP", "TAKE_PROFIT")
         ]
 
-    def get_funding_rate(self, symbol: str) -> dict:
-        """获取指定交易对的当前资金费率。
+    def get_market_data(self, symbol: str, window: int = 1) -> list:
+        """通用市场数据接口：从 market_db 查询最近 window 分钟的 enriched bars。
 
-        读取优先级（统一与模拟环境相同的逻辑）：
-          1. 共享 DB — 由 WebSocket 实时写入，最新一条即当前费率
-          2. WebSocket 内存缓存 — DB 不可用时的快速路径
-          3. REST API — 最终兜底，并将结果回写 DB
+        返回的每条 bar 包含全部辅助数据（funding_rate, open_interest,
+        long_short_ratio, taker_buy_sell_ratio, basis, liq_long_usd 等）。
         """
         sym = symbol.upper()
-        now_str = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-
-        # 1. DB (primary — same source as simulated client)
         if self._db is not None:
             try:
-                rate = self._db.get_funding_rate_at(sym, now_str)
-                if rate is not None:
-                    cached = self._ws_manager.get_cached_mark_price(sym) if self._ws_manager else None
-                    mark = float(cached.get("markPrice", 0)) if cached else 0.0
-                    logger.debug(f"[Futures] get_funding_rate({sym}) → DB")
-                    return {
-                        "symbol": sym,
-                        "funding_rate": rate,
-                        "mark_price": mark,
-                        "index_price": mark,
-                        "next_funding_time": 0,
-                        "time": 0,
-                    }
+                return self._db.query_latest(sym, window=window)
             except Exception as e:
-                logger.warning(f"[Futures] DB funding rate lookup failed: {e}")
+                logger.warning("[Futures] get_market_data failed: %s", e)
+        return []
 
-        # 2. WebSocket memory cache
-        if self._ws_manager:
-            cached = self._ws_manager.get_cached_mark_price(sym)
-            if cached:
-                logger.debug(f"[Futures] get_funding_rate({sym}) → WebSocket cache")
-                return {
-                    "symbol": cached.get("symbol", sym),
-                    "funding_rate": cached.get("lastFundingRate", 0.0),
-                    "mark_price": cached.get("markPrice", 0.0),
-                    "index_price": cached.get("indexPrice", 0.0),
-                    "next_funding_time": cached.get("nextFundingTime", 0),
-                    "time": cached.get("time", 0),
-                }
-
-        # 3. REST API fallback — also persist to DB for future reads
-        data = self.client.mark_price(symbol=sym)
-        funding_rate = float(data.get("lastFundingRate", 0.0))
-        next_ft_ms = data.get("nextFundingTime", 0)
-        if self._db is not None and next_ft_ms:
-            try:
-                ft_str = datetime.fromtimestamp(
-                    next_ft_ms / 1000, tz=timezone.utc
-                ).strftime("%Y-%m-%d %H:%M:%S")
-                self._db.upsert_funding_rates(
-                    sym,
-                    [{
-                        "funding_time": ft_str,
-                        "funding_rate": funding_rate,
-                        "mark_price": float(data.get("markPrice", 0.0)),
-                    }],
-                )
-            except Exception as e:
-                logger.warning(f"[Futures] Failed to persist REST funding rate: {e}")
-
-        return {
-            "symbol": data.get("symbol", sym),
-            "funding_rate": funding_rate,
-            "mark_price": float(data.get("markPrice", 0.0)),
-            "index_price": float(data.get("indexPrice", 0.0)),
-            "next_funding_time": next_ft_ms,
-            "time": data.get("time", 0),
-        }

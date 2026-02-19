@@ -1,0 +1,262 @@
+"""成交记录表 — 存储 + User Data Stream ORDER_TRADE_UPDATE 实时推送。"""
+
+import sqlite3
+from typing import List, Optional
+
+from src.logger import logger
+from src.api.binance.types import Database
+
+
+class ExecutedTradesDatabase(Database):
+    """成交记录存储 + WebSocket 实时采集。
+
+    WS 事件: ORDER_TRADE_UPDATE → o (订单成交回报)
+    仅持久化已成交（FILLED）或部分成交（PARTIALLY_FILLED）的订单。
+    """
+
+    WS_TYPE = "futures"
+
+    _COLS = [
+        "timestamp", "symbol", "side", "signal", "order_type",
+        "quantity", "price", "leverage", "notional",
+        "take_profit", "stop_loss",
+        "position_before", "position_after",
+        "entry_price", "exit_price", "realized_pnl", "pnl_pct", "fee",
+        "strategy_name", "order_id", "status", "note",
+    ]
+
+    def create_table(self, conn: sqlite3.Connection):
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS executed_trades (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp       TEXT    NOT NULL,
+                symbol          TEXT    NOT NULL,
+                side            TEXT    NOT NULL,
+                signal          TEXT    DEFAULT '',
+                order_type      TEXT    DEFAULT 'MARKET',
+                quantity        REAL    NOT NULL,
+                price           REAL    DEFAULT 0,
+                leverage        INTEGER DEFAULT 1,
+                notional        REAL    DEFAULT 0,
+                take_profit     REAL,
+                stop_loss       REAL,
+                position_before REAL    DEFAULT 0,
+                position_after  REAL    DEFAULT 0,
+                entry_price     REAL,
+                exit_price      REAL,
+                realized_pnl    REAL,
+                pnl_pct         REAL,
+                fee             REAL    DEFAULT 0,
+                strategy_name   TEXT    DEFAULT '',
+                order_id        INTEGER,
+                status          TEXT    DEFAULT '',
+                note            TEXT    DEFAULT ''
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_executed_trades_symbol_ts
+            ON executed_trades (symbol, timestamp DESC)
+        """)
+
+    def insert(self, record: dict) -> int:
+        """插入一条成交记录，返回自增 id。"""
+        return self._generic_insert("executed_trades", self._COLS, record)
+
+    def query(
+        self,
+        symbol: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        strategy_name: Optional[str] = None,
+        signal: Optional[str] = None,
+    ) -> List[dict]:
+        """查询成交记录。"""
+        clauses: List[str] = []
+        params: list = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol)
+        if start:
+            clauses.append("timestamp >= ?")
+            params.append(start)
+        if end:
+            clauses.append("timestamp <= ?")
+            params.append(end)
+        if strategy_name:
+            clauses.append("strategy_name = ?")
+            params.append(strategy_name)
+        if signal:
+            clauses.append("signal = ?")
+            params.append(signal)
+        where = self._build_where(clauses)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"""
+                SELECT id, {', '.join(self._COLS)}
+                FROM executed_trades
+                {where}
+                ORDER BY timestamp DESC
+                LIMIT ? OFFSET ?
+                """,
+                (*params, limit, offset),
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def count(
+        self,
+        symbol: Optional[str] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        strategy_name: Optional[str] = None,
+    ) -> int:
+        """返回满足条件的成交记录总数。"""
+        clauses: List[str] = []
+        params: list = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol)
+        if start:
+            clauses.append("timestamp >= ?")
+            params.append(start)
+        if end:
+            clauses.append("timestamp <= ?")
+            params.append(end)
+        if strategy_name:
+            clauses.append("strategy_name = ?")
+            params.append(strategy_name)
+        where = self._build_where(clauses)
+        with self._connect() as conn:
+            return conn.execute(
+                f"SELECT COUNT(*) FROM executed_trades {where}", params
+            ).fetchone()[0]
+
+    def get_stats(
+        self,
+        symbol: Optional[str] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        strategy_name: Optional[str] = None,
+    ) -> dict:
+        """汇总成交统计：胜率、盈亏、最大单笔盈亏等。"""
+        clauses: List[str] = []
+        params: list = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol)
+        if start:
+            clauses.append("timestamp >= ?")
+            params.append(start)
+        if end:
+            clauses.append("timestamp <= ?")
+            params.append(end)
+        if strategy_name:
+            clauses.append("strategy_name = ?")
+            params.append(strategy_name)
+        where = self._build_where(clauses)
+        and_or_where = "AND" if where else "WHERE"
+
+        with self._connect() as conn:
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM executed_trades {where}", params,
+            ).fetchone()[0]
+
+            buy_count = conn.execute(
+                f"SELECT COUNT(*) FROM executed_trades {where} {and_or_where} side = 'BUY'",
+                params,
+            ).fetchone()[0]
+
+            sell_count = conn.execute(
+                f"SELECT COUNT(*) FROM executed_trades {where} {and_or_where} side = 'SELL'",
+                params,
+            ).fetchone()[0]
+
+            close_count = conn.execute(
+                f"SELECT COUNT(*) FROM executed_trades {where} {and_or_where} signal = 'CLOSE'",
+                params,
+            ).fetchone()[0]
+
+            pnl_where = f"{where} {and_or_where} realized_pnl IS NOT NULL"
+
+            total_pnl = conn.execute(
+                f"SELECT COALESCE(SUM(realized_pnl), 0) FROM executed_trades {pnl_where}",
+                params,
+            ).fetchone()[0]
+
+            win_count = conn.execute(
+                f"SELECT COUNT(*) FROM executed_trades {pnl_where} AND realized_pnl > 0",
+                params,
+            ).fetchone()[0]
+
+            loss_count = conn.execute(
+                f"SELECT COUNT(*) FROM executed_trades {pnl_where} AND realized_pnl < 0",
+                params,
+            ).fetchone()[0]
+
+            pnl_trades = win_count + loss_count
+            win_rate = (win_count / pnl_trades * 100) if pnl_trades > 0 else 0.0
+            avg_pnl = (total_pnl / pnl_trades) if pnl_trades > 0 else 0.0
+
+            max_win = conn.execute(
+                f"SELECT COALESCE(MAX(realized_pnl), 0) FROM executed_trades {pnl_where}",
+                params,
+            ).fetchone()[0]
+
+            max_loss = conn.execute(
+                f"SELECT COALESCE(MIN(realized_pnl), 0) FROM executed_trades {pnl_where}",
+                params,
+            ).fetchone()[0]
+
+            total_fee = conn.execute(
+                f"SELECT COALESCE(SUM(fee), 0) FROM executed_trades {where}",
+                params,
+            ).fetchone()[0]
+
+        return {
+            "total_trades": total,
+            "buy_count": buy_count,
+            "sell_count": sell_count,
+            "close_count": close_count,
+            "total_pnl": round(total_pnl, 4),
+            "win_count": win_count,
+            "loss_count": loss_count,
+            "win_rate": round(win_rate, 2),
+            "avg_pnl": round(avg_pnl, 4),
+            "max_win": round(max_win, 4),
+            "max_loss": round(max_loss, 4),
+            "total_fee": round(total_fee, 4),
+            "net_pnl": round(total_pnl - total_fee, 4),
+        }
+
+    # ------------------------------------------------------------------
+    # 采集器接口 — ORDER_TRADE_UPDATE
+    # ------------------------------------------------------------------
+
+    def handle_ws(self, data: dict):
+        """处理 ORDER_TRADE_UPDATE 事件，提取成交回报写入 DB。"""
+        if data.get("e") != "ORDER_TRADE_UPDATE":
+            return
+        o = data.get("o", {})
+        status = o.get("X", "")
+        if status not in ("FILLED", "PARTIALLY_FILLED"):
+            return
+
+        sym = o.get("s", "")
+        record = {
+            "timestamp": self._ts_ms_to_str(int(o.get("T", data.get("E", 0)))),
+            "symbol": sym,
+            "side": o.get("S", ""),
+            "order_type": o.get("o", ""),
+            "quantity": float(o.get("q", 0)),
+            "price": float(o.get("ap", 0)) or float(o.get("p", 0)),
+            "fee": float(o.get("n", 0)),
+            "realized_pnl": float(o.get("rp", 0)),
+            "order_id": int(o.get("i", 0)),
+            "status": status,
+        }
+        self.insert(record)
+        logger.info("[WS-Trade] %s %s %s qty=%.4f price=%.2f pnl=%.4f",
+                     sym, record["side"], status,
+                     record["quantity"], record["price"], record["realized_pnl"])

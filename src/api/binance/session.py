@@ -1,9 +1,8 @@
 """
 Binance API - Session manager
 
-Manages per-session trading clients and databases.
-Market data (OHLCV) is shared; trading state is isolated per session.
-Each Langflow flow session gets its own trading client + DB.
+管理交易会话：市场数据（MarketDatabaseManager）共享，
+用户数据（UserDatabaseManager）按 session 隔离。
 """
 
 import json
@@ -12,10 +11,12 @@ import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Literal, Optional, Union
+from typing import Dict, List, Literal, Optional, Union, TYPE_CHECKING
 
-from src.api.binance.database import OHLCVDatabase
-from src.api.binance.session_database import SessionDatabase
+if TYPE_CHECKING:
+    from src.api.binance.market.manager import MarketDatabaseManager
+
+from src.api.binance.user.manager import UserDatabaseManager
 
 logger = logging.getLogger(__name__)
 
@@ -27,19 +28,23 @@ class TradingSession:
     session_id: str
     mode: Literal["online", "sim"]
     client: object  # BinanceFuturesOnlineClient | BinanceFuturesSimulatedClient
-    session_db: SessionDatabase
+    user_db: UserDatabaseManager
     symbols: List[str] = field(default_factory=list)
 
 
-class SessionManager:
-    """Central registry for trading sessions.
+# 向后兼容别名
+SessionDatabase = UserDatabaseManager
 
-    Provides registration, lookup, removal, and persistence of session configs.
+
+class SessionManager:
+    """交易会话注册中心。
+
+    管理 session 的注册、查找、移除和持久化。
     """
 
     def __init__(
         self,
-        shared_db: OHLCVDatabase,
+        shared_db: "MarketDatabaseManager",
         data_dir: str,
         symbols: Optional[List[str]] = None,
     ):
@@ -49,10 +54,7 @@ class SessionManager:
         self._sessions: Dict[str, TradingSession] = {}
         self._lock = threading.Lock()
 
-        # Ensure data directory exists
         Path(data_dir).mkdir(parents=True, exist_ok=True)
-
-        # Restore persisted sessions on startup
         self._restore_sessions()
 
     # ------------------------------------------------------------------
@@ -66,7 +68,7 @@ class SessionManager:
         api_secret: str,
         symbols: Optional[List[str]] = None,
     ) -> TradingSession:
-        """Register an online (live trading) session."""
+        """注册实盘交易 session。"""
         from src.api.binance.online_client import BinanceFuturesOnlineClient
 
         with self._lock:
@@ -76,14 +78,14 @@ class SessionManager:
             client = BinanceFuturesOnlineClient(
                 api_key=api_key, api_secret=api_secret,
             )
-            session_db = SessionDatabase(self._session_db_path(session_id))
+            user_db = UserDatabaseManager(self._session_db_path(session_id))
             syms = symbols or self._symbols
 
             session = TradingSession(
                 session_id=session_id,
                 mode="online",
                 client=client,
-                session_db=session_db,
+                user_db=user_db,
                 symbols=syms,
             )
             self._sessions[session_id] = session
@@ -97,7 +99,7 @@ class SessionManager:
         initial_balance: float = 10000.0,
         symbols: Optional[List[str]] = None,
     ) -> TradingSession:
-        """Register a simulated (paper trading) session."""
+        """注册模拟交易 session。"""
         from src.api.binance.simulated_client import BinanceFuturesSimulatedClient
 
         with self._lock:
@@ -105,18 +107,19 @@ class SessionManager:
                 raise ValueError(f"Session '{session_id}' already registered")
 
             syms = symbols or self._symbols
+            user_db = UserDatabaseManager(self._session_db_path(session_id))
             client = BinanceFuturesSimulatedClient(
-                db=self._shared_db,
+                market_db=self._shared_db,
                 initial_balance_usdt=initial_balance,
                 symbols=syms,
+                user_db=user_db,
             )
-            session_db = SessionDatabase(self._session_db_path(session_id))
 
             session = TradingSession(
                 session_id=session_id,
                 mode="sim",
                 client=client,
-                session_db=session_db,
+                user_db=user_db,
                 symbols=syms,
             )
             self._sessions[session_id] = session
@@ -139,7 +142,6 @@ class SessionManager:
             session = self._sessions.pop(session_id, None)
         if session is None:
             return False
-        # Stop WebSocket for online sessions
         if session.mode == "online" and hasattr(session.client, "stop_websocket"):
             try:
                 session.client.stop_websocket()
@@ -157,7 +159,7 @@ class SessionManager:
             ]
 
     @property
-    def shared_db(self) -> OHLCVDatabase:
+    def shared_db(self) -> "MarketDatabaseManager":
         return self._shared_db
 
     # ------------------------------------------------------------------
@@ -201,6 +203,5 @@ class SessionManager:
                     balance = cfg.get("initial_balance", 10000.0)
                     self.register_sim(sid, initial_balance=balance, symbols=syms)
                     logger.info("[SessionManager] Restored sim session from config: %s", sid)
-                # Online sessions are NOT auto-restored (secrets not stored)
             except Exception as e:
                 logger.warning("[SessionManager] Failed to restore %s: %s", cfg_file, e)

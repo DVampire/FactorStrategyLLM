@@ -1,0 +1,111 @@
+"""LLM 路由决策表。"""
+
+import sqlite3
+from datetime import datetime, timezone
+from typing import List, Optional
+
+from src.api.binance.types import Database
+
+
+class StrategyDecisionsDatabase(Database):
+    """策略决策存储：记录每次 LLM 路由选择的策略、信号、评分等。"""
+
+    _COLS = [
+        "timestamp", "symbol", "selected_strategy",
+        "signal", "price", "current_pos", "equity", "atr",
+        "leverage", "quantity", "notional", "take_profit", "stop_loss",
+        "score", "hold_bars", "cooldown", "consecutive_losses",
+        "status", "note", "reasoning",
+        "agent_active_strategy", "agent_reasoning",
+        "agent_hold_bars_remaining", "agent_period_pnl_pct",
+        "agent_period_trades", "agent_pending_switch",
+    ]
+
+    def create_table(self, conn: sqlite3.Connection):
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS strategy_decisions (
+                id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp             TEXT    NOT NULL,
+                symbol                TEXT    DEFAULT '',
+                selected_strategy     TEXT    NOT NULL DEFAULT '',
+                signal                TEXT    DEFAULT '',
+                price                 REAL    DEFAULT 0,
+                current_pos           REAL    DEFAULT 0,
+                equity                REAL    DEFAULT 0,
+                atr                   REAL    DEFAULT 0,
+                leverage              INTEGER DEFAULT 1,
+                quantity              REAL    DEFAULT 0,
+                notional              REAL    DEFAULT 0,
+                take_profit           REAL,
+                stop_loss             REAL,
+                score                 REAL    DEFAULT 0,
+                hold_bars             INTEGER DEFAULT 0,
+                cooldown              INTEGER DEFAULT 0,
+                consecutive_losses    INTEGER DEFAULT 0,
+                status                TEXT    DEFAULT '',
+                note                  TEXT    DEFAULT '',
+                reasoning             TEXT    DEFAULT '',
+                agent_active_strategy TEXT    DEFAULT '',
+                agent_reasoning       TEXT    DEFAULT '',
+                agent_hold_bars_remaining INTEGER DEFAULT 0,
+                agent_period_pnl_pct  REAL    DEFAULT 0,
+                agent_period_trades   INTEGER DEFAULT 0,
+                agent_pending_switch  INTEGER DEFAULT 0
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_strategy_decisions_ts
+            ON strategy_decisions (timestamp DESC)
+        """)
+
+    def insert(self, record: dict) -> int:
+        """插入一条策略决策记录，返回自增 id。"""
+        r = dict(record)
+        if "timestamp" not in r:
+            r["timestamp"] = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        return self._generic_insert("strategy_decisions", self._COLS, r)
+
+    def query(
+        self,
+        symbol: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+    ) -> List[dict]:
+        """查询 LLM 路由决策记录。"""
+        clauses: List[str] = []
+        params: list = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol)
+        if start:
+            clauses.append("timestamp >= ?")
+            params.append(start)
+        if end:
+            clauses.append("timestamp <= ?")
+            params.append(end)
+        where = self._build_where(clauses)
+        params += [limit, offset]
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"SELECT * FROM strategy_decisions {where} "
+                f"ORDER BY timestamp DESC LIMIT ? OFFSET ?",
+                params,
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def cleanup(self, keep_count: int = 5000):
+        """清理旧的策略决策记录，只保留最近 keep_count 条。"""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                DELETE FROM strategy_decisions
+                WHERE id NOT IN (
+                    SELECT id FROM strategy_decisions ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (keep_count,),
+            )
+            conn.commit()
