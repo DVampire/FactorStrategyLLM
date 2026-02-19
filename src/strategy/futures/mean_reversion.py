@@ -50,7 +50,7 @@ class MeanReversionStrategy(Strategy):
         description="策略描述",
     )
     factor_names: List[str] = Field(
-        default=["rsi", "bb", "atr", "adx", "vwap", "zscore_price", "er"],
+        default=["rsi", "bb", "atr", "adx", "vwap", "zscore_price", "er", "chop", "hurst"],
         description="使用的因子",
     )
 
@@ -109,8 +109,8 @@ class MeanReversionStrategy(Strategy):
     # ── 布林带参数 ────────────────────────────────────────────
     bb_period: int = Field(default=20, description="布林带周期")
     bb_touch_buffer: float = Field(
-        default=0.002,
-        description="BB 触碰缓冲区 0.2% — 区分穿越 1.2 分 vs 接近 0.8 分",
+        default=0.004,
+        description="BB 触碰缓冲区 0.4% — 区分穿越 1.2 分 vs 接近 0.8 分（放松以恢复交易）。",
     )
 
     # ── Z-Score 参数 ──────────────────────────────────────────
@@ -155,14 +155,24 @@ class MeanReversionStrategy(Strategy):
         default=3,
         description="最小持仓 3 bar — 防止噪声触发过早平仓",
     )
-    max_hold_bars: int = Field(default=60, description="最大持仓 60 bar（强制平仓）")
+    max_hold_bars: int = Field(default=360, description="最大持仓 360 bar（强制平仓，匹配远 TP）")
     cooldown_bars: int = Field(default=30, description="亏损冷却 30 bar")
     win_cooldown_bars: int = Field(
-        default=10,
-        description="盈利冷却 10 bar — 避免均值附近反复震荡时频繁进出",
+        default=45,
+        description="盈利冷却 45 bar — 显著降低均值附近来回刷单（手续费磨损）。",
     )
     max_consecutive_losses: int = Field(default=3, description="最多连续亏损 3 次")
     loss_pause_timeout: int = Field(default=300, description="连续亏损暂停超时 300 bar")
+
+    # ── 入场硬条件（减少“凑分”与均值附近刷单）───────────────────
+    require_bb_outer_touch: bool = Field(
+        default=True,
+        description="是否要求触碰/接近 BB 外轨才允许入场（推荐 True）。",
+    )
+    require_extreme_confirm: bool = Field(
+        default=True,
+        description="是否要求 RSI 或 Zscore 极值确认才允许入场（推荐 True）。",
+    )
 
     # ── 反向处理（从 adaptive 迁移）───────────────────────────
     flip_mode: str = Field(
@@ -186,10 +196,42 @@ class MeanReversionStrategy(Strategy):
         description="ER 上限：ER 高于该值视为偏趋势，不做均值回归入场。",
     )
 
-    # ── 入场锁定 TP（把“策略层动态TP”硬化为交易所条件单）──────────
-    lock_tp_on_entry: bool = Field(
+    # ── Mean reversion regime gate (new factors) ─────────────────────
+    chop_period: int = Field(default=14, description="CHOP 周期")
+    chop_min_entry: float = Field(
+        default=55.0,
+        description="CHOP 入场阈值：CHOP 越高越震荡；低于该值视为偏趋势，不做均值回归。",
+    )
+    hurst_window: int = Field(default=120, description="Hurst 估计窗口（bars）")
+    hurst_max_entry: float = Field(
+        default=0.48,
+        description="Hurst 上限：H 越低越偏均值回归；高于该值视为偏趋势，不做均值回归。",
+    )
+
+    # ── ROI TP/SL（完全对齐 adaptive_trend_fusion）───────────────
+    use_roi_tpsl: bool = Field(
         default=True,
-        description="是否在入场时锁定 TP 目标并下发 take_profit 条件单。",
+        description="是否使用 ROI 模式的 TP/SL（tp_sl_mode='ROI'）。",
+    )
+    tp_roi_pct: float = Field(default=20.0, description="止盈 ROI（百分比点，例如 20=20% ROI）。")
+    sl_roi_pct: float = Field(default=7.5, description="止损 ROI（百分比点，例如 7.5=7.5% ROI）。")
+
+    # ── 降低交易频率/手续费磨损（新增门控）───────────────────────
+    fee_guard_enabled: bool = Field(
+        default=True,
+        description="手续费盈利性门控：TP 距离必须覆盖往返手续费×安全倍数，否则不入场。",
+    )
+    fee_safety_mult: float = Field(
+        default=3.0,
+        description="手续费安全倍数（越大越保守，交易频率越低）。",
+    )
+    min_tp_atr_mult: float = Field(
+        default=0.8,
+        description="最小 TP 距离（ATR 倍数）。TP 距离 < ATR×该值时不入场。",
+    )
+    bb_width_min: float = Field(
+        default=0.003,
+        description="BB 带宽下限：带宽过窄意味着波动太小，容易频繁进出且吃不到利润。",
     )
 
     def __init__(self, **kwargs):
@@ -205,6 +247,7 @@ class MeanReversionStrategy(Strategy):
         self._best_price: Optional[float] = None
         self._last_entry_score: float = 0.0   # 记录入场评分用于仓位缩放
         self._reverse_cooldown_remaining: int = 0
+        self._last_diag: Dict[str, Any] = {}
 
     # ==================================================================
     # 风控状态更新
@@ -246,17 +289,18 @@ class MeanReversionStrategy(Strategy):
     # TP 目标计算
     # ==================================================================
 
-    def _calc_tp_target(self, bb_middle: float, vwap: float) -> float:
-        """计算止盈目标 = BB中轨×权重 + VWAP×(1-权重)。"""
-        if vwap > 0 and bb_middle > 0:
-            return bb_middle * self.tp_bb_weight + vwap * (1 - self.tp_bb_weight)
-        return bb_middle
+    # NOTE: 均值目标 TP（BB中轨/VWAP）逻辑已移除，TP/SL 统一使用 ROI 模式（对齐 adaptive_trend_fusion）。
 
     # ==================================================================
     # 信号生成
     # ==================================================================
 
-    def _generate_signal(self, df: pd.DataFrame, current_pos: float) -> float:
+    def _generate_signal(
+        self,
+        df: pd.DataFrame,
+        current_pos: float,
+        expected_leverage: Optional[int] = None,
+    ) -> float:
         """均值回归多因子梯度评分信号。
 
         - Z-Score(50) 替代 Z-Score(20) — 消除与 BB(20) 的共线性
@@ -268,11 +312,21 @@ class MeanReversionStrategy(Strategy):
         # ── 反向平仓后的等待期（close_then_wait）──────────────────
         if curr_side == 0 and self._reverse_cooldown_remaining > 0:
             self._reverse_cooldown_remaining -= 1
+            self._last_diag = {
+                "entry_gate_pass": False,
+                "reason": "reverse_cooldown",
+                "reverse_cooldown_remaining": self._reverse_cooldown_remaining,
+            }
             return 0.0
 
         # ── 冷却/暂停检查 ────────────────────────────────────
         if self._cooldown_remaining > 0:
             self._cooldown_remaining -= 1
+            self._last_diag = {
+                "entry_gate_pass": False,
+                "reason": "cooldown",
+                "cooldown_remaining": self._cooldown_remaining,
+            }
             return 0.0
 
         if self._consecutive_losses >= self.max_consecutive_losses:
@@ -281,6 +335,13 @@ class MeanReversionStrategy(Strategy):
                 self._consecutive_losses = 0
                 self._loss_pause_bars = 0
             else:
+                self._last_diag = {
+                    "entry_gate_pass": False,
+                    "reason": "loss_pause",
+                    "consecutive_losses": self._consecutive_losses,
+                    "loss_pause_bars": self._loss_pause_bars,
+                    "loss_pause_timeout": self.loss_pause_timeout,
+                }
                 return 0.0
 
         # ── 读取因子值 ───────────────────────────────────────
@@ -295,6 +356,12 @@ class MeanReversionStrategy(Strategy):
         vwap = safe_float(df[f"vwap_{self.vwap_period}"].iloc[-1])
 
         if price <= 0 or bb_middle <= 0:
+            self._last_diag = {
+                "entry_gate_pass": False,
+                "reason": "invalid_price_or_bb_middle",
+                "price": price,
+                "bb_middle": bb_middle,
+            }
             return 0.0
 
         # ── 持仓管理 ─────────────────────────────────────────
@@ -305,17 +372,9 @@ class MeanReversionStrategy(Strategy):
                 self._hold_bars = 1
                 self._last_side = curr_side
 
-            # 退出优先级: TP → DI 不利 → ADX 强退 → 最大持仓
+            # 退出优先级: DI 不利 → ADX 强退 → 最大持仓
 
-            # (1) TP 检查 — 已到目标价应先止盈
-            tp_target = self._calc_tp_target(bb_middle, vwap)
-            if tp_target > 0 and self._hold_bars >= self.min_hold_bars:
-                if curr_side == 1 and price >= tp_target * (1 - self.tp_buffer_pct):
-                    return float(-curr_side)
-                if curr_side == -1 and price <= tp_target * (1 + self.tp_buffer_pct):
-                    return float(-curr_side)
-
-            # (2) DI 方向不利监控 — 比 ADX 更灵敏的早期退出
+            # (1) DI 方向不利监控 — 比 ADX 更灵敏的早期退出
             #     DI 变化先于 ADX（ADX = smoothed(DX) 是滞后指标）
             plus_di = safe_float(df[f"plus_di_{self.adx_period}"].iloc[-1])
             minus_di = safe_float(df[f"minus_di_{self.adx_period}"].iloc[-1])
@@ -325,30 +384,145 @@ class MeanReversionStrategy(Strategy):
                 if curr_side == -1 and (plus_di - minus_di) > self.di_adverse_gap:
                     return float(-curr_side)  # 持空仓但买方力量显著领先 → 退出
 
-            # (3) ADX 趋势突然增强 → 平仓
+            # (2) ADX 趋势突然增强 → 平仓
             if adx > self.adx_force_exit:
                 return float(-curr_side)
 
-            # (4) 达到最大持仓时间 → 平仓
-            if self._hold_bars >= self.max_hold_bars:
+            # (3) 达到最大持仓时间 → 平仓
+            hold_limit = self.max_hold_bars
+            if self._hold_bars >= hold_limit:
                 return float(-curr_side)
 
             return 0.0
 
-        # ── 市场状态过滤: 仅在震荡市交易 ─────────────────────
-        if adx > self.adx_max_threshold:
-            return 0.0
+        # ── Regime 门控做减法：CHOP + Hurst 作为硬门控；ADX/ER 软化为“降分” ─────
+        soft_gate_penalty = 0.0
+        soft_gate_info: Dict[str, Any] = {}
 
-        # ── ER 过滤：趋势度过高时不做均值回归 ───────────────────
+        if adx > self.adx_max_threshold:
+            soft_gate_penalty += 0.5
+            soft_gate_info["adx"] = {
+                "adx": adx,
+                "adx_max_threshold": self.adx_max_threshold,
+                "penalty": 0.5,
+            }
+
+        # ── ER（软化） ───────────────────────────────────────────
         er_col = f"er_{self.er_period}"
         if er_col in df.columns:
             er_val = safe_float(df[er_col].iloc[-1], np.nan)
             if (not np.isnan(er_val)) and er_val > self.er_max_entry:
-                return 0.0
+                soft_gate_penalty += 0.4
+                soft_gate_info["er"] = {
+                    "er": er_val,
+                    "er_max_entry": self.er_max_entry,
+                    "er_period": self.er_period,
+                    "penalty": 0.4,
+                }
+
+        # ── CHOP/Hurst regime gate（放松为 OR：任一满足即可）──────────────
+        chop_val = np.nan
+        hurst_val = np.nan
+        chop_col = f"chop_{self.chop_period}"
+        if chop_col in df.columns:
+            chop_val = safe_float(df[chop_col].iloc[-1], np.nan)
+        hurst_col = f"hurst_{self.hurst_window}"
+        if hurst_col in df.columns:
+            hurst_val = safe_float(df[hurst_col].iloc[-1], np.nan)
+
+        chop_ok = True if np.isnan(chop_val) else (chop_val >= self.chop_min_entry)
+        hurst_ok = True if np.isnan(hurst_val) else (hurst_val <= self.hurst_max_entry)
+
+        # If both indicators are present and both fail, block entries.
+        if (not chop_ok) and (not hurst_ok):
+            self._last_diag = {
+                "entry_gate_pass": False,
+                "reason": "regime_blocked",
+                "chop": chop_val,
+                "chop_min_entry": self.chop_min_entry,
+                "chop_period": self.chop_period,
+                "hurst": hurst_val,
+                "hurst_max_entry": self.hurst_max_entry,
+                "hurst_window": self.hurst_window,
+                "chop_ok": chop_ok,
+                "hurst_ok": hurst_ok,
+            }
+            return 0.0
 
         # ── BB Width 过滤 — 波动过大不适合均值回归 ────────────
         bb_width = (bb_upper - bb_lower) / bb_middle if bb_middle > 0 else 0.0
+        if self.bb_width_min > 0 and bb_width < self.bb_width_min:
+            self._last_diag = {
+                "entry_gate_pass": False,
+                "reason": "bb_width_too_low",
+                "bb_width": bb_width,
+                "bb_width_min": self.bb_width_min,
+            }
+            return 0.0
         if bb_width > self.bb_width_max:
+            self._last_diag = {
+                "entry_gate_pass": False,
+                "reason": "bb_width_too_high",
+                "bb_width": bb_width,
+                "bb_width_max": self.bb_width_max,
+            }
+            return 0.0
+
+        # ── 入场硬条件：外轨触碰 + 极值确认（balanced）────────────
+        touch_long = (bb_lower > 0) and (price <= bb_lower * (1 + self.bb_touch_buffer))
+        touch_short = (bb_upper > 0) and (price >= bb_upper * (1 - self.bb_touch_buffer))
+
+        extreme_long = (rsi <= self.rsi_oversold) or (zscore <= -self.zscore_threshold)
+        extreme_short = (rsi >= self.rsi_overbought) or (zscore >= self.zscore_threshold)
+
+        allowed_long = (touch_long if self.require_bb_outer_touch else True) and (extreme_long if self.require_extreme_confirm else True)
+        allowed_short = (touch_short if self.require_bb_outer_touch else True) and (extreme_short if self.require_extreme_confirm else True)
+
+        if (not allowed_long) and (not allowed_short):
+            if self.require_bb_outer_touch and (not touch_long) and (not touch_short):
+                self._last_diag = {
+                    "entry_gate_pass": False,
+                    "reason": "no_bb_outer_touch",
+                    "price": price,
+                    "bb_upper": bb_upper,
+                    "bb_lower": bb_lower,
+                    "bb_touch_buffer": self.bb_touch_buffer,
+                    "touch_long": touch_long,
+                    "touch_short": touch_short,
+                }
+                return 0.0
+            if self.require_bb_outer_touch and self.require_extreme_confirm and touch_long and (not extreme_long) and (not touch_short):
+                self._last_diag = {
+                    "entry_gate_pass": False,
+                    "reason": "no_extreme_confirm_long",
+                    "rsi": rsi,
+                    "rsi_oversold": self.rsi_oversold,
+                    "zscore": zscore,
+                    "zscore_threshold": self.zscore_threshold,
+                    "touch_long": touch_long,
+                }
+                return 0.0
+            if self.require_bb_outer_touch and self.require_extreme_confirm and touch_short and (not extreme_short) and (not touch_long):
+                self._last_diag = {
+                    "entry_gate_pass": False,
+                    "reason": "no_extreme_confirm_short",
+                    "rsi": rsi,
+                    "rsi_overbought": self.rsi_overbought,
+                    "zscore": zscore,
+                    "zscore_threshold": self.zscore_threshold,
+                    "touch_short": touch_short,
+                }
+                return 0.0
+            self._last_diag = {
+                "entry_gate_pass": False,
+                "reason": "hard_conditions_block_all",
+                "touch_long": touch_long,
+                "touch_short": touch_short,
+                "extreme_long": extreme_long,
+                "extreme_short": extreme_short,
+                "require_bb_outer_touch": self.require_bb_outer_touch,
+                "require_extreme_confirm": self.require_extreme_confirm,
+            }
             return 0.0
 
         # ── 多因子梯度评分 ───────────────────────────────────
@@ -413,30 +587,176 @@ class MeanReversionStrategy(Strategy):
                 bull_score += 0.3
                 bear_score += 0.3
 
+        bull_score_raw = bull_score
+        bear_score_raw = bear_score
+        if soft_gate_penalty > 0:
+            bull_score = max(0.0, bull_score - soft_gate_penalty)
+            bear_score = max(0.0, bear_score - soft_gate_penalty)
+
         # ── 决策 ─────────────────────────────────────────────
+        fee_round_trip_est = 2.0 * self.fee_rate * price
+
+        def _entry_profitability_gate(direction: int) -> bool:
+            """Gate entries to reduce overtrading/fees."""
+            if price <= 0:
+                self._last_diag = {
+                    "entry_gate_pass": False,
+                    "reason": "invalid_price",
+                    "price": price,
+                }
+                return False
+
+            # Use ROI TP to estimate expected TP distance in price terms.
+            lev_assumed = max(1, int(expected_leverage) if expected_leverage else int(self.min_leverage))
+            tp_distance = price * (float(self.tp_roi_pct) / 100.0) / lev_assumed if self.use_roi_tpsl else 0.0
+            if tp_distance <= 0:
+                self._last_diag = {
+                    "entry_gate_pass": False,
+                    "reason": "invalid_tp_distance",
+                    "tp_roi_pct": self.tp_roi_pct,
+                    "lev_assumed": lev_assumed,
+                    "soft_gate_penalty": soft_gate_penalty,
+                    "soft_gate_info": soft_gate_info,
+                }
+                return False
+
+            if atr > 0 and self.min_tp_atr_mult > 0 and tp_distance < atr * self.min_tp_atr_mult:
+                self._last_diag = {
+                    "entry_gate_pass": False, "reason": "tp_too_close_vs_atr",
+                    "tp_distance": tp_distance, "atr": atr, "min_tp_atr_mult": self.min_tp_atr_mult,
+                    "soft_gate_penalty": soft_gate_penalty,
+                    "soft_gate_info": soft_gate_info,
+                }
+                return False
+            if self.fee_guard_enabled and self.fee_safety_mult > 0:
+                if tp_distance < fee_round_trip_est * self.fee_safety_mult:
+                    self._last_diag = {
+                        "entry_gate_pass": False, "reason": "tp_too_close_vs_fee",
+                        "tp_distance": tp_distance,
+                        "fee_round_trip_est": fee_round_trip_est,
+                        "fee_safety_mult": self.fee_safety_mult,
+                        "lev_assumed": lev_assumed,
+                        "tp_roi_pct": self.tp_roi_pct,
+                        "soft_gate_penalty": soft_gate_penalty,
+                        "soft_gate_info": soft_gate_info,
+                    }
+                    return False
+            self._last_diag = {
+                "entry_gate_pass": True,
+                "tp_distance": tp_distance,
+                "fee_round_trip_est": fee_round_trip_est,
+                "bb_width": bb_width,
+                "lev_assumed": lev_assumed,
+                "tp_roi_pct": self.tp_roi_pct,
+                "soft_gate_penalty": soft_gate_penalty,
+                "soft_gate_info": soft_gate_info,
+                "bull_score_raw": bull_score_raw,
+                "bear_score_raw": bear_score_raw,
+                "bull_score_adj": bull_score,
+                "bear_score_adj": bear_score,
+            }
+            return True
+
         if bull_score >= self.min_entry_score and bear_score >= self.min_entry_score:
             if bull_score >= bear_score:
+                if not allowed_long:
+                    self._last_diag = {
+                        "entry_gate_pass": False,
+                        "reason": "direction_not_allowed_long",
+                        "bull_score": bull_score,
+                        "bear_score": bear_score,
+                        "allowed_long": allowed_long,
+                        "allowed_short": allowed_short,
+                        "touch_long": touch_long,
+                        "touch_short": touch_short,
+                        "extreme_long": extreme_long,
+                        "extreme_short": extreme_short,
+                    }
+                    return 0.0
+                if not _entry_profitability_gate(1):
+                    return 0.0
                 self._last_entry_score = bull_score
                 self._hold_bars = 0
                 self._last_side = 1
                 return 1.0
             else:
+                if not allowed_short:
+                    self._last_diag = {
+                        "entry_gate_pass": False,
+                        "reason": "direction_not_allowed_short",
+                        "bull_score": bull_score,
+                        "bear_score": bear_score,
+                        "allowed_long": allowed_long,
+                        "allowed_short": allowed_short,
+                        "touch_long": touch_long,
+                        "touch_short": touch_short,
+                        "extreme_long": extreme_long,
+                        "extreme_short": extreme_short,
+                    }
+                    return 0.0
+                if not _entry_profitability_gate(-1):
+                    return 0.0
                 self._last_entry_score = bear_score
                 self._hold_bars = 0
                 self._last_side = -1
                 return -1.0
 
         if bull_score >= self.min_entry_score:
+            if not allowed_long:
+                self._last_diag = {
+                    "entry_gate_pass": False,
+                    "reason": "direction_not_allowed_long",
+                    "bull_score": bull_score,
+                    "bear_score": bear_score,
+                    "allowed_long": allowed_long,
+                    "allowed_short": allowed_short,
+                    "touch_long": touch_long,
+                    "touch_short": touch_short,
+                    "extreme_long": extreme_long,
+                    "extreme_short": extreme_short,
+                }
+                return 0.0
+            if not _entry_profitability_gate(1):
+                return 0.0
             self._last_entry_score = bull_score   # 记录评分
             self._hold_bars = 0
             self._last_side = 1
             return 1.0
         if bear_score >= self.min_entry_score:
+            if not allowed_short:
+                self._last_diag = {
+                    "entry_gate_pass": False,
+                    "reason": "direction_not_allowed_short",
+                    "bull_score": bull_score,
+                    "bear_score": bear_score,
+                    "allowed_long": allowed_long,
+                    "allowed_short": allowed_short,
+                    "touch_long": touch_long,
+                    "touch_short": touch_short,
+                    "extreme_long": extreme_long,
+                    "extreme_short": extreme_short,
+                }
+                return 0.0
+            if not _entry_profitability_gate(-1):
+                return 0.0
             self._last_entry_score = bear_score   # 记录评分
             self._hold_bars = 0
             self._last_side = -1
             return -1.0
 
+        # no entry
+        self._last_diag = {
+            "entry_gate_pass": False,
+            "reason": "score_below_threshold",
+            "bull_score_raw": bull_score_raw,
+            "bear_score_raw": bear_score_raw,
+            "bull_score_adj": bull_score,
+            "bear_score_adj": bear_score,
+            "soft_gate_penalty": soft_gate_penalty,
+            "soft_gate_info": soft_gate_info,
+            "bb_width": bb_width,
+            "fee_round_trip_est": fee_round_trip_est,
+        }
         return 0.0
 
     # ==================================================================
@@ -481,6 +801,8 @@ class MeanReversionStrategy(Strategy):
         await factor_manager("adx", df)
         await factor_manager("vwap", df)
         await factor_manager("er", df, periods=[self.er_period])
+        await factor_manager("chop", df, periods=[self.chop_period])
+        await factor_manager("hurst", df, windows=[self.hurst_window])
 
         # Z-Score 使用自定义周期（50），factor_manager 默认只算 20
         #     如果目标列不存在则 inline 计算，兼容任意 zscore_period
@@ -503,7 +825,25 @@ class MeanReversionStrategy(Strategy):
         self._update_risk_state(current_pos, price)
 
         # 2. 生成信号（内部会设置 _last_entry_score）
-        signal = self._generate_signal(df, current_pos)
+        #    entry profitability gate 需要一个与实际 sizing 接近的 leverage 估计
+        expected_leverage: Optional[int] = None
+        if equity > 0 and price > 0 and atr > 0:
+            expected_leverage = int(
+                calc_position_size(
+                    equity=equity,
+                    price=price,
+                    atr=atr,
+                    risk_pct=self.risk_per_trade,
+                    atr_sl_mult=self.atr_sl_multiplier,
+                    min_leverage=self.min_leverage,
+                    max_leverage=self.max_leverage,
+                    min_notional_pct=self.min_notional_pct,
+                    max_notional_pct=self.max_notional_pct,
+                    min_quantity=self.min_quantity,
+                    quantity_precision=self.quantity_precision,
+                )["leverage"]
+            )
+        signal = self._generate_signal(df, current_pos, expected_leverage=expected_leverage)
         sig_int = int(np.sign(signal)) if signal != 0 else 0
 
         # 3. 信号强度仓位缩放 — score 越高 risk 越大
@@ -518,16 +858,16 @@ class MeanReversionStrategy(Strategy):
             min_quantity=self.min_quantity, quantity_precision=self.quantity_precision,
         )
 
-        # 4. 构建订单（固定止损 — 止盈由信号层管理，目标动态）
-        tp_target = self._calc_tp_target(bb_middle, vwap)
+        # 4. 构建订单（完全对齐 adaptive_trend_fusion：固定 ROI TP/SL）
         result = build_order(
             symbol=self.symbol, signal=sig_int, current_pos=current_pos,
             sizing=sizing, price=price, atr=atr,
             atr_sl_multiplier=self.atr_sl_multiplier, atr_tp_multiplier=0.0,
             use_trailing_stop=False,
             flip_mode=self.flip_mode,
-            tp_sl_mode="ROI",
-            take_profit_price=(tp_target if self.lock_tp_on_entry and sig_int != 0 else None),
+            tp_sl_mode=("ROI" if self.use_roi_tpsl and sig_int != 0 else "PRICE"),
+            take_profit_roi_pct=(self.tp_roi_pct if self.use_roi_tpsl and sig_int != 0 else None),
+            stop_loss_roi_pct=(self.sl_roi_pct if self.use_roi_tpsl and sig_int != 0 else None),
             fee_rate=self.fee_rate,
             quantity_precision=self.quantity_precision,
         )
@@ -564,13 +904,20 @@ class MeanReversionStrategy(Strategy):
             "meta": {
                 **result["meta"],
                 "mean_reversion": {
-                    "tp_target": round(tp_target, 2),
                     "bb_middle": round(bb_middle, 2),
                     "vwap": round(vwap, 2),
                     "bb_width": round(bb_width, 6),
+                    "bb_width_min": self.bb_width_min,
                     "bb_width_max": self.bb_width_max,
                     "entry_score": round(self._last_entry_score, 2),
                     "actual_risk_pct": round(actual_risk, 4),
+                    "use_roi_tpsl": self.use_roi_tpsl,
+                    "tp_roi_pct": self.tp_roi_pct,
+                    "sl_roi_pct": self.sl_roi_pct,
+                    "fee_guard_enabled": self.fee_guard_enabled,
+                    "fee_safety_mult": self.fee_safety_mult,
+                    "min_tp_atr_mult": self.min_tp_atr_mult,
+                    "diag": self._last_diag,
                 },
             },
             "risk": {

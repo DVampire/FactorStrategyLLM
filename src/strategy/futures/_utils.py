@@ -192,6 +192,8 @@ def build_order(
     tp_sl_mode: Literal["PRICE", "ROI"] = "PRICE",
     take_profit_price: Optional[float] = None,
     stop_loss_price: Optional[float] = None,
+    take_profit_roi_pct: Optional[float] = None,
+    stop_loss_roi_pct: Optional[float] = None,
     fee_rate: float = DEFAULT_TAKER_FEE,
     quantity_precision: int = 3,
 ) -> Dict[str, Any]:
@@ -269,18 +271,38 @@ def build_order(
         # Mode: PRICE vs ROI
         if tp_sl_mode == "ROI":
             lev = int(sizing.get("leverage", 1) or 1)
-            sl_roi = price_move_to_roi_pct(price, abs(price - sl_price_final), lev)
             order["tp_sl_mode"] = "ROI"
-            order["stop_loss"] = sl_roi
-            meta["sl_roi_pct"] = round(sl_roi, 4)
-            meta["sl_price_equiv"] = round(sl_price_final, 2)
+            # Prefer explicit ROI inputs when provided (e.g., fixed ROI TP/SL strategies)
+            sl_roi = float(stop_loss_roi_pct) if (stop_loss_roi_pct is not None and stop_loss_roi_pct > 0) else None
+            tp_roi = float(take_profit_roi_pct) if (take_profit_roi_pct is not None and take_profit_roi_pct > 0) else None
 
-            if tp_price_final is not None:
-                tp_roi = price_target_to_roi_pct(price, tp_price_final, signal, lev)
-                if tp_roi > 0:
-                    order["take_profit"] = tp_roi
-                    meta["tp_roi_pct"] = round(tp_roi, 4)
+            if sl_roi is None:
+                sl_roi = price_move_to_roi_pct(price, abs(price - sl_price_final), lev)
+            order["stop_loss"] = float(sl_roi)
+            meta["sl_roi_pct"] = round(float(sl_roi), 4)
+            sl_move = price * float(sl_roi) / (max(1, lev) * 100.0)
+            sl_price_equiv = (price - sl_move) if signal == 1 else (price + sl_move)
+            meta["sl_price_equiv"] = round(sl_price_equiv, 2)
+            sl_distance = abs(sl_price_equiv - price)
+
+            if tp_roi is not None:
+                order["take_profit"] = float(tp_roi)
+                meta["tp_roi_pct"] = round(float(tp_roi), 4)
+                tp_move = price * float(tp_roi) / (max(1, lev) * 100.0)
+                tp_price_equiv = (price + tp_move) if signal == 1 else (price - tp_move)
+                meta["tp_price_equiv"] = round(tp_price_equiv, 2)
+                tp_distance = abs(tp_price_equiv - price)
+                if sl_distance > 0 and tp_distance > 0:
+                    meta["raw_rr"] = round(tp_distance / sl_distance, 2)
+            elif tp_price_final is not None:
+                tp_roi2 = price_target_to_roi_pct(price, tp_price_final, signal, lev)
+                if tp_roi2 > 0:
+                    order["take_profit"] = tp_roi2
+                    meta["tp_roi_pct"] = round(tp_roi2, 4)
                     meta["tp_price_equiv"] = round(tp_price_final, 2)
+                    tp_distance = abs(tp_price_final - price)
+                    if sl_distance > 0 and tp_distance > 0:
+                        meta["raw_rr"] = round(tp_distance / sl_distance, 2)
         else:
             order["tp_sl_mode"] = "PRICE"
             order["stop_loss"] = round(sl_price_final, 2)

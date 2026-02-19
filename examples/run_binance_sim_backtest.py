@@ -74,6 +74,7 @@ AVAILABLE_STRATEGIES = {
 
 AVAILABLE_FACTOR_NAMES = [
     'adx', 'atr', 'bb_width', 'bb', 'beta', 'cci', 'cnt', 'cord', 'corr',
+    'chop', 'hurst',
     'ema', 'imax', 'imin', 'imxd', 'kdj', 'klen', 'klow', 'kmid', 'kup',
     'ksft', 'logvol', 'ma', 'macd', 'max', 'mfi', 'min', 'obv', 'qtld',
     'qtlu', 'rank', 'roc', 'rsi', 'rsv', 'sma', 'std', 'sum', 'vsum',
@@ -200,6 +201,14 @@ def _create_dashboard_app(
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+# "adaptive_trend_fusion":      "保守多因子趋势跟踪 (ADX > 20, 杠杆 5-10x)",
+# "mean_reversion":             "均值回归 (ADX < 22, 震荡市, 杠杆 3-5x)",
+# "funding_rate_arbitrage":     "资金费率套利 (极端费率, 杠杆 2-3x)",
+# "momentum_breakout":          "动量突破 (波动率压缩后突破, 杠杆 5-8x)",
+# "volatility_grid":            "波动率网格 (ADX < 25, 杠杆 2-3x)",
+# "multi_timeframe_confluence": "多时间框架共振 (多 TF 方向一致, 杠杆 5-7x)",
+# "liquidation_cascade":        "清算瀑布猎杀 (成交量爆发, 杠杆 5-8x)",
+# "agent_futures":              "LLM Agent 元策略 (智能调度上述 7 个子策略)",
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -212,7 +221,7 @@ def parse_args():
     parser.add_argument(
         "--strategy", "-s",
         type=str,
-        default="adaptive_trend_fusion",
+        default="mean_reversion",
         choices=list(AVAILABLE_STRATEGIES.keys()),
         help="策略名称 (default: momentum_breakout)",
     )
@@ -367,6 +376,7 @@ class BacktestEngine:
         self._total_orders = 0
         self._total_decisions = 0
         self._errors = 0
+        self._diag_reason_counts: Dict[str, int] = {}
 
     async def run(
         self,
@@ -559,6 +569,22 @@ class BacktestEngine:
                 "status": "HOLD",
                 "reasoning": agent_reasoning,
             }
+
+            # Extract per-bar diag reason (useful when a strategy "doesn't trade")
+            try:
+                meta = result.get("meta") or {}
+                meta_key = agent_active_strategy or self.strategy_name
+                strat_meta = meta.get(meta_key) or meta.get(self.strategy_name) or {}
+                diag = strat_meta.get("diag") if isinstance(strat_meta, dict) else None
+                if isinstance(diag, dict):
+                    reason = diag.get("reason")
+                    if reason:
+                        # Store a compact note into strategy_decisions.note
+                        decision_record["note"] = f"diag:{reason}"
+                        r = str(reason)
+                        self._diag_reason_counts[r] = self._diag_reason_counts.get(r, 0) + 1
+            except Exception:
+                pass
 
             if agent_meta:
                 decision_record["agent_active_strategy"] = agent_active_strategy
@@ -949,6 +975,11 @@ class BacktestEngine:
         print(f"  Total Orders:    {self._total_orders}")
         print(f"  Liquidations:    {liq_count}")
         print(f"  Errors:          {self._errors}")
+        if self._diag_reason_counts:
+            top = sorted(self._diag_reason_counts.items(), key=lambda x: x[1], reverse=True)[:12]
+            print(f"  Top diag reasons:")
+            for r, c in top:
+                print(f"    - {r}: {c}")
         print(f"  ────────────────────────────────────")
         print(f"  Initial Balance: {self.initial_equity:.2f} USDT")
         print(f"  Final Wallet:    {final_wallet:.2f} USDT")
