@@ -73,12 +73,11 @@ AVAILABLE_STRATEGIES = {
 }
 
 AVAILABLE_FACTOR_NAMES = [
-    'adx', 'atr', 'atr_percentile', 'bb_width', 'bb', 'beta', 'cci', 'cnt', 'cord', 'corr',
-    'chop', 'hurst',
-    'ema', 'funding_percentile', 'imax', 'imin', 'imxd', 'kdj', 'klen', 'klow', 'kmid', 'kup',
-    'ksft', 'logvol', 'ma', 'macd', 'max', 'mfi', 'min', 'obv', 'qtld',
-    'qtlu', 'rank', 'roc', 'rsi', 'rsv', 'sma', 'std', 'sum', 'vsum',
-    'vma', 'vstd', 'vwap', 'wvma', 'zscore_price','er',
+    'adx', 'atr', 'atr_percentile', 'bb', 'bb_width', 'beta', 'cci', 'chop', 'cnt', 'cord',
+    'corr', 'ema', 'er', 'funding_percentile', 'funding_volatility', 'hurst', 'imax', 'imin',
+    'imxd', 'kdj', 'klen', 'klow', 'kmid', 'ksft', 'kup', 'logvol', 'ma', 'macd', 'max',
+    'mfi', 'min', 'obv', 'price_acceleration', 'qtld', 'qtlu', 'rank', 'roc', 'rsi', 'rsv',
+    'sma', 'std', 'sum', 'vma', 'vstd', 'vsum', 'vwap', 'wvma', 'zscore_price',
 ]
 
 _FUNDING_RATE_STRATEGIES = {"funding_rate_arbitrage", "agent_futures"}
