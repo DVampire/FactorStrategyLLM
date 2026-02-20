@@ -360,7 +360,7 @@ def create_app(
                     p.get("initialMargin", 0) or p.get("positionInitialMargin", 0) or 0
                 )
                 lev_val = int(p.get("leverage", 1) or 1)
-                margin_type = p.get("marginType", "CROSSED") or "CROSSED"
+                margin_type = p.get("marginType", "ISOLATED") or "ISOLATED"
 
                 roi_pct = 0.0
                 if margin > 0:
@@ -405,7 +405,7 @@ def create_app(
                     "pnl": 0.0,
                     "pnl_roi_pct": 0.0,
                     "leverage": 1,
-                    "margin_type": "CROSSED",
+                    "margin_type": "ISOLATED",
                 })
                 saved += 1
 
@@ -645,7 +645,7 @@ def create_app(
                     unrealized = float(p.get("unRealizedProfit", 0) or 0)
                     margin = float(p.get("initialMargin", 0) or p.get("positionInitialMargin", 0) or 0)
                     lev_val = int(p.get("leverage", 1) or 1)
-                    margin_type = p.get("marginType", "CROSSED") or "CROSSED"
+                    margin_type = p.get("marginType", "ISOLATED") or "ISOLATED"
 
                     # ROI% = unRealizedProfit / initialMargin * 100
                     roi_pct = 0.0
@@ -849,7 +849,7 @@ def create_app(
         # ── 1. Session DB 数据 (equity_curve, signals, positions, decisions) ──
         db_data = session.user_db.get_dashboard_performance(
             symbol=sym,
-            window=window,
+            window_minutes=window,
         )
 
         # ── 2. Trade stats (from session DB) ──

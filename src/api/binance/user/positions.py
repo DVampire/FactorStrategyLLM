@@ -163,7 +163,7 @@ class PositionsDatabase(Database):
                 "size": float(p.get("pa", 0)),
                 "entry_price": float(p.get("ep", 0)),
                 "pnl": float(p.get("up", 0)),
-                "margin_type": p.get("mt", "CROSSED"),
+                "margin_type": p.get("mt", "ISOLATED"),
                 "leverage": 1,
             }
             self.insert(record)

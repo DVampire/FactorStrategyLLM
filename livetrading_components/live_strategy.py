@@ -443,27 +443,16 @@ class _StrategyRunner:
                         entry["note"] = f"模拟模式 — 信号 {signal}，未实际下单"
                     else:
                         try:
-                            # 设置杠杆（如果策略建议不同杠杆）
+                            # leverage 内置于 order body，下单时自动设置
                             if leverage > 0:
-                                try:
-                                    requests.put(
-                                        f"{self.api_url}/api/leverage/{self.symbol}",
-                                        params={"leverage": leverage},
-                                        headers=self._headers,
-                                        timeout=10,
-                                    )
-                                except Exception:
-                                    pass
+                                order["leverage"] = leverage
 
-                            # 提交主订单
                             order_resp = requests.post(
                                 f"{self.api_url}/api/order/tpsl",
                                 json=order,
                                 params={
                                     "strategy_name": self.strategy_name,
                                     "signal": signal,
-                                    "atr": atr,
-                                    "leverage": leverage,
                                     "position_before": current_pos,
                                     "note": f"auto-trade interval={self.interval_seconds}s",
                                 },

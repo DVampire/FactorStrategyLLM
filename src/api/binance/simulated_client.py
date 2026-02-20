@@ -429,7 +429,7 @@ class BinanceFuturesSimulatedClient:
                     "pnl": round(unrealized, 4),
                     "pnl_roi_pct": roi_pct,
                     "leverage": lev_val,
-                    "margin_type": pos.get("marginType", "CROSSED") or "CROSSED",
+                    "margin_type": pos.get("marginType", "ISOLATED") or "ISOLATED",
                 })
             if not has_open:
                 for sym in self._symbols:
@@ -442,7 +442,7 @@ class BinanceFuturesSimulatedClient:
                         "mark_price": close_p,
                         "liq_price": 0.0, "margin": 0.0,
                         "pnl": 0.0, "pnl_roi_pct": 0.0,
-                        "leverage": 1, "margin_type": "CROSSED",
+                        "leverage": 1, "margin_type": "ISOLATED",
                     })
         except Exception as e:
             logger.debug("[SimFutures] _sync_positions 失败: %s", e)
