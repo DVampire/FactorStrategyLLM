@@ -283,6 +283,12 @@ class AdaptiveTrendFusionStrategy(Strategy):
     rsi_period: int = Field(default=14, description="RSI 周期")
     rsi_oversold: float = Field(default=38.0, description="RSI 超卖阈值（评分触发，适合 1m BTC）")
     rsi_overbought: float = Field(default=62.0, description="RSI 超买阈值（评分触发，适合 1m BTC）")
+
+    # ── Trigger 4: 回踩入场参数 ──────────────────────────────
+    pullback_ema_lo: float = Field(default=-0.001, description="回踩 EMA 偏离下限（做多方向）")
+    pullback_ema_hi: float = Field(default=0.0015, description="回踩 EMA 偏离上限（做多方向）")
+    pullback_rsi_long_max: float = Field(default=42.0, description="回踩做多 RSI 上限")
+    pullback_rsi_short_min: float = Field(default=58.0, description="回踩做空 RSI 下限")
     swing_lookback: int = Field(default=60, description="波动高低点回看周期（60 bar=1小时）")
     vol_surge_lookback: int = Field(default=60, description="成交量放大回看周期")
     vol_surge_multiplier: float = Field(default=1.5, description="成交量放大倍数阈值")
@@ -318,27 +324,27 @@ class AdaptiveTrendFusionStrategy(Strategy):
     vwap_period: int = Field(default=100, description="滚动 VWAP 计算周期")
     use_vwap_filter: bool = Field(default=True, description="是否启用 VWAP 方向偏置过滤")
 
-    # ── CHOP 过滤（默认关闭，评分系统已覆盖其功能）────────────
-    use_chop_filter: bool = Field(default=False, description="是否启用 CHOP 震荡过滤")
+    # ── CHOP 过滤 ────────────────────────────────────────────
+    use_chop_filter: bool = Field(default=True, description="是否启用 CHOP 震荡过滤")
     chop_period: int = Field(default=14, description="CHOP 计算周期")
     chop_max_entry: float = Field(default=58.0, description="允许入场的最大 CHOP 值")
 
-    # ── MFI 过滤（默认关闭，评分系统已覆盖其功能）─────────────
-    use_mfi_filter: bool = Field(default=False, description="是否启用 MFI 资金流量过滤")
+    # ── MFI 过滤 ─────────────────────────────────────────────
+    use_mfi_filter: bool = Field(default=True, description="是否启用 MFI 资金流量过滤")
     mfi_period: int = Field(default=14, description="MFI 计算周期")
     mfi_buy_min: float = Field(default=40.0, description="做多 MFI 下限")
     mfi_sell_max: float = Field(default=60.0, description="做空 MFI 上限")
     mfi_buy_max: float = Field(default=85.0, description="做多 MFI 上限（防追顶）")
     mfi_sell_min: float = Field(default=15.0, description="做空 MFI 下限（防追底）")
 
-    # ── 宏观趋势斜率过滤（默认关闭，评分系统已覆盖其功能）─────
-    use_macro_slope: bool = Field(default=False, description="是否启用宏观趋势斜率(ROC)过滤")
+    # ── 宏观趋势斜率过滤 ─────────────────────────────────────
+    use_macro_slope: bool = Field(default=True, description="是否启用宏观趋势斜率(ROC)过滤")
     macro_slope_period: int = Field(default=480, description="宏观斜率 ROC 周期（480=8小时）")
     macro_slope_buf: float = Field(default=0.0002, description="宏观斜率缓冲（0.02%）")
     macro_slope_flat_buf: float = Field(default=0.0006, description="宏观斜率平坦缓冲（0.06%）")
 
-    # ── Hurst 过滤（默认关闭，评分系统已覆盖其功能）───────────
-    use_hurst_filter: bool = Field(default=False, description="是否启用 Hurst 指数过滤")
+    # ── Hurst 过滤 ───────────────────────────────────────────
+    use_hurst_filter: bool = Field(default=True, description="是否启用 Hurst 指数过滤")
     hurst_window: int = Field(default=120, description="Hurst 计算窗口（120=2小时）")
     hurst_min_trend: float = Field(default=0.50, description="允许趋势交易的最小 Hurst")
 
@@ -348,8 +354,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
     rsi_block_long_squeeze: float = Field(default=78.0, description="做多 RSI 上限（squeeze breakout 路径，更宽松）")
     rsi_block_short_squeeze: float = Field(default=22.0, description="做空 RSI 下限（squeeze breakout 路径，更宽松）")
 
-    # ── 手续费/波动门槛过滤（默认关闭，评分系统已覆盖其功能）──
-    use_fee_edge_filter: bool = Field(default=False, description="是否启用手续费/波动门槛过滤")
+    # ── 手续费/波动门槛过滤 ──────────────────────────────────
+    use_fee_edge_filter: bool = Field(default=True, description="是否启用手续费/波动门槛过滤")
     edge_over_fee_mult: float = Field(default=1.2, description="ATR(%) 需达到 round-trip fee 的倍数")
 
     # ── 宏观趋势过滤 ─────────────────────────────────────────
@@ -374,7 +380,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
     cooldown_bars: int = Field(default=20, description="止损后冷却周期（20 bar=20分钟）")
     max_consecutive_losses: int = Field(default=3, description="最大连续亏损次数")
     loss_pause_timeout: int = Field(default=200, description="连续亏损暂停自动重置超时（200 bar）")
-    emergency_exit_pct: float = Field(default=0.008, description="紧急止损触发阈值（0.8%亏损，无视 min_hold_bars）")
+    emergency_exit_pct: float = Field(default=0.04, description="紧急止损触发阈值（ROI 4% 亏损，无视 min_hold_bars；与杠杆无关）")
     min_entry_conditions: float = Field(default=2.8, description="最低入场评分（满分 5.0）")
     long_only: bool = Field(default=False, description="只做多模式")
 
@@ -416,6 +422,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
         self._last_ema_slow: Optional[float] = None
         self._pyramid_count: int = 0
         self._last_add_bar: int = 0
+        self._entry_leverage: int = self.min_leverage
 
     # ==================================================================
     # 静态辅助
@@ -495,6 +502,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
             self._entry_price = None
             self._pyramid_count = 0
             self._last_add_bar = 0
+            self._entry_leverage = self.min_leverage
 
         self._last_position = current_pos
 
@@ -569,7 +577,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
     ) -> bool:
         """统一的方向过滤器。返回 True 表示该方向入场被阻止。
 
-        is_squeeze=True 时跳过 Hurst 和 RSI 极值检查，使用宽松 ER 阈值。
+        is_squeeze=True 时跳过 Hurst 检查，RSI 使用宽松阈值(78/22)，ER 使用宽松阈值。
         require_trend_env=True 时额外检查 ADX / BB Width / ER 趋势环境。
         """
         price = ind["current_price"]
@@ -682,8 +690,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 return True
 
         if (self.use_fee_edge_filter and curr_side == 0
-                and not np.isnan(atr) and price > 0
-                and (np.isnan(bb_w) or bb_w >= self.bb_width_trend_min)):
+                and not np.isnan(atr) and price > 0):
             atr_pct = atr / price
             if atr_pct < self.fee_rate * 2.0 * self.edge_over_fee_mult:
                 return True
@@ -729,6 +736,9 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 or (d == -1 and price < lvl * (1 - self.breakout_confirm_buf_pct))
             )
             if confirmed:
+                if self.long_only and d == -1:
+                    self._clear_pending()
+                    return 0.0
                 is_sq = bool(self._pending_breakout_is_squeeze)
                 blocked = self._is_entry_blocked(
                     d, ind,
@@ -851,7 +861,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
         if self._entry_price is not None and self._entry_price > 0:
             pnl_pct = (price - self._entry_price) / self._entry_price * curr_side
 
-        if pnl_pct < -self.emergency_exit_pct:
+        roi_pnl = pnl_pct * self._entry_leverage
+        if roi_pnl < -self.emergency_exit_pct:
             return -float(curr_side)
 
         exit_signal = 0.0
@@ -997,9 +1008,9 @@ class AdaptiveTrendFusionStrategy(Strategy):
         # Trigger 4: 价格回踩趋势 EMA 后继续趋势方向（1 分）
         if ema_fast_val > 0:
             price_to_ema = (price - ema_fast_val) / ema_fast_val
-            if direction == 1 and -0.001 <= price_to_ema <= 0.0015 and rsi < 42:
+            if direction == 1 and self.pullback_ema_lo <= price_to_ema <= self.pullback_ema_hi and rsi < self.pullback_rsi_long_max:
                 bull_score += 1.0
-            if direction == -1 and -0.0015 <= price_to_ema <= 0.001 and rsi > 58:
+            if direction == -1 and -self.pullback_ema_hi <= price_to_ema <= -self.pullback_ema_lo and rsi > self.pullback_rsi_short_min:
                 bear_score += 1.0
 
         # Boost A: ADX 确认强趋势（+0.5 分）
@@ -1345,53 +1356,57 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
         lev_for_roi = max(1, int(sizing.get("leverage", 1) or 1))
 
-        if sl_distance > 0:
-            if self.use_roi_tpsl:
-                sl_roi_struct = (sl_distance / price) * lev_for_roi * 100.0 if price > 0 else float(self.sl_roi_pct)
-                sl_roi_struct = float(sl_roi_struct) if np.isfinite(sl_roi_struct) else float(self.sl_roi_pct)
+        if self.use_roi_tpsl:
+            sl_roi_struct = (sl_distance / price) * lev_for_roi * 100.0 if (price > 0 and sl_distance > 0) else float(self.sl_roi_pct)
+            sl_roi_struct = float(sl_roi_struct) if np.isfinite(sl_roi_struct) else float(self.sl_roi_pct)
 
-                sl_roi = float(sl_roi_struct) if self.roi_sl_use_structure else float(self.sl_roi_pct)
+            sl_roi = float(sl_roi_struct) if self.roi_sl_use_structure else float(self.sl_roi_pct)
 
-                order["tp_sl_mode"] = "ROI"
-                order["stop_loss"] = sl_roi
-                order["take_profit"] = float(self.tp_roi_pct)
+            order["tp_sl_mode"] = "ROI"
+            order["stop_loss"] = sl_roi
+            order["take_profit"] = float(self.tp_roi_pct)
 
-                tp_distance = price * (float(self.tp_roi_pct) / 100.0) / lev_for_roi
+            roi_sl_distance = price * (sl_roi / 100.0) / lev_for_roi if (price > 0 and lev_for_roi > 0) else sl_distance
+            roi_tp_distance = price * (float(self.tp_roi_pct) / 100.0) / lev_for_roi if (price > 0 and lev_for_roi > 0) else tp_distance
 
+            meta.update({
+                "sl_roi_pct": round(sl_roi, 4),
+                "sl_roi_struct_equiv": round(sl_roi_struct, 4),
+                "roi_sl_use_structure": bool(self.roi_sl_use_structure),
+                "tp_roi_pct": round(float(self.tp_roi_pct), 4),
+                "sl_distance": round(roi_sl_distance, 2),
+                "sl_pct_actual": round(roi_sl_distance / price * 100, 3) if price > 0 else 0.0,
+                "tp_distance_equiv": round(roi_tp_distance, 2),
+                "tp_pct_equiv": round(roi_tp_distance / price * 100, 3) if price > 0 else 0.0,
+            })
+            if roi_sl_distance > 0:
+                meta["raw_rr_equiv"] = round(roi_tp_distance / roi_sl_distance, 2)
+
+            sl_distance = roi_sl_distance
+            tp_distance = roi_tp_distance
+        elif sl_distance > 0:
+            sl_price = round(price - sl_distance, 2) if signal == 1 else round(price + sl_distance, 2)
+            order["tp_sl_mode"] = "PRICE"
+            order["stop_loss"] = sl_price
+            meta.update({
+                "sl_price": sl_price,
+                "sl_distance": round(sl_distance, 2),
+                "sl_pct_actual": round(sl_distance / price * 100, 3),
+            })
+
+            if tp_distance > 0:
+                tp_price = round(price + tp_distance, 2) if signal == 1 else round(price - tp_distance, 2)
+                order["take_profit"] = tp_price
                 meta.update({
-                    "sl_roi_pct": round(sl_roi, 4),
-                    "sl_roi_struct_equiv": round(sl_roi_struct, 4),
-                    "roi_sl_use_structure": bool(self.roi_sl_use_structure),
-                    "tp_roi_pct": round(float(self.tp_roi_pct), 4),
-                    "sl_distance": round(sl_distance, 2),
-                    "sl_pct_actual": round(sl_distance / price * 100, 3),
-                    "tp_distance_equiv": round(tp_distance, 2),
-                    "tp_pct_equiv": round(tp_distance / price * 100, 3) if price > 0 else 0.0,
+                    "tp_price": tp_price,
+                    "tp_distance": round(tp_distance, 2),
+                    "tp_pct_actual": round(tp_distance / price * 100, 3),
+                    "raw_rr": round(tp_distance / sl_distance, 2),
                 })
-                if sl_distance > 0:
-                    meta["raw_rr_equiv"] = round(tp_distance / sl_distance, 2)
-            else:
-                sl_price = round(price - sl_distance, 2) if signal == 1 else round(price + sl_distance, 2)
-                order["tp_sl_mode"] = "PRICE"
-                order["stop_loss"] = sl_price
-                meta.update({
-                    "sl_price": sl_price,
-                    "sl_distance": round(sl_distance, 2),
-                    "sl_pct_actual": round(sl_distance / price * 100, 3),
-                })
-
-                if tp_distance > 0:
-                    tp_price = round(price + tp_distance, 2) if signal == 1 else round(price - tp_distance, 2)
-                    order["take_profit"] = tp_price
-                    meta.update({
-                        "tp_price": tp_price,
-                        "tp_distance": round(tp_distance, 2),
-                        "tp_pct_actual": round(tp_distance / price * 100, 3),
-                        "raw_rr": round(tp_distance / sl_distance, 2),
-                    })
 
         self._entry_price = price
         self._best_price = price
+        self._entry_leverage = lev_for_roi
 
         meta["fee"] = compute_fee_info(price, open_qty, sl_distance, tp_distance, self.fee_rate)
         meta["sizing"] = sizing
