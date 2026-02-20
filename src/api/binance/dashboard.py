@@ -55,6 +55,25 @@ tailwind.config = {
   .short-chip { background: rgba(239,68,68,0.12); color: #ef4444; }
   select { appearance: none; background: #1c2432 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='%2394a3b8' viewBox='0 0 16 16'%3E%3Cpath d='M8 11L3 6h10z'/%3E%3C/svg%3E") no-repeat right 10px center; padding: 6px 28px 6px 12px; border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; color: #e2e8f0; font-size: 0.82rem; cursor: pointer; }
   select:focus { outline: none; border-color: rgba(34,211,238,0.4); }
+  /* Export dropdown */
+  .export-dropdown { position: relative; display: inline-block; }
+  .export-dropdown-menu { display: none; position: absolute; right: 0; top: 100%; margin-top: 4px; background: #1c2432; border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; overflow: hidden; z-index: 100; min-width: 150px; box-shadow: 0 8px 24px rgba(0,0,0,0.4); }
+  .export-dropdown.open .export-dropdown-menu { display: block; }
+  .export-dropdown-item { display: flex; align-items: center; gap: 8px; padding: 8px 14px; font-size: 0.78rem; color: #e2e8f0; cursor: pointer; transition: background 0.15s; }
+  .export-dropdown-item:hover { background: rgba(34,211,238,0.08); }
+  .export-dropdown-item svg { flex-shrink: 0; }
+  /* Print styles */
+  @media print {
+    body { background: #fff !important; color: #1a1a1a !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    header, footer, #sessionControls, .export-dropdown, #tradeTooltip { display: none !important; }
+    .glass, .card { background: #fff !important; border-color: #ddd !important; box-shadow: none !important; backdrop-filter: none !important; }
+    .stat-value, .mono { color: #1a1a1a !important; }
+    th { color: #555 !important; border-color: #ddd !important; }
+    td { border-color: #eee !important; }
+    main { padding: 0 !important; }
+    .fade-in { animation: none !important; }
+    canvas { max-width: 100% !important; }
+  }
 </style>
 </head>
 <body class="dark">
@@ -99,6 +118,24 @@ tailwind.config = {
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" class="inline -mt-px mr-0.5"><path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 105.64-11.36L1 10"/></svg>
           Restart
         </button>
+      </div>
+      <div class="export-dropdown" id="exportDropdown">
+        <button onclick="toggleExportMenu()"
+          class="px-3 py-1 rounded-lg text-xs font-semibold bg-blue-500/15 text-blue-400 border border-blue-500/30 hover:bg-blue-500/25 transition-all cursor-pointer"
+          title="Export dashboard">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" class="inline -mt-px mr-0.5"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          Export
+        </button>
+        <div class="export-dropdown-menu">
+          <div class="export-dropdown-item" onclick="downloadHTML()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#22d3ee" stroke-width="2"><path d="M13 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V9z"/><polyline points="13 2 13 9 20 9"/></svg>
+            <span>Download HTML</span>
+          </div>
+          <div class="export-dropdown-item" onclick="downloadPDF()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+            <span>Download PDF</span>
+          </div>
+        </div>
       </div>
       <div id="statusDot" class="flex items-center gap-1.5 text-xs text-slate-400">
         <span class="w-2 h-2 rounded-full bg-emerald-500 pulse-dot"></span>
@@ -1145,6 +1182,127 @@ function formatNum(n) {
   if (abs >= 1) return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   if (abs >= 0.0001) return n.toFixed(6);
   return n.toExponential(4);
+}
+
+// ── Export Functions ──────────────────────────────────
+
+function toggleExportMenu() {
+  document.getElementById('exportDropdown').classList.toggle('open');
+}
+document.addEventListener('click', e => {
+  const dd = document.getElementById('exportDropdown');
+  if (dd && !dd.contains(e.target)) dd.classList.remove('open');
+});
+
+function _canvasToImgMap() {
+  const map = new Map();
+  document.querySelectorAll('canvas').forEach((c, i) => {
+    try {
+      const dataUrl = c.toDataURL('image/png');
+      map.set(i, { dataUrl, width: c.offsetWidth, height: c.offsetHeight });
+    } catch(e) {}
+  });
+  return map;
+}
+
+function downloadHTML() {
+  document.getElementById('exportDropdown').classList.remove('open');
+  const canvasMap = _canvasToImgMap();
+  const clone = document.documentElement.cloneNode(true);
+
+  // Replace canvases with static images
+  clone.querySelectorAll('canvas').forEach((c, i) => {
+    const info = canvasMap.get(i);
+    if (info) {
+      const img = document.createElement('img');
+      img.src = info.dataUrl;
+      img.style.width = info.width + 'px';
+      img.style.height = info.height + 'px';
+      img.style.display = 'block';
+      c.parentNode.replaceChild(img, c);
+    }
+  });
+
+  // Remove scripts and interactive controls
+  clone.querySelectorAll('script').forEach(s => s.remove());
+  const controls = clone.querySelector('#sessionControls');
+  if (controls) controls.remove();
+  const exportDD = clone.querySelector('#exportDropdown');
+  if (exportDD) exportDD.remove();
+  const tooltip = clone.querySelector('#tradeTooltip');
+  if (tooltip) tooltip.remove();
+
+  // Collect computed styles into an inline <style> block for self-contained HTML
+  let inlineCSS = '';
+  for (const sheet of document.styleSheets) {
+    try {
+      for (const rule of sheet.cssRules) {
+        inlineCSS += rule.cssText + '\n';
+      }
+    } catch(e) {}
+  }
+
+  // Remove existing <style> and CDN script tags, replace with collected CSS
+  clone.querySelectorAll('style').forEach(s => s.remove());
+  clone.querySelectorAll('link[rel="stylesheet"]').forEach(l => l.remove());
+  // Remove Tailwind CDN (won't work offline)
+  clone.querySelectorAll('script[src*="tailwindcss"]').forEach(s => s.remove());
+
+  const styleTag = document.createElement('style');
+  styleTag.textContent = inlineCSS;
+  const head = clone.querySelector('head');
+  if (head) head.appendChild(styleTag);
+
+  // Add export timestamp
+  const ts = new Date().toLocaleString();
+  const banner = document.createElement('div');
+  banner.style.cssText = 'text-align:center;padding:12px;font-size:0.75rem;color:#64748b;border-bottom:1px solid rgba(255,255,255,0.06);';
+  banner.textContent = 'Dashboard Snapshot — Exported at ' + ts;
+  const body = clone.querySelector('body');
+  if (body) body.insertBefore(banner, body.firstChild);
+
+  const html = '<!DOCTYPE html>\n' + clone.outerHTML;
+  const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const fname = 'dashboard_' + currentSymbol + '_' + new Date().toISOString().slice(0,16).replace(/[:-]/g,'') + '.html';
+  a.href = url; a.download = fname;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function downloadPDF() {
+  document.getElementById('exportDropdown').classList.remove('open');
+
+  // Convert canvases to images before printing (canvas content is lost in print)
+  const canvasMap = _canvasToImgMap();
+  const replacements = [];
+  document.querySelectorAll('canvas').forEach((c, i) => {
+    const info = canvasMap.get(i);
+    if (info) {
+      const img = document.createElement('img');
+      img.src = info.dataUrl;
+      img.style.width = c.offsetWidth + 'px';
+      img.style.height = c.offsetHeight + 'px';
+      img.style.display = 'block';
+      img.className = 'print-chart-img';
+      c.parentNode.insertBefore(img, c);
+      c.style.display = 'none';
+      replacements.push({ canvas: c, img });
+    }
+  });
+
+  window.print();
+
+  // Restore canvases after print dialog
+  setTimeout(() => {
+    replacements.forEach(({ canvas, img }) => {
+      canvas.style.display = '';
+      if (img.parentNode) img.parentNode.removeChild(img);
+    });
+  }, 1000);
 }
 </script>
 </body>

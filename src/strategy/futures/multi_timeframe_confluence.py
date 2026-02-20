@@ -49,7 +49,7 @@ from src.strategy.types import Strategy
 from src.factor import factor_manager
 from src.strategy.futures._utils import (
     PRICE_COL, VOL_COL, DEFAULT_TAKER_FEE, safe_float,
-    calc_position_size, build_order, compute_trailing_stop,
+    calc_position_size, build_order, compute_trailing_stop, build_factors_json,
 )
 
 
@@ -586,16 +586,31 @@ class MultiTimeframeConfluenceStrategy(Strategy):
         )
         trailing_info["trailing_active"] = self._trailing_active
 
+        factors_json = build_factors_json(df, [
+            f"ema_{self.ltf_ema_fast}", f"ema_{self.ltf_ema_slow}",
+            f"rsi_{self.ltf_rsi_period}",
+            f"atr_{self.atr_period}",
+        ], extra={
+            "htf_direction": self._last_htf_direction,
+            "hold_bars": self._hold_bars,
+            "consecutive_losses": self._consecutive_losses,
+            "cooldown_remaining": self._cooldown_remaining,
+        })
+
+        meta = {
+            **result["meta"],
+            "htf_direction": self._last_htf_direction,
+            "factors_json": factors_json,
+        }
+
         return {
             "signal": result["signal"],
             "order": result["order"],
             "leverage": sizing["leverage"],
             "sizing": sizing,
             "atr": atr,
-            "meta": {
-                **result["meta"],
-                "htf_direction": self._last_htf_direction,
-            },
+            "meta": meta,
+            "factors_json": factors_json,
             "risk": {
                 "cooldown_remaining": self._cooldown_remaining,
                 "consecutive_losses": self._consecutive_losses,

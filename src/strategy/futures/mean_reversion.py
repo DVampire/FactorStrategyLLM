@@ -24,7 +24,7 @@ from src.strategy.types import Strategy
 from src.factor import factor_manager
 from src.strategy.futures._utils import (
     PRICE_COL, VOL_COL, DEFAULT_TAKER_FEE, safe_float,
-    calc_position_size, build_order, compute_trailing_stop,
+    calc_position_size, build_order, compute_trailing_stop, build_factors_json,
 )
 from src.factor.factors.funding_percentile import FUNDING_COL
 
@@ -733,20 +733,45 @@ class MeanReversionStrategy(Strategy):
             self._entry_price, self._best_price,
         )
 
+        factors_json = build_factors_json(df, [
+            f"rsi_{self.rsi_period}",
+            f"adx_{self.adx_period}", f"plus_di_{self.adx_period}", f"minus_di_{self.adx_period}",
+            f"atr_{self.atr_period}",
+            f"bb_upper_{self.bb_period}", f"bb_lower_{self.bb_period}", f"bb_middle_{self.bb_period}",
+            f"vwap_{self.vwap_period}",
+            f"ema_{self.ema_fast_period}", f"ema_{self.ema_slow_period}",
+            f"stoch_k_{self.kdj_period}", f"stoch_d_{self.kdj_period}",
+            f"mfi_{self.mfi_period}",
+            f"er_{self.er_period}",
+            f"chop_{self.chop_period}",
+            f"hurst_{self.hurst_window}",
+            f"zscore_{self.zscore_period}",
+            f"atr_pct_{self.atr_period}_{self.atr_percentile_window}",
+            "funding_percentile_500",
+        ], extra={
+            "hold_bars": self._hold_bars,
+            "consecutive_losses": self._consecutive_losses,
+            "cooldown_remaining": self._cooldown_remaining,
+        })
+
+        meta = {
+            **result["meta"],
+            "mean_reversion": {
+                "entry_score": round(self._last_entry_score, 2),
+                "diag": self._last_diag,
+                "breakeven": self._breakeven_triggered,
+            },
+            "factors_json": factors_json,
+        }
+
         return {
             "signal": result["signal"],
             "order": result["order"],
             "leverage": sizing["leverage"],
             "sizing": sizing,
             "atr": atr,
-            "meta": {
-                **result["meta"],
-                "mean_reversion": {
-                    "entry_score": round(self._last_entry_score, 2),
-                    "diag": self._last_diag,
-                    "breakeven": self._breakeven_triggered,
-                },
-            },
+            "meta": meta,
+            "factors_json": factors_json,
             "risk": {
                 "cooldown": self._cooldown_remaining,
                 "losses": self._consecutive_losses,

@@ -22,7 +22,10 @@ class ExecutedTradesDatabase(Database):
         "take_profit", "stop_loss",
         "position_before", "position_after",
         "entry_price", "exit_price", "realized_pnl", "pnl_pct", "fee",
-        "strategy_name", "order_id", "status", "note",
+        "strategy_name", "order_id", "status",
+        # JSON string of factor snapshot at this bar (for threshold tuning)
+        "factors_json",
+        "note",
     ]
 
     def create_table(self, conn: sqlite3.Connection):
@@ -50,9 +53,19 @@ class ExecutedTradesDatabase(Database):
                 strategy_name   TEXT    DEFAULT '',
                 order_id        INTEGER,
                 status          TEXT    DEFAULT '',
+                factors_json    TEXT    DEFAULT '',
                 note            TEXT    DEFAULT ''
             )
         """)
+        # For existing DBs, add missing columns safely.
+        try:
+            cur = conn.execute("PRAGMA table_info(executed_trades)")
+            existing = {row[1] for row in cur.fetchall()}  # row[1] = name
+            if "factors_json" not in existing:
+                conn.execute("ALTER TABLE executed_trades ADD COLUMN factors_json TEXT DEFAULT ''")
+        except Exception:
+            # Best-effort: schema migration should not break runtime.
+            pass
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_executed_trades_symbol_ts
             ON executed_trades (symbol, timestamp DESC)
@@ -61,6 +74,45 @@ class ExecutedTradesDatabase(Database):
     def insert(self, record: dict) -> int:
         """插入一条成交记录，返回自增 id。"""
         return self._generic_insert("executed_trades", self._COLS, record)
+
+    def set_factors_json(
+        self,
+        *,
+        order_id: Optional[int] = None,
+        symbol: Optional[str] = None,
+        timestamp: Optional[str] = None,
+        factors_json: str = "",
+        only_if_empty: bool = True,
+    ) -> int:
+        """按条件回填 factors_json，返回更新行数。
+
+        Typical use:
+          - immediate fill after placing order: update by (order_id, symbol, timestamp)
+          - TP/SL fills: update all rows at (symbol, timestamp) with empty factors_json
+        """
+        clauses: List[str] = []
+        params: list = []
+        if order_id is not None:
+            clauses.append("order_id = ?")
+            params.append(int(order_id))
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if timestamp:
+            clauses.append("timestamp = ?")
+            params.append(timestamp)
+        if only_if_empty:
+            clauses.append("(factors_json IS NULL OR factors_json = '')")
+        where = self._build_where(clauses)
+        if not where:
+            return 0
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE executed_trades SET factors_json = ? {where}",
+                (factors_json, *params),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
 
     def query(
         self,

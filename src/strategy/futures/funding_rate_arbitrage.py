@@ -22,7 +22,7 @@ from src.strategy.types import Strategy
 from src.factor import factor_manager
 from src.strategy.futures._utils import (
     PRICE_COL, DEFAULT_TAKER_FEE, safe_float,
-    calc_position_size, build_order, compute_trailing_stop,
+    calc_position_size, build_order, compute_trailing_stop, build_factors_json,
 )
 
 _SETTLEMENT_HOURS_UTC = (0, 8, 16)
@@ -880,30 +880,58 @@ class FundingRateArbitrageStrategy(Strategy):
                 "settlements_collected": self._settlements_collected,
             }
 
+        factors_json = build_factors_json(df, [
+            f"ema_{self.ema_fast_period}", f"ema_{self.ema_trend_period}",
+            f"rsi_{self.rsi_period}",
+            f"atr_{self.atr_period}",
+            f"adx_{self.adx_period}",
+            f"funding_pct_{self.funding_pct_period}",
+            f"atr_pct_{self.atr_period}_{self.atr_pct_window}",
+            f"funding_vol_{self.funding_vol_period}",
+            f"price_accel_{self.price_accel_period}",
+            f"zscore_{self.zscore_period}",
+            f"er_{self.er_period}",
+        ], extra={
+            "regime": regime,
+            "funding_rate": round(funding_rate, 8),
+            "funding_pred": round(funding_pred, 8),
+            "funding_stable": funding_stable,
+            "p_survive": round(p_survive, 3),
+            "p_tail": round(p_tail, 4),
+            "adaptive_leverage": adaptive_lev,
+            "hold_bars": self._hold_bars,
+            "consecutive_losses": self._consecutive_losses,
+            "cooldown_remaining": self._cooldown_remaining,
+        })
+
+        meta = {
+            **result["meta"],
+            "regime": regime,
+            "funding_rate": funding_rate,
+            "funding_pred": round(funding_pred, 8),
+            "funding_persist_prob": round(funding_persist, 3),
+            "funding_half_life": round(half_life, 1),
+            "funding_vol": round(funding_vol, 8),
+            "funding_stable": funding_stable,
+            "funding_rate_avg": round(self._rate_avg(), 6),
+            "p_survive": round(p_survive, 3),
+            "p_tail": round(p_tail, 4),
+            "liq_buffer_atr": round(liq_buf, 2),
+            "ev": ev_info,
+            "ev_scale": round(ev_scale, 3),
+            "adaptive_leverage": adaptive_lev,
+            "settlement": settlement_info,
+            "factors_json": factors_json,
+        }
+
         return {
             "signal": result["signal"],
             "order": result["order"],
             "leverage": final_sizing["leverage"],
             "sizing": final_sizing,
             "atr": atr,
-            "meta": {
-                **result["meta"],
-                "regime": regime,
-                "funding_rate": funding_rate,
-                "funding_pred": round(funding_pred, 8),
-                "funding_persist_prob": round(funding_persist, 3),
-                "funding_half_life": round(half_life, 1),
-                "funding_vol": round(funding_vol, 8),
-                "funding_stable": funding_stable,
-                "funding_rate_avg": round(self._rate_avg(), 6),
-                "p_survive": round(p_survive, 3),
-                "p_tail": round(p_tail, 4),
-                "liq_buffer_atr": round(liq_buf, 2),
-                "ev": ev_info,
-                "ev_scale": round(ev_scale, 3),
-                "adaptive_leverage": adaptive_lev,
-                "settlement": settlement_info,
-            },
+            "meta": meta,
+            "factors_json": factors_json,
             "risk": {
                 "cooldown_remaining": self._cooldown_remaining,
                 "consecutive_losses": self._consecutive_losses,

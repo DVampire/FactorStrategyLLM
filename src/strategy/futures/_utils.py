@@ -5,7 +5,8 @@
 因子计算请使用 src/factor/factors/ 中的因子类。
 """
 
-from typing import Dict, Any, Optional, Literal
+import json as _json
+from typing import Dict, Any, Optional, Literal, List
 import numpy as np
 
 # ---------------------------------------------------------------------------
@@ -377,3 +378,49 @@ def compute_trailing_stop(
         "sl_distance": round(sl_distance, 2),
     }
     return info, best_price
+
+
+# ---------------------------------------------------------------------------
+# 因子快照工具 — 供所有策略在 __call__ 末尾调用
+# ---------------------------------------------------------------------------
+
+def build_factors_json(df, factor_cols: List[str], extra: Optional[Dict[str, Any]] = None) -> str:
+    """从 df 最后一行提取指定因子列的值，序列化为 JSON 字符串。
+
+    Args:
+        df:          策略 __call__ 传入的 OHLCV + 因子 DataFrame。
+        factor_cols: 要记录的列名列表，例如 ["rsi_14", "adx_14", "atr_14"]。
+                     不存在或 NaN 的列自动跳过，保持 JSON 紧凑。
+        extra:       额外的标量字段（如参数配置、风控状态），直接合并进快照。
+
+    Returns:
+        JSON 字符串，失败时返回空字符串。
+    """
+    try:
+        snapshot: Dict[str, Any] = {}
+
+        # 因子数值
+        for col in factor_cols:
+            if col not in df.columns:
+                continue
+            v = df[col].iloc[-1]
+            try:
+                if np.isnan(float(v)):
+                    continue
+            except (TypeError, ValueError):
+                continue
+            try:
+                snapshot[col] = round(float(v), 6)
+            except (TypeError, ValueError):
+                pass
+
+        # 额外字段（参数/风控）
+        if extra:
+            for k, v in extra.items():
+                if v is None:
+                    continue
+                snapshot[k] = v
+
+        return _json.dumps(snapshot, ensure_ascii=False)
+    except Exception:
+        return ""

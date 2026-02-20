@@ -73,11 +73,11 @@ AVAILABLE_STRATEGIES = {
 }
 
 AVAILABLE_FACTOR_NAMES = [
-    'adx', 'atr', 'atr_percentile', 'bb', 'bb_width', 'beta', 'cci', 'chop', 'cnt', 'cord',
+    'adx', 'atr', 'atr_percentile', 'bb', 'bb_width', 'beta', 'candle_shape', 'cci', 'chop', 'cnt', 'cord',
     'corr', 'ema', 'er', 'funding_percentile', 'funding_volatility', 'hurst', 'imax', 'imin',
-    'imxd', 'kdj', 'klen', 'klow', 'kmid', 'ksft', 'kup', 'logvol', 'ma', 'macd', 'max',
+    'imxd', 'kc', 'kdj', 'klen', 'klow', 'kmid', 'ksft', 'kup', 'logvol', 'ma', 'macd', 'max',
     'mfi', 'min', 'obv', 'price_acceleration', 'qtld', 'qtlu', 'rank', 'roc', 'rsi', 'rsv',
-    'sma', 'std', 'sum', 'vma', 'vstd', 'vsum', 'vwap', 'wvma', 'zscore_price',
+    'sma', 'std', 'stoch_rsi', 'sum', 'ttm_squeeze', 'vma', 'vstd', 'vsum', 'vwap', 'wvma', 'zscore_price',
 ]
 
 _FUNDING_RATE_STRATEGIES = {"funding_rate_arbitrage", "agent_futures"}
@@ -251,8 +251,8 @@ def parse_args():
     parser.add_argument(
         "--balance",
         type=float,
-        default=10000.0,
-        help="初始余额 USDT (default: 10000)",
+        default=1000.0,
+        help="初始余额 USDT (default: 1000)",
     )
     parser.add_argument(
         "--interval",
@@ -549,6 +549,24 @@ class BacktestEngine:
                 "reasoning": agent_reasoning,
             }
 
+            # Factor snapshot — 直接从策略返回值中取，策略本身负责构建。
+            # result["factors_json"] 由 adaptive_trend_fusion (及其他支持的策略) 提供。
+            factors_json: str = result.get("factors_json") or ""
+            if factors_json:
+                decision_record["factors_json"] = factors_json
+
+            # Backfill factors_json to any executions at this bar (e.g., TP/SL fills in process_bar)
+            if factors_json:
+                try:
+                    user_db.trades.set_factors_json(
+                        symbol=self.symbol,
+                        timestamp=ts,
+                        factors_json=factors_json,
+                        only_if_empty=True,
+                    )
+                except Exception:
+                    pass
+
             # Extract per-bar diag reason (useful when a strategy "doesn't trade")
             try:
                 meta = result.get("meta") or {}
@@ -622,6 +640,22 @@ class BacktestEngine:
 
                     notional = fill_price * order["quantity"]
                     fee = float(main_order.get("fee", 0))
+
+                    # Backfill factors_json to the executed_trades row for this order.
+                    # (sim_client syncs executed_trades first, then we patch in factors.)
+                    if factors_json:
+                        try:
+                            oid = main_order.get("orderId")
+                            if oid is not None:
+                                user_db.trades.set_factors_json(
+                                    order_id=int(oid),
+                                    symbol=self.symbol,
+                                    timestamp=ts,
+                                    factors_json=factors_json,
+                                    only_if_empty=False,
+                                )
+                        except Exception:
+                            pass
 
                     # executed_trades 已由 sim_client._sync_trade 自动同步到 user_db
                     # 这里只需补充 trade_log（策略级日志）
@@ -783,7 +817,8 @@ def generate_report(
     Outputs to workdir/binance_backtest_reports/<strategy>_<symbol>_<ts>/:
       - trades.csv        — all executed_trades rows
       - equity_curve.csv  — full equity curve
-      - report.txt        — comprehensive text analysis
+      - report.md         — detailed Markdown report (with charts)
+      - report.txt        — legacy text report (for quick terminal viewing)
     Returns the report directory path.
     """
     import csv
@@ -806,9 +841,25 @@ def generate_report(
         cols = [d[0] for d in cur.description]
         return [dict(zip(cols, r)) for r in cur.fetchall()]
 
-    trades_rows   = _rows("SELECT * FROM executed_trades ORDER BY timestamp ASC")
-    equity_rows   = _rows("SELECT * FROM equity_curve    ORDER BY timestamp ASC")
+    trades_rows   = _rows("SELECT * FROM executed_trades    ORDER BY timestamp ASC")
+    equity_rows   = _rows("SELECT * FROM equity_curve       ORDER BY timestamp ASC")
     conn.close()
+
+    import json as _json
+
+    def _get_factor(fd: dict, name: str):
+        """Look up a factor value from a factors_json dict.
+
+        Keys in factors_json carry a period suffix (e.g. ``rsi_14``, ``er_60``).
+        This helper tries the exact key first, then falls back to the first key
+        that begins with ``name + '_'``.
+        """
+        if name in fd:
+            return fd[name]
+        for k, v in fd.items():
+            if k.startswith(name + "_"):
+                return v
+        return None
 
     # ── 1. Save trades.csv ─────────────────────────────────────────────────
     trades_csv = report_dir / "trades.csv"
@@ -817,6 +868,35 @@ def generate_report(
             w = csv.DictWriter(f, fieldnames=list(trades_rows[0].keys()))
             w.writeheader()
             w.writerows(trades_rows)
+
+    # ── 1b. Save trades_with_factors.csv ───────────────────────────────────
+    trades_factors_csv = report_dir / "trades_with_factors.csv"
+    if trades_rows:
+        factor_cols = [
+            "rsi", "adx", "plus_di", "minus_di",
+            "er", "chop", "mfi",
+            "bb_width", "vwap",
+            "roc_macro", "hurst",
+        ]
+        rows_out: List[dict] = []
+        for t in trades_rows:
+            fj = t.get("factors_json") or ""
+            try:
+                fd = _json.loads(fj) if fj else {}
+                if not isinstance(fd, dict):
+                    fd = {}
+            except Exception:
+                fd = {}
+            out = dict(t)
+            for c in factor_cols:
+                out[c] = _get_factor(fd, c)
+            rows_out.append(out)
+        if rows_out:
+            fieldnames = list(rows_out[0].keys())
+            with open(trades_factors_csv, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=fieldnames)
+                w.writeheader()
+                w.writerows(rows_out)
 
     # ── 2. Save equity_curve.csv ───────────────────────────────────────────
     equity_csv = report_dir / "equity_curve.csv"
@@ -1026,7 +1106,7 @@ def generate_report(
         k = t.get("order_type") or "UNKNOWN"
         exit_types[k] = exit_types.get(k, 0) + 1
 
-    # ── 4. Build report.txt ────────────────────────────────────────────────
+    # ── 4. Build report.txt (legacy) ──────────────────────────────────────
     lines: List[str] = []
 
     def L(s: str = ""):   lines.append(s)
@@ -1196,12 +1276,270 @@ def generate_report(
     with open(report_txt, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
+    # ── 5. Charts + report.md (preferred) ─────────────────────────────────
+    md_lines: List[str] = []
+    def MD(s: str = ""):  # noqa: N802
+        md_lines.append(s)
+
+    # Charts (best-effort)
+    price_png = report_dir / "price_trades.png"
+    equity_png = report_dir / "equity_curve.png"
+    charts_ok = {"price": False, "equity": False}
+
+    try:
+        import pandas as pd  # type: ignore
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt  # type: ignore
+
+        # Build price series from all_bars
+        bars_df = pd.DataFrame(all_bars) if all_bars else pd.DataFrame()
+        if not bars_df.empty and "timestamp" in bars_df.columns:
+            bars_df["timestamp"] = pd.to_datetime(bars_df["timestamp"], errors="coerce")
+            bars_df = bars_df.dropna(subset=["timestamp"]).sort_values("timestamp")
+        if not bars_df.empty and "close" in bars_df.columns:
+            trades_df = pd.DataFrame(trades_rows) if trades_rows else pd.DataFrame()
+            if not trades_df.empty and "timestamp" in trades_df.columns:
+                trades_df["timestamp"] = pd.to_datetime(trades_df["timestamp"], errors="coerce")
+                trades_df = trades_df.dropna(subset=["timestamp"]).sort_values("timestamp")
+
+            # Derive a clean event label for plotting (BUY / SELL / CLOSE)
+            def _event_label(row) -> str:
+                sig = str(row.get("signal") or "").upper()
+                if sig in ("BUY", "SELL", "CLOSE"):
+                    return sig
+                pb = _f(row.get("position_before", 0))
+                pa = _f(row.get("position_after", 0))
+                if abs(pb) < eps and abs(pa) > eps:
+                    return "BUY" if pa > 0 else "SELL"
+                if abs(pb) > eps and abs(pa) < eps:
+                    return "CLOSE"
+                return "OTHER"
+
+            if not trades_df.empty:
+                trades_df["event"] = trades_df.apply(_event_label, axis=1)
+
+            fig, ax = plt.subplots(figsize=(14, 6))
+            ax.plot(bars_df["timestamp"], bars_df["close"].astype(float), linewidth=1.2, color="#1f2937", label="Close")
+
+            if not trades_df.empty:
+                marker_cfg = {
+                    "BUY":   dict(marker="^", color="#16a34a", s=55, label="BUY"),
+                    "SELL":  dict(marker="v", color="#dc2626", s=55, label="SELL"),
+                    "CLOSE": dict(marker="o", color="#facc15", s=35, label="CLOSE"),
+                }
+                for ev, cfg in marker_cfg.items():
+                    sub = trades_df[trades_df["event"] == ev]
+                    if not sub.empty:
+                        ax.scatter(sub["timestamp"], sub["price"].astype(float), **cfg, alpha=0.9, zorder=3)
+
+            ax.set_title(f"{args.strategy} — {args.symbol} price with BUY/SELL/CLOSE")
+            ax.set_xlabel("Time")
+            ax.set_ylabel("Price")
+            ax.grid(True, alpha=0.25)
+            ax.legend(loc="best")
+            fig.tight_layout()
+            fig.savefig(price_png, dpi=160)
+            plt.close(fig)
+            charts_ok["price"] = True
+
+        # Equity curve + cumulative return
+        eq_df = pd.DataFrame(equity_rows) if equity_rows else pd.DataFrame()
+        if not eq_df.empty and "timestamp" in eq_df.columns and "equity" in eq_df.columns:
+            eq_df["timestamp"] = pd.to_datetime(eq_df["timestamp"], errors="coerce")
+            eq_df = eq_df.dropna(subset=["timestamp"]).sort_values("timestamp")
+            eq_df["equity"] = eq_df["equity"].astype(float)
+            if initial_equity and initial_equity > 0:
+                eq_df["cum_return_pct"] = (eq_df["equity"] / float(initial_equity) - 1.0) * 100.0
+            else:
+                eq_df["cum_return_pct"] = 0.0
+
+            fig, ax1 = plt.subplots(figsize=(14, 6))
+            ax1.plot(eq_df["timestamp"], eq_df["equity"], color="#2563eb", linewidth=1.4, label="Equity (USDT)")
+            ax1.set_ylabel("Equity (USDT)")
+            ax1.grid(True, alpha=0.25)
+
+            ax2 = ax1.twinx()
+            ax2.plot(eq_df["timestamp"], eq_df["cum_return_pct"], color="#7c3aed", linewidth=1.2, alpha=0.85, label="Cumulative return (%)")
+            ax2.set_ylabel("Cumulative return (%)")
+
+            ax1.set_title(f"{args.strategy} — {args.symbol} equity & cumulative return")
+            ax1.set_xlabel("Time")
+
+            # Combined legend
+            h1, l1 = ax1.get_legend_handles_labels()
+            h2, l2 = ax2.get_legend_handles_labels()
+            ax1.legend(h1 + h2, l1 + l2, loc="best")
+
+            fig.tight_layout()
+            fig.savefig(equity_png, dpi=160)
+            plt.close(fig)
+            charts_ok["equity"] = True
+    except Exception:
+        # Charts are optional; keep report generation robust
+        pass
+
+    def _md_table(headers: List[str], rows: List[List[str]]) -> List[str]:
+        if not headers:
+            return []
+        out = []
+        out.append("| " + " | ".join(headers) + " |")
+        out.append("| " + " | ".join(["---"] * len(headers)) + " |")
+        for r in rows:
+            out.append("| " + " | ".join(r) + " |")
+        return out
+
+    MD("## Backtest Report")
+    MD()
+    MD(f"- **Generated (UTC)**: `{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}`")
+    MD(f"- **Strategy**: `{args.strategy}`")
+    MD(f"- **Symbol**: `{args.symbol}`")
+    MD(f"- **Interval**: `{args.interval}`")
+    MD(f"- **Period**: `{args.start}` → `{args.end}`")
+    MD()
+
+    MD("## Summary")
+    summary_rows = [
+        ["Initial equity (USDT)", f"{initial_equity:.4f}"],
+        ["Final equity (USDT)", f"{final_equity:.4f}"],
+        ["Total return (%)", f"{total_return_pct:+.4f}"],
+        ["Annualized return (%)", f"{annualized_return:+.4f}"],
+        ["Realized PnL (USDT)", f"{total_pnl:+.4f}"],
+        ["Fees paid (USDT)", f"{total_fee:.4f}"],
+        ["Net PnL after fee (USDT)", f"{(total_pnl - total_fee):+.4f}"],
+        ["Sharpe (ann.)", f"{sharpe:.4f}"],
+        ["Max drawdown (%)", f"{max_dd * 100:.4f}"],
+        ["Profit factor", f"{profit_factor:.4f}"],
+        ["Trades (PnL-tracked)", f"{n_pnl}"],
+        ["Win rate (%)", f"{win_rate:.2f}"],
+    ]
+    md_lines.extend(_md_table(["Metric", "Value"], summary_rows))
+    MD()
+
+    if charts_ok["price"] or charts_ok["equity"]:
+        MD("## Charts")
+        if charts_ok["price"]:
+            MD(f"### Price with BUY/SELL/CLOSE")
+            MD(f"![]({price_png.name})")
+            MD()
+        if charts_ok["equity"]:
+            MD(f"### Equity & cumulative return")
+            MD(f"![]({equity_png.name})")
+            MD()
+    else:
+        MD("## Charts")
+        MD("- (Charts generation skipped — missing optional plotting dependencies.)")
+        MD()
+
+    MD("## Trades")
+    trades_stat_rows = [
+        ["Total executions", str(len(trades_rows))],
+        ["Open trades", str(len(open_trades))],
+        ["Close trades", str(len(close_trades))],
+        ["Long opens", str(long_opens)],
+        ["Short opens", str(short_opens)],
+        ["Avg leverage", f"{avg_leverage:.2f}x"],
+        ["Avg notional", f"{avg_notional:.2f}"],
+        ["Max notional", f"{max_notional:.2f}"],
+        ["Max consecutive wins", str(max_cw)],
+        ["Max consecutive losses", str(max_cl)],
+    ]
+    md_lines.extend(_md_table(["Item", "Value"], trades_stat_rows))
+    MD()
+
+    if daily_pnl:
+        MD("## Daily PnL")
+        drows = []
+        for day in sorted(daily_pnl):
+            p = daily_pnl[day]
+            drows.append([day, f"{p:+.4f}", "PROFIT" if p > 0 else ("LOSS" if p < 0 else "FLAT")])
+        md_lines.extend(_md_table(["Date", "PnL (USDT)", "Direction"], drows))
+        MD()
+
+    if trade_pairs:
+        MD("## Trade pairs (entry → exit)")
+        rows = []
+        for i, p in enumerate(trade_pairs, 1):
+            rows.append([
+                str(i),
+                p["entry_ts"],
+                p["exit_ts"],
+                p["side"],
+                f"{p['entry_price']:.2f}",
+                f"{p['exit_price']:.2f}",
+                f"{p['hold_mins']:.0f}",
+                f"{p['pnl']:+.4f}",
+                str(p.get("exit_type", "")),
+            ])
+        md_lines.extend(_md_table(
+            ["#", "Entry", "Exit", "Dir", "EntryPx", "ExitPx", "Hold(min)", "PnL", "ExitType"],
+            rows,
+        ))
+        MD()
+
+    if trades_rows:
+        MD("## Full execution log")
+        rows = []
+        for i, t in enumerate(sorted(trades_rows, key=lambda x: x["timestamp"]), 1):
+            rpnl = t.get("realized_pnl")
+            fj = t.get("factors_json") or ""
+            try:
+                fd = _json.loads(fj) if fj else {}
+                if not isinstance(fd, dict):
+                    fd = {}
+            except Exception:
+                fd = {}
+            def _fmt(x, nd=4):
+                try:
+                    if x is None:
+                        return ""
+                    return f"{float(x):.{nd}f}"
+                except Exception:
+                    return ""
+            rows.append([
+                str(i),
+                t["timestamp"],
+                str(t.get("side", "")),
+                str(t.get("signal", "")),
+                f"{float(t.get('price', 0) or 0):.2f}",
+                f"{float(t.get('quantity', 0) or 0):.5f}",
+                str(int(t.get("leverage", 1) or 1)),
+                (f"{float(rpnl):+.4f}" if rpnl is not None else ""),
+                f"{float(t.get('fee', 0) or 0):.4f}",
+                _fmt(_get_factor(fd, "rsi"), 2),
+                _fmt(_get_factor(fd, "adx"), 2),
+                _fmt(_get_factor(fd, "er"), 3),
+                _fmt(_get_factor(fd, "chop"), 2),
+                _fmt(_get_factor(fd, "mfi"), 2),
+                _fmt(_get_factor(fd, "roc"), 4),
+                _fmt(_get_factor(fd, "hurst"), 3),
+                (t.get("note") or "")[:40],
+            ])
+        md_lines.extend(_md_table(
+            ["#", "Timestamp", "Side", "Signal", "Price", "Qty", "Lev", "PnL", "Fee",
+             "RSI", "ADX", "ER", "CHOP", "MFI", "ROC", "HURST",
+             "Note"],
+            rows,
+        ))
+        MD()
+
+    report_md = report_dir / "report.md"
+    with open(report_md, "w", encoding="utf-8") as f:
+        f.write("\n".join(md_lines))
+
     print(f"\n{'='*72}")
     print(f"  REPORT SAVED → {report_dir}")
     print(f"    trades.csv      : {len(trades_rows)} rows")
+    if trades_rows:
+        print(f"    trades_with_factors.csv: {len(trades_rows)} rows")
     if equity_rows:
         print(f"    equity_curve.csv: {len(equity_rows)} rows")
-    print(f"    report.txt      : {len(lines)} lines")
+    if price_png.exists():
+        print(f"    price_trades.png: 1 file")
+    if equity_png.exists():
+        print(f"    equity_curve.png: 1 file")
+    print(f"    report.md       : {len(md_lines)} lines")
+    print(f"    report.txt      : {len(lines)} lines (legacy)")
     print(f"{'='*72}\n")
 
     return str(report_dir)

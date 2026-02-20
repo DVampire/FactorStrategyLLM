@@ -16,6 +16,8 @@ class StrategyDecisionsDatabase(Database):
         "leverage", "quantity", "notional", "take_profit", "stop_loss",
         "score", "hold_bars", "cooldown", "consecutive_losses",
         "status", "note", "reasoning",
+        # JSON string of per-bar factor snapshot (for backtest analysis)
+        "factors_json",
         "agent_active_strategy", "agent_reasoning",
         "agent_hold_bars_remaining", "agent_period_pnl_pct",
         "agent_period_trades", "agent_pending_switch",
@@ -45,6 +47,7 @@ class StrategyDecisionsDatabase(Database):
                 status                TEXT    DEFAULT '',
                 note                  TEXT    DEFAULT '',
                 reasoning             TEXT    DEFAULT '',
+                factors_json          TEXT    DEFAULT '',
                 agent_active_strategy TEXT    DEFAULT '',
                 agent_reasoning       TEXT    DEFAULT '',
                 agent_hold_bars_remaining INTEGER DEFAULT 0,
@@ -53,6 +56,15 @@ class StrategyDecisionsDatabase(Database):
                 agent_pending_switch  INTEGER DEFAULT 0
             )
         """)
+        # For existing DBs, add missing columns safely.
+        try:
+            cur = conn.execute("PRAGMA table_info(strategy_decisions)")
+            existing = {row[1] for row in cur.fetchall()}  # row[1] = name
+            if "factors_json" not in existing:
+                conn.execute("ALTER TABLE strategy_decisions ADD COLUMN factors_json TEXT DEFAULT ''")
+        except Exception:
+            # Best-effort: schema migration should not break runtime.
+            pass
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_strategy_decisions_ts
             ON strategy_decisions (timestamp DESC)

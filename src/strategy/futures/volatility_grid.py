@@ -47,7 +47,7 @@ from src.strategy.types import Strategy
 from src.factor import factor_manager
 from src.strategy.futures._utils import (
     PRICE_COL, DEFAULT_TAKER_FEE, safe_float,
-    calc_position_size, build_order,
+    calc_position_size, build_order, build_factors_json,
 )
 
 
@@ -367,13 +367,27 @@ class VolatilityGridStrategy(Strategy):
             grid_info["paused"] = self._grid_paused
             grid_info["locked"] = self._entry_center is not None
 
+        factors_json = build_factors_json(df, [
+            f"ema_{self.ema_center_period}",
+            f"atr_{self.atr_period}",
+            f"adx_{self.adx_period}",
+        ], extra={
+            "hold_bars": self._hold_bars,
+            "consecutive_losses": self._consecutive_losses,
+            "cooldown_remaining": self._cooldown_remaining,
+            "grid_level": self._current_grid_level,
+        })
+
+        meta = {**result["meta"], "grid": grid_info, "factors_json": factors_json}
+
         return {
             "signal": result["signal"],
             "order": result["order"],
             "leverage": sizing["leverage"],
             "sizing": sizing,
             "atr": atr,
-            "meta": {**result["meta"], "grid": grid_info},
+            "meta": meta,
+            "factors_json": factors_json,
             "risk": {
                 "cooldown_remaining": self._cooldown_remaining,
                 "consecutive_losses": self._consecutive_losses,

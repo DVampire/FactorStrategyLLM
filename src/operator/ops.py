@@ -297,7 +297,7 @@ def if_else(x: pd.Series, y: pd.Series, z: Union[pd.Series, float]) -> pd.Series
     Returns:
         pd.Series: The conditional result
     """
-    return np.where(x != 0, y, z)
+    return pd.Series(np.where(x != 0, y, z), index=x.index)
 
 
 def lt(x: pd.Series, y: Union[pd.Series, float]) -> pd.Series:

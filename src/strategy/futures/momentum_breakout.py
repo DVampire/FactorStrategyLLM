@@ -61,7 +61,7 @@ from src.strategy.types import Strategy
 from src.factor import factor_manager
 from src.strategy.futures._utils import (
     PRICE_COL, VOL_COL, DEFAULT_TAKER_FEE, safe_float,
-    calc_position_size, build_order, compute_trailing_stop,
+    calc_position_size, build_order, compute_trailing_stop, build_factors_json,
 )
 
 
@@ -784,13 +784,33 @@ class MomentumBreakoutStrategy(Strategy):
         )
         trailing_info["trailing_active"] = self._trailing_active
 
+        factors_json = build_factors_json(df, [
+            f"rsi_{self.rsi_period}",
+            f"adx_{self.adx_period}", f"plus_di_{self.adx_period}", f"minus_di_{self.adx_period}",
+            f"atr_{self.atr_period}",
+            f"bb_upper_{self.bb_period}", f"bb_lower_{self.bb_period}", f"bb_middle_{self.bb_period}",
+            f"macd_hist",
+            f"roc_{self.roc_period}",
+            f"ema_{self.ema_trend_period}", f"ema_{self.ema_fast_period}",
+            "obv",
+            f"mfi_{self.mfi_period}",
+        ], extra={
+            "hold_bars": self._hold_bars,
+            "consecutive_losses": self._consecutive_losses,
+            "cooldown_remaining": self._cooldown_remaining,
+        })
+
+        meta = result["meta"]
+        meta["factors_json"] = factors_json
+
         return {
             "signal": result["signal"],
             "order": result["order"],
             "leverage": sizing["leverage"],
             "sizing": sizing,
             "atr": atr,
-            "meta": result["meta"],
+            "meta": meta,
+            "factors_json": factors_json,
             "risk": {
                 "cooldown_remaining": self._cooldown_remaining,
                 "consecutive_losses": self._consecutive_losses,
