@@ -237,50 +237,70 @@ class LiveDataComponent(Component):
             "server": server,
         }
 
+    def _resolve_binance_keys(self) -> tuple:
+        """解析 Binance API Key / Secret：组件输入优先，其次环境变量。
+
+        同时将最终值写入 os.environ，确保进程内所有代码使用一致的 key。
+        """
+        api_key = getattr(self, "binance_api_key", "") or ""
+        api_secret = getattr(self, "binance_api_secret", "") or ""
+        if not api_key.strip():
+            api_key = os.environ.get("BINANCE_API_KEY", "")
+        if not api_secret.strip():
+            api_secret = os.environ.get("BINANCE_API_SECRET", "")
+        api_key = api_key.strip()
+        api_secret = api_secret.strip()
+        if api_key:
+            os.environ["BINANCE_API_KEY"] = api_key
+        if api_secret:
+            os.environ["BINANCE_API_SECRET"] = api_secret
+        return api_key, api_secret
+
     def _register_session(self, base_url: str, session_id: str):
-        """向 API 注册当前 session（幂等，已注册则跳过）。"""
+        """向 API 注册当前 session（若已注册则先移除旧 session 再重新注册）。"""
         import requests as req_lib
 
         port = self.port
-        key = (port, session_id)
-        if key in LiveDataComponent._registered_sessions:
-            return  # 已注册
-
         mode = getattr(self, "mode", "online")
+        api_key, api_secret = "", ""
+        if mode == "online":
+            api_key, api_secret = self._resolve_binance_keys()
+
         payload: dict = {
             "session_id": session_id,
             "mode": mode,
         }
 
         if mode == "online":
-            # 获取 API Key / Secret
-            api_key = getattr(self, "binance_api_key", "") or ""
-            api_secret = getattr(self, "binance_api_secret", "") or ""
-            # 如果组件未填写，尝试环境变量
-            if not api_key.strip():
-                api_key = os.environ.get("BINANCE_API_KEY", "")
-            if not api_secret.strip():
-                api_secret = os.environ.get("BINANCE_API_SECRET", "")
-            payload["api_key"] = api_key.strip()
-            payload["api_secret"] = api_secret.strip()
+            payload["api_key"] = api_key
+            payload["api_secret"] = api_secret
         else:
             payload["initial_balance"] = getattr(self, "sim_initial_balance", 10000.0)
 
         symbols = [s.strip().upper() for s in self.symbols.split(",") if s.strip()]
         payload["symbols"] = symbols
 
+        key = (port, session_id)
         try:
             resp = req_lib.post(f"{base_url}/api/sessions/register", json=payload, timeout=10)
             if resp.ok:
                 LiveDataComponent._registered_sessions[key] = True
             else:
-                # 如果是 "already registered" 类型的错误也算成功
                 body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                detail = body.get("detail", "")
-                if "already" in str(detail).lower() or "exists" in str(detail).lower():
-                    LiveDataComponent._registered_sessions[key] = True
+                detail = str(body.get("detail", "")).lower()
+                if "already" in detail or "exists" in detail:
+                    req_lib.delete(
+                        f"{base_url}/api/sessions/{session_id}",
+                        timeout=5,
+                    )
+                    resp2 = req_lib.post(
+                        f"{base_url}/api/sessions/register",
+                        json=payload, timeout=10,
+                    )
+                    if resp2.ok:
+                        LiveDataComponent._registered_sessions[key] = True
         except Exception:
-            pass  # 注册失败不阻塞，后续请求时会报 401
+            pass
 
     def _get_base_url(self) -> str:
         """获取 API 基础 URL。"""
