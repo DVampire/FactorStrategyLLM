@@ -221,20 +221,20 @@ def parse_args():
     parser.add_argument(
         "--strategy", "-s",
         type=str,
-        default="funding_rate_arbitrage",
+        default="adaptive_trend_fusion",
         choices=list(AVAILABLE_STRATEGIES.keys()),
         help="策略名称 (default: momentum_breakout)",
     )
     parser.add_argument(
         "--start",
         type=str,
-        default="2026-02-10T00:00:00",
+        default="2026-02-15T00:00:00",
         help="回测开始时间 (UTC), e.g. 2026-02-10T00:00",
     )
     parser.add_argument(
         "--end",
         type=str,
-        default="2026-02-17T00:00:00",
+        default="2026-02-20T00:00:00",
         help="回测结束时间 (UTC), e.g. 2026-02-17T00:00",
     )
     parser.add_argument(
