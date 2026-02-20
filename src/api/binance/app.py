@@ -231,6 +231,54 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
         return {"status": "ok", "session_id": session_id}
 
+    @app.get("/api/sessions/{session_id}/status", tags=["Session"])
+    async def session_status(session_id: str):
+        """Return the current status of a session."""
+        session = session_manager.get_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        return {
+            "session_id": session.session_id,
+            "mode": session.mode,
+            "paused": session.paused,
+            "symbols": session.symbols,
+        }
+
+    @app.post("/api/sessions/{session_id}/stop", tags=["Session"])
+    async def stop_session(session_id: str):
+        """Pause a session: stop WebSocket streams and strategy will auto-pause."""
+        session = session_manager.get_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        session.paused = True
+        if session.mode == "online" and hasattr(session.client, "stop_websocket"):
+            try:
+                session.client.stop_websocket()
+            except Exception as e:
+                logger.warning("[App] stop_websocket failed for %s: %s", session_id, e)
+        if hasattr(session.user_db, "stop_collecting"):
+            try:
+                session.user_db.stop_collecting()
+            except Exception:
+                pass
+        logger.info("[App] Session %s stopped (paused=True)", session_id)
+        return {"status": "ok", "session_id": session_id, "paused": True}
+
+    @app.post("/api/sessions/{session_id}/start", tags=["Session"])
+    async def start_session(session_id: str):
+        """Resume a paused session: restart WebSocket streams and unblock strategy."""
+        session = session_manager.get_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        session.paused = False
+        if session.mode == "online" and hasattr(session.client, "start_websocket"):
+            try:
+                session.client.start_websocket(session.symbols or symbols)
+            except Exception as e:
+                logger.warning("[App] start_websocket failed for %s: %s", session_id, e)
+        logger.info("[App] Session %s started (paused=False)", session_id)
+        return {"status": "ok", "session_id": session_id, "paused": False}
+
     # =======================================================================
     # OHLCV endpoints (shared, no auth)
     # =======================================================================

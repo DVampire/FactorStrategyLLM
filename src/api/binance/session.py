@@ -30,6 +30,7 @@ class TradingSession:
     client: object  # BinanceFuturesOnlineClient | BinanceFuturesSimulatedClient
     user_db: UserDatabaseManager
     symbols: List[str] = field(default_factory=list)
+    paused: bool = False
 
 
 # 向后兼容别名
@@ -156,7 +157,12 @@ class SessionManager:
         """Return a summary of all registered sessions."""
         with self._lock:
             return [
-                {"session_id": s.session_id, "mode": s.mode, "symbols": s.symbols}
+                {
+                    "session_id": s.session_id,
+                    "mode": s.mode,
+                    "symbols": s.symbols,
+                    "paused": s.paused,
+                }
                 for s in self._sessions.values()
             ]
 

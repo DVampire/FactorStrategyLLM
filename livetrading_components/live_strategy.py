@@ -275,6 +275,27 @@ class _StrategyRunner:
         needs_funding_rate = self.strategy_name in _FUNDING_RATE_STRATEGIES
 
         while not self._stop_event.is_set():
+            # ── 0. 检查 session 状态（暂停 / 已删除）───────────
+            if self.session_id:
+                try:
+                    _st_resp = requests.get(
+                        f"{self.api_url}/api/sessions/{self.session_id}/status",
+                        timeout=5,
+                    )
+                    if _st_resp.status_code == 404:
+                        self._append_log({
+                            "timestamp": datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                            "symbol": self.symbol,
+                            "status": "SESSION_REMOVED",
+                            "note": "Session 已被移除，策略循环终止",
+                        })
+                        break
+                    if _st_resp.ok and _st_resp.json().get("paused"):
+                        self._stop_event.wait(3)
+                        continue
+                except Exception:
+                    pass
+
             tick_start = time.time()
             entry: Dict[str, Any] = {
                 "timestamp": datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),

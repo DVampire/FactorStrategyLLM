@@ -86,6 +86,20 @@ tailwind.config = {
           <option value="10080">7D</option>
         </select>
       </div>
+      <div id="sessionControls" class="flex items-center gap-2">
+        <button id="btnStop" onclick="stopSession()"
+          class="px-3 py-1 rounded-lg text-xs font-semibold bg-red-500/15 text-red-400 border border-red-500/30 hover:bg-red-500/25 transition-all cursor-pointer"
+          title="Stop strategy & data streams">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" class="inline -mt-px mr-0.5"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>
+          Stop
+        </button>
+        <button id="btnRestart" onclick="restartSession()"
+          class="px-3 py-1 rounded-lg text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/25 transition-all cursor-pointer"
+          title="Restart strategy & data streams">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" class="inline -mt-px mr-0.5"><path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 105.64-11.36L1 10"/></svg>
+          Restart
+        </button>
+      </div>
       <div id="statusDot" class="flex items-center gap-1.5 text-xs text-slate-400">
         <span class="w-2 h-2 rounded-full bg-emerald-500 pulse-dot"></span>
         <span id="statusText">Connected</span>
@@ -335,6 +349,86 @@ let returnsSeries = null;
 let priceTradesChart = null;
 let priceTradesSeries = null;
 let tradeMarkersData = [];
+let sessionPaused = false;
+
+// ── Session Control ──────────────────────────────────
+async function stopSession() {
+  if (!SESSION_ID) { alert('No session ID'); return; }
+  const btn = document.getElementById('btnStop');
+  btn.disabled = true; btn.textContent = '...';
+  try {
+    const resp = await fetch(`${API_BASE}/api/sessions/${SESSION_ID}/stop`, { method: 'POST' });
+    if (resp.ok) {
+      sessionPaused = true;
+      updateSessionUI();
+    } else {
+      const err = await resp.json().catch(() => ({}));
+      alert('Stop failed: ' + (err.detail || resp.status));
+    }
+  } catch(e) { alert('Stop error: ' + e.message); }
+  btn.disabled = false;
+  btn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" class="inline -mt-px mr-0.5"><rect x="6" y="6" width="12" height="12" rx="1"/></svg> Stop';
+}
+
+async function restartSession() {
+  if (!SESSION_ID) { alert('No session ID'); return; }
+  const btn = document.getElementById('btnRestart');
+  btn.disabled = true; btn.textContent = '...';
+  try {
+    const resp = await fetch(`${API_BASE}/api/sessions/${SESSION_ID}/start`, { method: 'POST' });
+    if (resp.ok) {
+      sessionPaused = false;
+      updateSessionUI();
+    } else {
+      const err = await resp.json().catch(() => ({}));
+      alert('Restart failed: ' + (err.detail || resp.status));
+    }
+  } catch(e) { alert('Restart error: ' + e.message); }
+  btn.disabled = false;
+  btn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" class="inline -mt-px mr-0.5"><path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 105.64-11.36L1 10"/></svg> Restart';
+}
+
+function updateSessionUI() {
+  const dot = document.querySelector('#statusDot span:first-child');
+  const text = document.getElementById('statusText');
+  const stopBtn = document.getElementById('btnStop');
+  const restartBtn = document.getElementById('btnRestart');
+  if (sessionPaused) {
+    dot.className = 'w-2 h-2 rounded-full bg-amber-500 pulse-dot';
+    text.textContent = 'Paused';
+    text.className = 'text-amber-400';
+    stopBtn.style.opacity = '0.4';
+    stopBtn.style.pointerEvents = 'none';
+    restartBtn.style.opacity = '1';
+    restartBtn.style.pointerEvents = 'auto';
+  } else {
+    dot.className = 'w-2 h-2 rounded-full bg-emerald-500 pulse-dot';
+    text.textContent = 'Connected';
+    text.className = '';
+    stopBtn.style.opacity = '1';
+    stopBtn.style.pointerEvents = 'auto';
+    restartBtn.style.opacity = '0.4';
+    restartBtn.style.pointerEvents = 'none';
+  }
+}
+
+async function pollSessionStatus() {
+  if (!SESSION_ID) return;
+  try {
+    const resp = await fetch(`${API_BASE}/api/sessions/${SESSION_ID}/status`);
+    if (resp.ok) {
+      const data = await resp.json();
+      sessionPaused = !!data.paused;
+      updateSessionUI();
+    } else if (resp.status === 404) {
+      sessionPaused = true;
+      updateSessionUI();
+      const dot = document.querySelector('#statusDot span:first-child');
+      dot.className = 'w-2 h-2 rounded-full bg-red-500';
+      document.getElementById('statusText').textContent = 'Removed';
+    }
+  } catch(e) {}
+}
 
 // 时间戳解析: 兼容 Safari (需要 ISO 8601 'T' 分隔符)
 function parseTS(ts) {
@@ -353,6 +447,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   initChart();
   initReturnsChart();
   initPriceTradesChart();
+  await pollSessionStatus();
   await refreshAll();
   refreshTimer = setInterval(refreshAll, REFRESH_MS);
 });
@@ -1012,6 +1107,7 @@ function renderPerformanceCharts(perfRes, ohlcvData) {
 // Refresh All — 仅调两个接口: OHLCV(shared) + performance(session)
 async function refreshAll() {
   try {
+    await pollSessionStatus();
     const [ohlcvRes, perfRes] = await Promise.all([
       fetch(`${API_BASE}/api/ohlcv/${currentSymbol}?window=${currentWindow}`).then(r => r.ok ? r.json() : null).catch(() => null),
       fetch(`${API_BASE}/api/dashboard/performance?symbol=${currentSymbol}&window=${currentWindow}`, {headers: SESSION_HEADERS}).then(r => r.ok ? r.json() : null).catch(() => null),
