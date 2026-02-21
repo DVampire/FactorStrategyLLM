@@ -78,6 +78,7 @@ AVAILABLE_FACTOR_NAMES = [
     'imxd', 'kc', 'kdj', 'klen', 'klow', 'kmid', 'ksft', 'kup', 'logvol', 'ma', 'macd', 'max',
     'mfi', 'min', 'obv', 'price_acceleration', 'qtld', 'qtlu', 'rank', 'roc', 'rsi', 'rsv',
     'sma', 'std', 'stoch_rsi', 'sum', 'ttm_squeeze', 'vma', 'vstd', 'vsum', 'vwap', 'wvma', 'zscore_price',
+    'kama', 'hma', 'supertrend',
 ]
 
 _FUNDING_RATE_STRATEGIES = {"funding_rate_arbitrage", "agent_futures"}
