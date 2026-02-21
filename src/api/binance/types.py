@@ -144,6 +144,7 @@ class FuturesOrderWithTPSLRequest(BaseModel):
     tp_sl_mode: TPSLMode = Field(TPSLMode.ROI, description="PRICE / ROI / PNL")
     take_profit: Optional[float] = Field(None, description="TP value")
     stop_loss: Optional[float] = Field(None, description="SL value")
+    signal: Optional[str] = Field(None, description="策略信号名称 (LONG / SHORT / CLOSE / HOLD)")
 
     class Config:
         populate_by_name = True

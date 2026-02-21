@@ -30,6 +30,7 @@ from src.api.binance.types import (
     OHLCVResponse,
     FuturesOrderWithTPSLRequest,
     OrderSide,
+    TPSLMode,
     TradeRecord,
     TradeStatsResponse,
     SessionRegisterRequest,
@@ -469,7 +470,7 @@ def create_app(
     async def place_order_with_tpsl(
         req: FuturesOrderWithTPSLRequest,
         strategy_name: str = Query("", description="策略名称（自动记录到 trade_log）"),
-        signal: str = Query("", description="策略信号: BUY / SELL / CLOSE / HOLD"),
+        signal: str = Query("", description="策略信号: LONG / SHORT / CLOSE / HOLD"),
         position_before: Optional[float] = Query(None, description="下单前仓位数量（可选）"),
         note: str = Query("", description="备注（可选）"),
         session: TradingSession = Depends(get_session),
@@ -533,7 +534,7 @@ def create_app(
                     if is_reduce:
                         auto_signal = "CLOSE"
                     else:
-                        auto_signal = req.side.value
+                        auto_signal = req.signal or req.side.value
 
                 now_ts = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                 fee_total = float(main_order.get("fee", 0) or 0)
@@ -622,7 +623,9 @@ def create_app(
 
                     # OPEN record (remaining qty)
                     if open_qty > 1e-12:
-                        open_signal = req.side.value
+                        open_signal = req.signal or req.side.value
+                        tp_log_val = req.take_profit if req.tp_sl_mode == TPSLMode.ROI else result.get("tp_trigger_price")
+                        sl_log_val = req.stop_loss if req.tp_sl_mode == TPSLMode.ROI else result.get("sl_trigger_price")
                         open_record = {
                             "timestamp": now_ts,
                             "symbol": req.symbol.upper(),
@@ -633,8 +636,8 @@ def create_app(
                             "price": fill_price,
                             "leverage": lev,
                             "notional": round(fill_price * open_qty, 4),
-                            "take_profit": result.get("tp_trigger_price"),
-                            "stop_loss": result.get("sl_trigger_price"),
+                            "take_profit": tp_log_val,
+                            "stop_loss": sl_log_val,
                             "position_before": round(pos_after_close, 8),
                             "position_after": round(pos_after, 8),
                             "entry_price": result.get("entry_price") or fill_price,
@@ -651,6 +654,8 @@ def create_app(
                 # ── 3) 普通开仓/加仓：单条记录 ─────────────────────
                 else:
                     resolved_entry_price = result.get("entry_price") or fill_price
+                    tp_log_val = req.take_profit if req.tp_sl_mode == TPSLMode.ROI else result.get("tp_trigger_price")
+                    sl_log_val = req.stop_loss if req.tp_sl_mode == TPSLMode.ROI else result.get("sl_trigger_price")
                     trade_record = {
                         "timestamp": now_ts,
                         "symbol": req.symbol.upper(),
@@ -661,8 +666,8 @@ def create_app(
                         "price": fill_price,
                         "leverage": lev,
                         "notional": round(notional, 4),
-                        "take_profit": result.get("tp_trigger_price"),
-                        "stop_loss": result.get("sl_trigger_price"),
+                        "take_profit": tp_log_val,
+                        "stop_loss": sl_log_val,
                         "position_before": pos_before,
                         "position_after": round(pos_after, 8),
                         "entry_price": resolved_entry_price,
@@ -713,8 +718,8 @@ def create_app(
                         "pnl_roi_pct": roi_pct,
                         "leverage": lev_val,
                         "margin_type": margin_type.upper(),
-                        "take_profit": result.get("tp_trigger_price"),
-                        "stop_loss": result.get("sl_trigger_price"),
+                        "take_profit": (req.take_profit if req.tp_sl_mode == TPSLMode.ROI else result.get("tp_trigger_price")),
+                        "stop_loss": (req.stop_loss if req.tp_sl_mode == TPSLMode.ROI else result.get("sl_trigger_price")),
                     }
                     sdb.insert_position(pos_record)
             except Exception as ex:
@@ -758,7 +763,7 @@ def create_app(
         start: Optional[str] = Query(None, description="起始时间 (UTC)"),
         end: Optional[str] = Query(None, description="结束时间 (UTC)"),
         strategy_name: Optional[str] = Query(None, description="按策略名称过滤"),
-        signal: Optional[str] = Query(None, description="按信号过滤: BUY / SELL / CLOSE"),
+        signal: Optional[str] = Query(None, description="按信号过滤: LONG / SHORT / CLOSE"),
         session: TradingSession = Depends(get_session),
     ):
         """查询交易记录列表。"""

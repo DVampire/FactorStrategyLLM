@@ -719,14 +719,14 @@ class MeanReversionStrategy(Strategy):
 
         if result["signal"] == "CLOSE" and self.flip_mode == "close_then_wait":
             self._reverse_cooldown_remaining = int(self.reverse_cooldown_bars)
-        if result["signal"] in ("BUY", "SELL"):
+        if result["signal"] in ("LONG", "SHORT"):
             self._entry_price = price
             self._best_price = price
 
         # 5. Trailing Stop Info
         effective_pos = current_pos
-        if result["signal"] == "BUY": effective_pos = sizing["quantity"]
-        elif result["signal"] == "SELL": effective_pos = -sizing["quantity"]
+        if result["signal"] == "LONG": effective_pos = sizing["quantity"]
+        elif result["signal"] == "SHORT": effective_pos = -sizing["quantity"]
         
         trailing_info, self._best_price = compute_trailing_stop(
             effective_pos, price, atr, self.atr_sl_multiplier,

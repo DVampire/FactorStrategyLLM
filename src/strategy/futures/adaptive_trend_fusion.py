@@ -4,41 +4,41 @@
 一个保守的多因子趋势跟踪策略，针对 BTC 永续合约的稳定、低风险盈利进行优化。
 
 设计理念: **少交易、交易好、让盈利奔跑（在 1m 上优先捕捉 squeeze→breakout 的"少数爆发行情"）**
-  - 仅在趋势方向明确时入场（KAMA 自适应趋势过滤 + HMA 交叉 + Supertrend 确认）
+  - 仅在趋势方向明确时入场（EMA 快慢线排列 + 宏观 EMA 方向一致）
   - 需要多个入场条件同时满足（评分系统，而非单一指标）
-  - 默认使用追踪止损 — 不设固定止盈，让盈利在趋势中持续奔跑
+  - 默认使用 ROI 模式 TP/SL（与 Binance 平台一致）
   - 1m 重点优化：从"压缩禁止交易"升级为"压缩识别→放量突破入场"
-  - 可选固定止盈止损模式（更偏波段），并报告扣除手续费后的实际风险回报比
+  - 可选固定止盈止损 / 追踪止损模式
   - 内置风控机制：止损后冷却、连续亏损暂停（带自动超时重置，防止永久锁死）
   - 手续费/滑点模型，计算真实有效的风险回报比
 
 信号生成（多因子评分系统）:
   1. 市场状态检测: squeeze（BB Width 低位持续）→ 进入"待发射"状态
   2. squeeze breakout 入场（优先级最高）: BB Width 扩张 + 放量 + 突破 swing high/low
-  3. 趋势方向判定（趋势延续模式）: 价格 vs EMA(100) + EMA(20/50) 排列
-  4. 方向偏置过滤: VWAP(100) / 宏观 EMA(500) 方向一致才允许入场
+  3. 趋势方向判定（趋势延续模式）: 价格 vs EMA 慢线 + EMA 快/慢线排列
+  4. 方向偏置过滤: VWAP / 宏观 EMA / ROC 方向一致才允许入场
   5. 趋势延续入场触发条件（需要 >= min_entry_conditions=2.0 分数）:
      - EMA 金叉/死叉（过渡信号）       → 1 分
      - 突破波动高低点 + 成交量放大      → 1 分（lookback=60bar）
      - RSI 从超卖/超买极值回升 (38/62)  → 1 分
-     - 价格回踩 EMA 后继续趋势方向      → 1 分
+     - 价格回踩 EMA 快线后继续趋势方向  → 1 分
   6. 置信度加分项:
      - ADX 确认强趋势（> 20）         → +0.5 分
-     - 成交量高于均值                  → +0.5 分
+     - 成交量高于均值                  → +0.3~0.5 分
 
 风控机制:
   - 止损后冷却期（20 bar = 1 分钟图上 20 分钟）
   - 最多连续 3 次亏损 → 暂停开仓（200 bar 后自动重置，防止永久锁死）
-  - squeeze breakout 路径有 Hurst 宽松门控(≥0.40) + RSI 极值保护（73/27 阈值）
+  - squeeze breakout 路径有 RSI 极值保护（73/27 阈值）
   - 动态持仓时间: 强趋势持仓最长 2.5 × min_hold_bars(15) = 37 bar（约 37 分钟）
-  - 仓位管理: 杠杆 5 倍，名义价值 15-30% 权益（max $3k per trade）
-  - 止损止盈: 默认追踪止损（百分比距离），可选固定 TP/SL；支持结构止损（swing high/low）并限制最大/最小风险
+  - 仓位管理: 杠杆 5x，基于风险百分比 sizing
+  - 止损止盈: 默认 ROI 模式（TP +20% / SL -12.5%），可选追踪止损、固定价格 TP/SL
   - 手续费模型: 报告往返手续费影响和扣费后实际风险回报比
 
 ⚠ 手续费警告（1 分钟 BTC）:
   在 1 分钟 K 线上，BTC ATR(14) ≈ $20-50。往返 taker 手续费（0.04%）在
   $100k BTC 上 ≈ $80/BTC。这意味着手续费可能超过止损距离。
-  追踪止损模式（默认）通过让盈利单跑得远超手续费成本来缓解此问题。
+  追踪止损模式通过让盈利单跑得远超手续费成本来缓解此问题。
   固定止盈止损模式建议仅用于 ≥ 5 分钟以上周期。
 
 所有订单统一发送到 POST /api/order/tpsl 接口。
@@ -227,7 +227,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
         description="策略描述",
     )
     factor_names: List[str] = Field(
-        default=["kama", "hma", "supertrend", "rsi", "adx", "atr", "bb_width", "vwap", "er"],
+        default=["ema", "rsi", "adx", "atr", "bb_width", "vwap", "er", "roc"],
         description="使用的因子名称列表",
     )
 
@@ -236,7 +236,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
     quantity: float = Field(default=0.02, description="固定下单数量（sizing_mode='fixed' 时使用）")
     leverage: int = Field(default=5, description="固定杠杆倍数（sizing_mode='fixed' 时使用）")
     quantity_precision: int = Field(default=3, description="下单数量小数位数")
-    min_quantity: float = Field(default=0.02, description="最小下单数量")
+    min_quantity: float = Field(default=0.04, description="最小下单数量")
 
     # ── 仓位管理 ──────────────────────────────────────────────
     sizing_mode: str = Field(
@@ -265,23 +265,26 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
     # ── ROI 止盈止损 ──────────────────────────────────────────
     use_roi_tpsl: bool = Field(default=True, description="是否使用 ROI 模式的 TP/SL")
-    tp_roi_pct: float = Field(default=20.0, description="止盈 ROI（百分比点）")
-    sl_roi_pct: float = Field(default=7.5, description="止损 ROI（百分比点）")
-    roi_sl_use_structure: bool = Field(default=False, description="ROI 模式下是否允许结构止损覆盖 sl_roi_pct")
+    tp_roi_pct: float = Field(
+        default=20.0,
+        description="止盈 ROI%（5x 杠杆下 ≈ 价格涨 4%；宽 TP 让盈利奔跑，配合 ATR 追踪止损使用）",
+    )
+    sl_roi_pct: float = Field(
+        default=10.0,
+        description="止损 ROI%（5x 杠杆下 ≈ 价格跌 2%；硬止损兜底，正常出场依赖 ATR 追踪止损）",
+    )
+    roi_sl_use_structure: bool = Field(default=False, description="是否允许结构止损覆盖 sl_roi_pct（默认禁用）")
 
     # ── 手续费模型 ────────────────────────────────────────────
     fee_rate: float = Field(default=DEFAULT_TAKER_FEE, description="每侧预估手续费率（0.04%）")
 
     # ── 指标参数 ──────────────────────────────────────────────
-    kama_trend_period: int = Field(default=60, description="KAMA 自适应趋势过滤周期（60 bar ≈ 1h on 1m）")
-    ema_trend_buffer: float = Field(default=0.0006, description="KAMA 趋势缓冲区（过严会导致方向判定极少触发）")
-    hma_fast: int = Field(default=20, description="HMA 快线周期（20 bar，低延迟交叉检测）")
-    hma_slow: int = Field(default=60, description="HMA 慢线周期（60 bar ≈ 1h 趋势锚定）")
-    supertrend_period: int = Field(default=10, description="Supertrend ATR 周期")
-    supertrend_multiplier: float = Field(default=3.0, description="Supertrend ATR 倍数")
+    ema_fast_period: int = Field(default=50, description="EMA 快线周期（用于交叉/回踩）")
+    ema_slow_period: int = Field(default=200, description="EMA 慢线周期（用于趋势锚定）")
+    ema_trend_buffer: float = Field(default=0.0006, description="EMA 趋势缓冲区（过严会导致方向判定极少触发）")
     adx_period: int = Field(default=14, description="ADX 周期")
     adx_threshold: float = Field(default=20.0, description="ADX 趋势强度阈值（动态持仓 + 评分加分）")
-    adx_no_trade: float = Field(default=15.0, description="ADX 禁止交易阈值（过高会导致几乎不交易）")
+    adx_no_trade: float = Field(default=12.0, description="ADX 禁止交易阈值（1m BTC ADX 常处于 10~25，12 为合理下限）")
     rsi_period: int = Field(default=14, description="RSI 周期")
     rsi_oversold: float = Field(default=38.0, description="RSI 超卖阈值（评分触发，适合 1m BTC）")
     rsi_overbought: float = Field(default=62.0, description="RSI 超买阈值（评分触发，适合 1m BTC）")
@@ -289,8 +292,10 @@ class AdaptiveTrendFusionStrategy(Strategy):
     rsi_pullback_short_min: float = Field(default=55.0, description="趋势做空：反弹后转弱的 RSI 下限（如 55~65 区间）")
     rsi_extreme_bonus: float = Field(default=0.5, description="RSI 极值反转额外加分（避免只吃极端也能交易）")
 
-    trend_align_score: float = Field(default=0.4, description="趋势对齐常驻基础分（KAMA/HMA/Supertrend 每项）")
+    trend_align_score: float = Field(default=0.4, description="趋势对齐常驻基础分（EMA 快慢线每项）")
     env_align_score: float = Field(default=0.4, description="趋势环境加分（ER/BBWidth/ADX 等综合通过时）")
+    min_event_points: float = Field(default=0.5, description="入场至少需要的“事件触发分”最低值（避免纯对齐导致小亏损单）")
+    low_event_adx_override: float = Field(default=35.0, description="若 ADX 很强可放宽事件触发要求")
 
     # ── Trigger 4: 回踩入场参数 ──────────────────────────────
     pullback_ema_lo: float = Field(default=-0.001, description="回踩 EMA 偏离下限（做多方向）")
@@ -308,8 +313,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
     # ── 趋势度 / 震荡过滤 ────────────────────────────────────
     er_period: int = Field(default=60, description="Efficiency Ratio 周期")
-    er_min_entry: float = Field(default=0.15, description="趋势延续入场最低趋势度阈值（1m 下 0.20 常常过严）")
-    er_min_entry_breakout: float = Field(default=0.12, description="squeeze→breakout 最低趋势度阈值（更宽松）")
+    er_min_entry: float = Field(default=0.15, description="趋势延续入场最低趋势度阈值（1m BTC 趋势段 ER 约 0.15~0.35；ER<0.15 属于纯震荡，禁止入场）")
+    er_min_entry_breakout: float = Field(default=0.10, description="squeeze→breakout 最低趋势度阈值（比趋势延续稍宽松，但仍需有一定方向性）")
     er_min_reverse_close: float = Field(default=0.30, description="反向平仓最低趋势度")
     er_max_exit: float = Field(default=0.30, description="独立出场 ER 上限（低于此值允许更果断出场）")
 
@@ -326,8 +331,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
     # ── BB Width squeeze / regime ─────────────────────────────
     bb_width_period: int = Field(default=20, description="BB Width 计算周期")
     bb_width_min_entry: float = Field(default=0.008, description="BB Width squeeze 阈值（0.8%）")
-    bb_width_trend_min: float = Field(default=0.004, description="趋势延续模式最小 BB Width（过高会导致几乎不交易）")
-    squeeze_min_bars: int = Field(default=30, description="触发 squeeze 的最少连续 bar 数")
+    bb_width_trend_min: float = Field(default=0.003, description="趋势延续模式最小 BB Width（1m BTC 正常波动 0.3%+ 即满足）")
+    squeeze_min_bars: int = Field(default=20, description="触发 squeeze 的最少连续 bar 数（1m 图上 20 分钟压缩即有效）")
     squeeze_breakout_window: int = Field(default=20, description="squeeze 后允许突破入场的窗口 bar 数")
     bb_width_expansion_pct: float = Field(default=0.15, description="BB Width 扩张幅度阈值（15%）")
     use_squeeze_breakout: bool = Field(default=True, description="是否启用 squeeze→breakout 入场")
@@ -335,31 +340,21 @@ class AdaptiveTrendFusionStrategy(Strategy):
     # ── VWAP 方向偏置过滤 ────────────────────────────────────
     vwap_period: int = Field(default=100, description="滚动 VWAP 计算周期")
     use_vwap_filter: bool = Field(default=True, description="是否启用 VWAP 方向偏置过滤")
+    vwap_filter_buf_pct: float = Field(
+        default=0.0003,
+        description="VWAP 过滤缓冲（0.03%）：避免在 VWAP 附近因噪声反复被阻止；1m BTC 建议 0.02%~0.10%",
+    )
 
-    # ── CHOP 过滤 ────────────────────────────────────────────
-    use_chop_filter: bool = Field(default=True, description="是否启用 CHOP 震荡过滤")
-    chop_period: int = Field(default=14, description="CHOP 计算周期")
-    chop_max_entry: float = Field(default=58.0, description="允许入场的最大 CHOP 值")
-
-    # ── MFI 过滤 ─────────────────────────────────────────────
-    use_mfi_filter: bool = Field(default=True, description="是否启用 MFI 资金流量过滤")
-    mfi_period: int = Field(default=14, description="MFI 计算周期")
-    mfi_buy_min: float = Field(default=40.0, description="做多 MFI 下限")
-    mfi_sell_max: float = Field(default=60.0, description="做空 MFI 上限")
-    mfi_buy_max: float = Field(default=85.0, description="做多 MFI 上限（防追顶）")
-    mfi_sell_min: float = Field(default=15.0, description="做空 MFI 下限（防追底）")
+    # ── 追涨杀跌（耗尽段）保护 ───────────────────────────────
+    use_exhaustion_filter: bool = Field(default=True, description="是否启用耗尽段过滤（过滤大量小亏损单）")
+    rsi_chase_long: float = Field(default=70.0, description="做多追涨 RSI 阈值（1m BTC 上升趋势 RSI 常在 55~70，70 以上才算真正追涨）")
+    rsi_chase_short: float = Field(default=30.0, description="做空追跌 RSI 阈值（1m BTC 下降趋势 RSI 常在 30~45，30 以下才算真正追跌）")
 
     # ── 宏观趋势斜率过滤 ─────────────────────────────────────
     use_macro_slope: bool = Field(default=True, description="是否启用宏观趋势斜率(ROC)过滤")
-    macro_slope_period: int = Field(default=240, description="宏观斜率 ROC 周期（需 <= OHLCV window；240=4小时）")
+    macro_slope_period: int = Field(default=120, description="宏观斜率 ROC 周期（1m BTC 用 120=2小时，足以过滤逆势，不需要 4 小时）")
     macro_slope_buf: float = Field(default=0.0002, description="宏观斜率缓冲（0.02%）")
-    macro_slope_flat_buf: float = Field(default=0.0006, description="宏观斜率平坦缓冲（0.06%）")
-
-    # ── Hurst 过滤 ───────────────────────────────────────────
-    use_hurst_filter: bool = Field(default=True, description="是否启用 Hurst 指数过滤")
-    hurst_window: int = Field(default=120, description="Hurst 计算窗口（120=2小时）")
-    hurst_min_trend: float = Field(default=0.48, description="允许趋势交易的最小 Hurst")
-    hurst_min_squeeze: float = Field(default=0.40, description="squeeze 路径宽松 Hurst 下限（防止在强均值回归环境入场）")
+    macro_slope_flat_buf: float = Field(default=0.002, description="宏观斜率平坦缓冲（放宽至 0.2%，只拦截真正横盘，不拦截微弱趋势）")
 
     # ── RSI 追涨杀跌过滤 ─────────────────────────────────────
     rsi_block_long_over: float = Field(default=72.0, description="做多 RSI 上限（趋势延续路径）")
@@ -369,11 +364,19 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
     # ── 手续费/波动门槛过滤 ──────────────────────────────────
     use_fee_edge_filter: bool = Field(default=True, description="是否启用手续费/波动门槛过滤")
-    edge_over_fee_mult: float = Field(default=1.2, description="ATR(%) 需达到 round-trip fee 的倍数")
+    edge_over_fee_mult: float = Field(default=0.5, description="ATR(%) 需达到 round-trip fee 的倍数（1m BTC ATR% 约 0.05~0.10%，0.5 倍即要求 ATR% ≥ 0.04%）")
+    extra_cost_bps: float = Field(
+        default=3.0,
+        description="额外执行成本缓冲（bps）：用来近似点差+滑点+触发单劣化成交等隐性成本；1m BTC 建议 2~8bps",
+    )
 
     # ── 宏观趋势过滤 ─────────────────────────────────────────
     use_macro_trend: bool = Field(default=True, description="是否启用宏观 EMA 趋势过滤")
-    ema_macro_period: int = Field(default=300, description="宏观趋势 EMA 周期（需适配 OHLCV window；300=5小时）")
+    ema_macro_period: int = Field(default=240, description="宏观趋势 EMA 周期（1m BTC 用 240=4小时，需配合 window>=250）")
+    macro_ema_hard_buf_pct: float = Field(
+        default=0.002,
+        description="宏观 EMA 硬兜底缓冲（0.2%）：只在价格明显偏离宏观 EMA 时才阻止逆向；避免宏观 EMA 滞后导致方向判断失真",
+    )
 
     # ── 时间过滤 ─────────────────────────────────────────────
     use_time_filter: bool = Field(default=False, description="是否启用 UTC 小时过滤")
@@ -390,10 +393,54 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
     # ── 风控参数 ──────────────────────────────────────────────
     min_hold_bars: int = Field(default=15, description="基础最小持仓周期（15 bar=15分钟）")
+    max_hold_bars: int = Field(default=240, description="最大持仓 bar 数保护（1m 图上 240=4小时，防止无限持仓）")
     cooldown_bars: int = Field(default=20, description="止损后冷却周期（20 bar=20分钟）")
     max_consecutive_losses: int = Field(default=3, description="最大连续亏损次数")
     loss_pause_timeout: int = Field(default=200, description="连续亏损暂停自动重置超时（200 bar）")
     emergency_exit_pct: float = Field(default=0.04, description="紧急止损触发阈值（ROI 4% 亏损，无视 min_hold_bars；与杠杆无关）")
+    exit_fee_buffer_mult: float = Field(
+        default=1.5,
+        description="（已弃用，保留兼容性）弱反转出场的手续费缓冲倍数",
+    )
+    # ── 出场参数（替代 EMA 交叉出场）────────────────────────────
+    exit_ema_atr_mult: float = Field(
+        default=1.5,
+        description="结构反转出场：价格穿越 EMA 慢线幅度超过此倍数 × ATR 时出场（1m BTC 建议 1.5~2.0）",
+    )
+    exit_trail_atr: float = Field(
+        default=2.0,
+        description="ATR 追踪止损倍数：价格从最高水位回落超过此倍数 × ATR 时出场（1m BTC 建议 2.0~3.0）",
+    )
+    exit_ema_atr_mult_long: Optional[float] = Field(
+        default=None,
+        description="做多结构反转出场 ATR 倍数（可选覆盖 exit_ema_atr_mult）",
+    )
+    exit_ema_atr_mult_short: Optional[float] = Field(
+        default=None,
+        description="做空结构反转出场 ATR 倍数（可选覆盖 exit_ema_atr_mult；做空更容易遇到急反抽，常需要更小的倍数）",
+    )
+    exit_trail_atr_long: Optional[float] = Field(
+        default=None,
+        description="做多 ATR 追踪止损倍数（可选覆盖 exit_trail_atr）",
+    )
+    exit_trail_atr_short: Optional[float] = Field(
+        default=None,
+        description="做空 ATR 追踪止损倍数（可选覆盖 exit_trail_atr；做空反抽风险更大，常需要更小的倍数）",
+    )
+    max_hold_bars_long: Optional[int] = Field(
+        default=None,
+        description="做多最大持仓 bar 数（可选覆盖 max_hold_bars）",
+    )
+    max_hold_bars_short: Optional[int] = Field(
+        default=None,
+        description="做空最大持仓 bar 数（可选覆盖 max_hold_bars；做空可更短以降低反抽风险）",
+    )
+
+    # ── 入场门槛（1m 永续去噪）─────────────────────────────────
+    require_trend_env_for_trend_entry: bool = Field(
+        default=True,
+        description="趋势延续入场是否要求趋势环境（ADX/BBWidth）作为硬门槛；打开可显著减少震荡期噪声单",
+    )
     min_entry_conditions: float = Field(default=2.0, description="最低入场评分（满分 5.0）")
     long_only: bool = Field(default=False, description="只做多模式")
 
@@ -431,9 +478,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
         self._pending_breakout_level: Optional[float] = None
         self._pending_breakout_ttl: int = 0
         self._pending_breakout_retested: bool = False
-        self._last_hma_fast: Optional[float] = None
-        self._last_hma_slow: Optional[float] = None
-        self._last_supertrend_dir: Optional[float] = None
+        self._last_ema_fast: Optional[float] = None
+        self._last_ema_slow: Optional[float] = None
         self._pyramid_count: int = 0
         self._last_add_bar: int = 0
         self._entry_leverage: int = self.min_leverage
@@ -553,18 +599,13 @@ class AdaptiveTrendFusionStrategy(Strategy):
         vol_mean = float(volumes.iloc[-self.vol_surge_lookback:].mean()) if len(volumes) >= self.vol_surge_lookback else float(volumes.mean())
         vol_ratio = float(volumes.iloc[-1] / vol_mean) if (vol_mean is not None and vol_mean > 0) else float("nan")
 
-        st_tag = f"{self.supertrend_period}_{int(self.supertrend_multiplier * 10)}"
-
         return {
             "closes": closes, "highs": highs, "lows": lows, "volumes": volumes,
             "current_price": float(closes.iloc[-1]),
             "current_vol": float(volumes.iloc[-1]),
-            "kama_trend": _last(f"kama_{self.kama_trend_period}"),
-            "hma_fast_val": _last(f"hma_{self.hma_fast}"),
-            "hma_slow_val": _last(f"hma_{self.hma_slow}"),
+            "ema_fast_val": _last(f"ema_{self.ema_fast_period}"),
+            "ema_slow_val": _last(f"ema_{self.ema_slow_period}"),
             "ema_macro_val": _last(f"ema_{self.ema_macro_period}"),
-            "supertrend_dir": _last(f"supertrend_dir_{st_tag}"),
-            "supertrend_val": _last(f"supertrend_{st_tag}"),
             "rsi": rsi,
             "rsi_prev": rsi_prev,
             "adx": float(df[f"adx_{self.adx_period}"].iloc[-1]),
@@ -574,11 +615,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
             "bb_width_prev": bb_width_prev,
             "vwap_val": _last(f"vwap_{self.vwap_period}"),
             "er_val": _last(f"er_{self.er_period}"),
-            "chop_val": _last(f"chop_{self.chop_period}"),
-            "mfi_val": _last(f"mfi_{self.mfi_period}"),
             "atr_val": _last(f"atr_{self.atr_period}"),
             "roc_macro": _last(f"roc_{self.macro_slope_period}"),
-            "hurst_val": _last(f"hurst_{self.hurst_window}"),
             "swing_high": swing_high,
             "swing_low": swing_low,
             "vol_surge": vol_surge,
@@ -598,48 +636,31 @@ class AdaptiveTrendFusionStrategy(Strategy):
     ) -> bool:
         """统一的方向过滤器。返回 True 表示该方向入场被阻止。
 
-        is_squeeze=True 时 Hurst 使用宽松阈值(0.40)，RSI 使用宽松阈值(73/27)，ER 使用宽松阈值。
+        is_squeeze=True 时 RSI 使用宽松阈值(73/27)，ER 使用宽松阈值。
         require_trend_env=True 时额外检查 ADX / BB Width / ER 趋势环境。
         """
         price = ind["current_price"]
 
-        # Hurst（squeeze 使用宽松阈值，趋势延续使用严格阈值）
-        if self.use_hurst_filter and not np.isnan(ind["hurst_val"]):
-            threshold = self.hurst_min_squeeze if is_squeeze else self.hurst_min_trend
-            if ind["hurst_val"] < threshold:
-                return True
-
-        # 宏观斜率（ROC）
+        # 宏观斜率（ROC）：下跌趋势(roc<1)阻止做多，上涨趋势(roc>1)阻止做空
         if self.use_macro_slope and not np.isnan(ind["roc_macro"]):
             roc = float(ind["roc_macro"])
             _sb = float(self.macro_slope_buf)
-            if abs(roc - 1.0) <= float(self.macro_slope_flat_buf):
+            # 1m 永续的“弱趋势”也足以影响胜率；不应因处于 flat_buf 就跳过方向过滤
+            if (d == 1 and roc < 1.0 - _sb) or (d == -1 and roc > 1.0 + _sb):
                 return True
-            # 注意：当前 ROC 因子定义为 close.shift(w) / close
-            # - roc > 1 代表价格相对 w bar 前“下跌”
-            # - roc < 1 代表价格相对 w bar 前“上涨”
-            # 因此：做多应拒绝明显下跌（roc > 1 + buf），做空应拒绝明显上涨（roc < 1 - buf）
-            if (d == 1 and roc > 1.0 + _sb) or (d == -1 and roc < 1.0 - _sb):
-                return True
-
         # 宏观趋势 EMA
         if self.use_macro_trend and not np.isnan(ind["ema_macro_val"]):
-            if (d == 1 and price < ind["ema_macro_val"] * 0.999) or \
-               (d == -1 and price > ind["ema_macro_val"] * 1.001):
+            # 宏观 EMA 只作为“硬兜底”：当价格明显偏离宏观锚点时才阻止逆向
+            buf = float(self.macro_ema_hard_buf_pct)
+            if (d == 1 and price < ind["ema_macro_val"] * (1.0 - buf)) or \
+               (d == -1 and price > ind["ema_macro_val"] * (1.0 + buf)):
                 return True
 
         # VWAP 方向偏置
         if self.use_vwap_filter and not np.isnan(ind["vwap_val"]):
-            if (d == 1 and price < ind["vwap_val"]) or \
-               (d == -1 and price > ind["vwap_val"]):
-                return True
-
-        # MFI 资金流量
-        if self.use_mfi_filter and not np.isnan(ind["mfi_val"]):
-            mfi = ind["mfi_val"]
-            if (d == 1 and mfi < self.mfi_buy_min) or (d == -1 and mfi > self.mfi_sell_max):
-                return True
-            if (d == 1 and mfi > self.mfi_buy_max) or (d == -1 and mfi < self.mfi_sell_min):
+            vbuf = float(self.vwap_filter_buf_pct)
+            if (d == 1 and price < ind["vwap_val"] * (1.0 - vbuf)) or \
+               (d == -1 and price > ind["vwap_val"] * (1.0 + vbuf)):
                 return True
 
         # RSI 极值（squeeze 用宽松阈值，趋势延续用严格阈值）
@@ -652,18 +673,25 @@ class AdaptiveTrendFusionStrategy(Strategy):
                (d == -1 and ind["rsi"] <= self.rsi_block_short_under):
                 return True
 
-        # ER（squeeze 使用宽松阈值）
-        if is_squeeze:
-            if not np.isnan(ind["er_val"]) and ind["er_val"] < self.er_min_entry_breakout:
+        # 耗尽段过滤：过滤大量“刚进场就小亏出场”的噪声单
+        if self.use_exhaustion_filter:
+            rsi = float(ind["rsi"])
+            if d == 1 and rsi >= self.rsi_chase_long:
+                return True
+            if d == -1 and rsi <= self.rsi_chase_short:
                 return True
 
-        # 趋势环境（非 squeeze pending breakout 需要）
+        # ER 过滤（所有路径通用）：ER 不足说明市场纯震荡，禁止入场
+        if not np.isnan(ind["er_val"]):
+            er_thresh = self.er_min_entry_breakout if is_squeeze else self.er_min_entry
+            if ind["er_val"] < er_thresh:
+                return True
+
+        # 趋势环境（ADX/BBWidth，仅在 require_trend_env 时作为硬门槛）
         if require_trend_env:
             if ind["adx"] < self.adx_no_trade:
                 return True
             if not np.isnan(ind["bb_width_val"]) and ind["bb_width_val"] < self.bb_width_trend_min:
-                return True
-            if not np.isnan(ind["er_val"]) and ind["er_val"] < self.er_min_entry:
                 return True
 
         # long_only
@@ -704,24 +732,21 @@ class AdaptiveTrendFusionStrategy(Strategy):
         return False
 
     def _check_env_filters(self, ind: Dict[str, Any], curr_side: int) -> bool:
-        """环境级过滤器（CHOP、手续费门槛、NaN 安全）。返回 True 表示禁止交易。"""
+        """环境级过滤器（手续费门槛、NaN 安全）。返回 True 表示禁止交易。"""
         price = ind["current_price"]
-        chop = ind["chop_val"]
         atr = ind["atr_val"]
         bb_w = ind["bb_width_val"]
-
-        if self.use_chop_filter and not np.isnan(chop) and curr_side == 0:
-            if chop > self.chop_max_entry:
-                return True
 
         if (self.use_fee_edge_filter and curr_side == 0
                 and not np.isnan(atr) and price > 0):
             atr_pct = atr / price
-            if atr_pct < self.fee_rate * 2.0 * self.edge_over_fee_mult:
+            # 真实执行成本 = taker fee(双边) + 额外隐性成本缓冲（点差/滑点/触发单劣化）
+            round_trip_cost = (self.fee_rate * 2.0) + (float(self.extra_cost_bps) / 10000.0)
+            if atr_pct < round_trip_cost * self.edge_over_fee_mult:
                 return True
 
         if any(np.isnan(v) for v in [
-            ind["kama_trend"], ind["hma_fast_val"], ind["hma_slow_val"],
+            ind["ema_fast_val"], ind["ema_slow_val"],
             ind["rsi"], ind["adx"],
         ]):
             return True
@@ -768,7 +793,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 blocked = self._is_entry_blocked(
                     d, ind,
                     is_squeeze=is_sq,
-                    require_trend_env=(not is_sq),
+                    require_trend_env=False,  # ADX/BBWidth/ER 不作为 pending 确认的硬门槛
                     check_di=False,
                     check_long_only=False,
                 )
@@ -864,11 +889,9 @@ class AdaptiveTrendFusionStrategy(Strategy):
         return 0.0
 
     def _is_trend_environment(self, ind: Dict[str, Any]) -> bool:
-        """检查是否处于适合趋势交易的环境（ADX + ER + BB Width + Supertrend 辅助）。"""
+        """检查是否处于适合趋势交易的环境（ADX + ER + BB Width）。"""
         if ind["adx"] < self.adx_no_trade:
-            st_dir = ind["supertrend_dir"]
-            if np.isnan(st_dir):
-                return False
+            return False
         if not np.isnan(ind["bb_width_val"]) and ind["bb_width_val"] < self.bb_width_trend_min:
             return False
         if not np.isnan(ind["er_val"]) and ind["er_val"] < self.er_min_entry:
@@ -876,55 +899,80 @@ class AdaptiveTrendFusionStrategy(Strategy):
         return True
 
     def _check_exit(self, ind: Dict[str, Any], curr_side: int) -> Optional[float]:
-        """独立出场逻辑：HMA 交叉 / Supertrend 翻转 / 紧急止损。返回退出信号或 None。"""
+        """独立出场逻辑，按优先级依次检查：
+
+        1. 紧急止损：ROI 亏损超过 emergency_exit_pct（无视持仓时长）
+        2. 结构性反转：价格实质性穿越 EMA 慢线（>= exit_ema_atr_mult × ATR）
+        3. ATR 追踪止损：价格从最高水位回落超过 exit_trail_atr × ATR
+        4. 最大持仓时长保护
+
+        EMA 快慢线交叉不再作为出场条件——在 1m BTC 上每小时发生数次，
+        是极度滞后且噪声极大的信号，会导致在价格已经大幅下跌后才出场。
+        """
         if curr_side == 0:
             return None
 
         price = ind["current_price"]
-        hma_f, hma_s = ind["hma_fast_val"], ind["hma_slow_val"]
-        er = ind["er_val"]
-        st_dir = ind["supertrend_dir"]
+        ema_s = ind["ema_slow_val"]
+        atr = ind["atr_val"]
+        ema_mult = (
+            float(self.exit_ema_atr_mult_long)
+            if (curr_side == 1 and self.exit_ema_atr_mult_long is not None)
+            else float(self.exit_ema_atr_mult_short)
+            if (curr_side == -1 and self.exit_ema_atr_mult_short is not None)
+            else float(self.exit_ema_atr_mult)
+        )
+        trail_mult = (
+            float(self.exit_trail_atr_long)
+            if (curr_side == 1 and self.exit_trail_atr_long is not None)
+            else float(self.exit_trail_atr_short)
+            if (curr_side == -1 and self.exit_trail_atr_short is not None)
+            else float(self.exit_trail_atr)
+        )
+        max_hold = (
+            int(self.max_hold_bars_long)
+            if (curr_side == 1 and self.max_hold_bars_long is not None)
+            else int(self.max_hold_bars_short)
+            if (curr_side == -1 and self.max_hold_bars_short is not None)
+            else int(self.max_hold_bars)
+        )
 
         pnl_pct = 0.0
         if self._entry_price is not None and self._entry_price > 0:
             pnl_pct = (price - self._entry_price) / self._entry_price * curr_side
 
+        # ── 1. 紧急止损（ROI 硬止损，无视 min_hold）
         roi_pnl = pnl_pct * self._entry_leverage
         if roi_pnl < -self.emergency_exit_pct:
             return -float(curr_side)
 
-        hma_cross_bear = not np.isnan(hma_f) and not np.isnan(hma_s) and hma_f < hma_s
-        hma_cross_bull = not np.isnan(hma_f) and not np.isnan(hma_s) and hma_f > hma_s
-        st_bear = (not np.isnan(st_dir) and st_dir < 0)
-        st_bull = (not np.isnan(st_dir) and st_dir > 0)
+        # ── 2. 结构性反转：价格穿越慢线的幅度超过 exit_ema_atr_mult × ATR
+        # 不用 EMA 交叉（1m 交叉频率过高），改用价格与慢线距离的绝对量判断
+        if not np.isnan(ema_s) and not np.isnan(atr) and atr > 0:
+            atr_buf = atr * ema_mult
+            if curr_side == 1 and price < ema_s - atr_buf:
+                return -float(curr_side)
+            if curr_side == -1 and price > ema_s + atr_buf:
+                return -float(curr_side)
 
-        strong_reversal = False
-        weak_reversal = False
-
-        if curr_side == 1:
-            strong_reversal = hma_cross_bear and st_bear
-            weak_reversal = st_bear or (hma_cross_bear and price < hma_s * 0.998)
-        elif curr_side == -1:
-            strong_reversal = hma_cross_bull and st_bull
-            weak_reversal = st_bull or (hma_cross_bull and price > hma_s * 1.002)
-
-        if not strong_reversal and not weak_reversal:
-            return None
-
+        # ── 3. ATR 追踪止损（需满足最小持仓时长，避免噪声洗出）
         min_hold = self._dynamic_hold_bars(ind["adx"])
         if self._hold_bars < min_hold:
             return None
 
-        if strong_reversal:
-            return -float(curr_side)
+        if not np.isnan(atr) and atr > 0 and self._best_price is not None:
+            trail_dist = atr * trail_mult
+            if curr_side == 1 and price < self._best_price - trail_dist:
+                return -float(curr_side)
+            if curr_side == -1 and price > self._best_price + trail_dist:
+                return -float(curr_side)
 
-        if pnl_pct <= 0:
-            return -float(curr_side)
-
-        if np.isnan(er) or er <= self.er_max_exit:
+        # ── 4. 最大持仓时长保护
+        if self._hold_bars >= max_hold:
             return -float(curr_side)
 
         return None
+
 
     def _update_hold_bars(self, curr_side: int) -> None:
         """更新持仓 bar 计数。"""
@@ -945,13 +993,12 @@ class AdaptiveTrendFusionStrategy(Strategy):
         """多因子评分系统趋势延续入场。
 
         触发条件（每项 1 分）:
-          1. HMA 金叉/死叉刚发生
+          1. EMA 金叉/死叉刚发生
           2. 突破波动高低点 + 成交量放大
           3. RSI 从超卖/超买极值回升
-          4. 价格回踩 HMA 快线
-          5. Supertrend 方向确认
+          4. 价格回踩 EMA 快线
 
-        置信度加分项（每项 0.5 分）:
+        置信度加分项（每项 0.3~0.5 分）:
           A. ADX 确认强趋势
           B. 成交量高于均值
 
@@ -959,43 +1006,44 @@ class AdaptiveTrendFusionStrategy(Strategy):
         """
         price = ind["current_price"]
         buf = self.ema_trend_buffer
-        hma_fast_val = ind["hma_fast_val"]
-        hma_slow_val = ind["hma_slow_val"]
-        kama_trend = ind["kama_trend"]
+        ema_fast_val = ind["ema_fast_val"]
+        ema_slow_val = ind["ema_slow_val"]
 
-        if np.isnan(hma_fast_val) or np.isnan(hma_slow_val) or np.isnan(kama_trend):
-            self._last_hma_fast = hma_fast_val
-            self._last_hma_slow = hma_slow_val
+        if np.isnan(ema_fast_val) or np.isnan(ema_slow_val):
+            self._last_ema_fast = ema_fast_val
+            self._last_ema_slow = ema_slow_val
             self._update_hold_bars(curr_side)
             return 0.0
 
         trend_long = (
-            price > kama_trend * (1 + buf)
-            and hma_fast_val > hma_slow_val * 1.001
+            price > ema_slow_val * (1 + buf)
+            and ema_fast_val > ema_slow_val * 1.0005
         )
         trend_short = (
-            price < kama_trend * (1 - buf)
-            and hma_fast_val < hma_slow_val * 0.999
+            price < ema_slow_val * (1 - buf)
+            and ema_fast_val < ema_slow_val * 0.9995
         )
 
         if not trend_long and not trend_short:
-            self._last_hma_fast = hma_fast_val
-            self._last_hma_slow = hma_slow_val
+            self._last_ema_fast = ema_fast_val
+            self._last_ema_slow = ema_slow_val
             self._update_hold_bars(curr_side)
             return 0.0
 
         direction = 1 if trend_long else -1
 
         if curr_side == 0:
-            if self._is_entry_blocked(direction, ind):
-                self._last_hma_fast = hma_fast_val
-                self._last_hma_slow = hma_slow_val
+            # 趋势延续入场：只检查方向性过滤（宏观趋势/VWAP/RSI极值/耗尽），
+            # ADX/BBWidth/ER 趋势环境不再作为硬门槛（已在 env_align_score 中体现）
+            if self._is_entry_blocked(direction, ind, require_trend_env=bool(self.require_trend_env_for_trend_entry)):
+                self._last_ema_fast = ema_fast_val
+                self._last_ema_slow = ema_slow_val
                 self._update_hold_bars(curr_side)
                 return 0.0
 
         if self.long_only and direction == -1:
-            self._last_hma_fast = hma_fast_val
-            self._last_hma_slow = hma_slow_val
+            self._last_ema_fast = ema_fast_val
+            self._last_ema_slow = ema_slow_val
             self._update_hold_bars(curr_side)
             return 0.0
 
@@ -1016,8 +1064,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 self._pending_breakout_ttl = max(1, int(self.breakout_confirm_window))
                 self._pending_breakout_retested = False
                 self._pending_breakout_is_squeeze = False
-                self._last_hma_fast = hma_fast_val
-                self._last_hma_slow = hma_slow_val
+                self._last_ema_fast = ema_fast_val
+                self._last_ema_slow = ema_slow_val
                 return 0.0
             if price < sl and prev_close >= sl:
                 self._pending_breakout_dir = -1
@@ -1025,8 +1073,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 self._pending_breakout_ttl = max(1, int(self.breakout_confirm_window))
                 self._pending_breakout_retested = False
                 self._pending_breakout_is_squeeze = False
-                self._last_hma_fast = hma_fast_val
-                self._last_hma_slow = hma_slow_val
+                self._last_ema_fast = ema_fast_val
+                self._last_ema_slow = ema_slow_val
                 return 0.0
 
         # ── 多因子评分 ──────────────────────────────────────
@@ -1034,49 +1082,38 @@ class AdaptiveTrendFusionStrategy(Strategy):
         bear_score = 0.0
 
         # 常驻基础分（状态型）：趋势方向对齐时就给分，避免完全依赖“事件型触发”导致几乎不交易
-        st_dir = ind["supertrend_dir"]
-        env_ok = bool(ind.get("trend_env_ok", True))
-        er_val = ind["er_val"]
-        bb_w = ind["bb_width_val"]
-
         if direction == 1:
-            if price > kama_trend * (1 + buf):
+            if price > ema_slow_val * (1 + buf):
                 bull_score += self.trend_align_score
-            if hma_fast_val > hma_slow_val * 1.0005:
-                bull_score += self.trend_align_score
-            if not np.isnan(st_dir) and st_dir > 0:
+            if ema_fast_val > ema_slow_val * 1.0005:
                 bull_score += self.trend_align_score
         else:
-            if price < kama_trend * (1 - buf):
+            if price < ema_slow_val * (1 - buf):
                 bear_score += self.trend_align_score
-            if hma_fast_val < hma_slow_val * 0.9995:
-                bear_score += self.trend_align_score
-            if not np.isnan(st_dir) and st_dir < 0:
+            if ema_fast_val < ema_slow_val * 0.9995:
                 bear_score += self.trend_align_score
 
-        # 趋势环境加分（由硬门槛改为软加分）
-        env_components_ok = True
-        if not np.isnan(bb_w) and bb_w < self.bb_width_trend_min:
-            env_components_ok = False
-        if not np.isnan(er_val) and er_val < self.er_min_entry:
-            env_components_ok = False
-        if env_ok and env_components_ok:
+        # 趋势环境加分（ADX/ER/BBWidth）
+        if self._is_trend_environment(ind):
             if direction == 1:
                 bull_score += self.env_align_score
             else:
                 bear_score += self.env_align_score
 
-        # Trigger 1: HMA 金叉/死叉（1 分）— HMA 延迟远小于 EMA，交叉更及时
-        if self._last_hma_fast is not None and self._last_hma_slow is not None:
-            prev_fast_above = self._last_hma_fast > self._last_hma_slow
-            curr_fast_above = hma_fast_val > hma_slow_val
+        # Trigger 1: EMA 金叉/死叉（1 分）
+        event_points = 0.0
+        if self._last_ema_fast is not None and self._last_ema_slow is not None:
+            prev_fast_above = float(self._last_ema_fast) > float(self._last_ema_slow)
+            curr_fast_above = float(ema_fast_val) > float(ema_slow_val)
             if not prev_fast_above and curr_fast_above:
                 bull_score += 1.0
+                event_points += 1.0
             elif prev_fast_above and not curr_fast_above:
                 bear_score += 1.0
+                event_points += 1.0
 
-        self._last_hma_fast = hma_fast_val
-        self._last_hma_slow = hma_slow_val
+        self._last_ema_fast = ema_fast_val
+        self._last_ema_slow = ema_slow_val
 
         # Trigger 2: 突破波动高低点 + 成交量放大（1 分）
         atr_val = ind["atr_val"]
@@ -1086,13 +1123,17 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 # 只给“不过度追价”的突破加分，避免在 RSI 极值附近追涨杀跌
                 if price > sh and (price - sh) <= self.breakout_chase_atr * atr_val:
                     bull_score += 1.0
+                    event_points += 1.0
                 if price < sl and (sl - price) <= self.breakout_chase_atr * atr_val:
                     bear_score += 1.0
+                    event_points += 1.0
             else:
                 if price > sh:
                     bull_score += 1.0
+                    event_points += 1.0
                 if price < sl:
                     bear_score += 1.0
+                    event_points += 1.0
             # 成交量从硬条件降级为加分项
             if ind.get("vol_surge", False):
                 if direction == 1:
@@ -1106,40 +1147,25 @@ class AdaptiveTrendFusionStrategy(Strategy):
         # 趋势做多：回撤后转强（更常见：35~45 区间抬头），极值反转额外加分
         if direction == 1 and rsi_prev <= self.rsi_pullback_long_max and rsi > rsi_prev:
             bull_score += 1.0
+            event_points += 1.0
             if rsi_prev < self.rsi_oversold:
                 bull_score += self.rsi_extreme_bonus
         # 趋势做空：反弹后转弱（更常见：55~65 区间拐头），极值反转额外加分
         if direction == -1 and rsi_prev >= self.rsi_pullback_short_min and rsi < rsi_prev:
             bear_score += 1.0
+            event_points += 1.0
             if rsi_prev > self.rsi_overbought:
                 bear_score += self.rsi_extreme_bonus
 
-        # Trigger 4: 价格回踩 HMA 快线后继续趋势方向（1 分）
-        if hma_fast_val > 0:
-            price_to_hma = (price - hma_fast_val) / hma_fast_val
-            if direction == 1 and self.pullback_ema_lo <= price_to_hma <= self.pullback_ema_hi and rsi < self.pullback_rsi_long_max:
+        # Trigger 4: 价格回踩 EMA 快线后继续趋势方向（1 分）
+        if ema_fast_val > 0:
+            price_to_ema = (price - ema_fast_val) / ema_fast_val
+            if direction == 1 and self.pullback_ema_lo <= price_to_ema <= self.pullback_ema_hi and rsi < self.pullback_rsi_long_max:
                 bull_score += 1.0
-            if direction == -1 and -self.pullback_ema_hi <= price_to_hma <= -self.pullback_ema_lo and rsi > self.pullback_rsi_short_min:
+                event_points += 1.0
+            if direction == -1 and -self.pullback_ema_hi <= price_to_ema <= -self.pullback_ema_lo and rsi > self.pullback_rsi_short_min:
                 bear_score += 1.0
-
-        # Trigger 5: Supertrend 方向确认（1 分）
-        if not np.isnan(st_dir):
-            if direction == 1 and st_dir > 0:
-                bull_score += 1.0
-            elif direction == -1 and st_dir < 0:
-                bear_score += 1.0
-
-        # Trigger 6: Supertrend 刚翻转到当前方向（0.5 分）— 提升信号密度但不放大噪声
-        if not np.isnan(st_dir) and self._last_supertrend_dir is not None and not np.isnan(self._last_supertrend_dir):
-            prev = float(self._last_supertrend_dir)
-            flipped = (prev > 0) != (st_dir > 0)
-            if flipped:
-                if direction == 1 and st_dir > 0:
-                    bull_score += 0.5
-                elif direction == -1 and st_dir < 0:
-                    bear_score += 0.5
-
-        self._last_supertrend_dir = st_dir
+                event_points += 1.0
 
         # Boost A: ADX 确认强趋势（+0.5 分）
         if ind["adx"] > self.adx_threshold:
@@ -1166,6 +1192,11 @@ class AdaptiveTrendFusionStrategy(Strategy):
         score = bull_score if direction == 1 else bear_score
 
         if score < self.min_entry_conditions:
+            self._update_hold_bars(curr_side)
+            return 0.0
+
+        # 过滤“纯对齐”导致的小亏损单：至少需要一定事件触发，除非 ADX 很强
+        if curr_side == 0 and event_points < self.min_event_points and ind["adx"] < self.low_event_adx_override:
             self._update_hold_bars(curr_side)
             return 0.0
 
@@ -1219,9 +1250,16 @@ class AdaptiveTrendFusionStrategy(Strategy):
             return 0.0
 
         max_period = max(
-            self.kama_trend_period, self.hma_slow, self.adx_period,
-            self.rsi_period, self.atr_period, self.swing_lookback,
-            self.supertrend_period,
+            self.ema_slow_period,
+            self.ema_macro_period,
+            self.adx_period,
+            self.rsi_period,
+            self.atr_period,
+            self.swing_lookback,
+            self.bb_width_period,
+            self.vwap_period,
+            self.er_period,
+            (self.macro_slope_period if self.use_macro_slope else 1),
         )
         if len(df) < max_period + 10:
             return 0.0
@@ -1472,7 +1510,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
             meta = {
                 "mode": "close_only", "flip_mode": self.flip_mode,
                 "close_qty": close_qty, "close_side": close_side,
-                "requested_signal": "BUY" if signal == 1 else "SELL",
+                "requested_signal": "LONG" if signal == 1 else "SHORT",
             }
             if self.flip_mode == "close_then_wait":
                 self._reverse_cooldown_remaining = max(0, int(self.reverse_cooldown_bars))
@@ -1497,33 +1535,41 @@ class AdaptiveTrendFusionStrategy(Strategy):
         lev_for_roi = max(1, int(sizing.get("leverage", 1) or 1))
 
         if self.use_roi_tpsl:
-            sl_roi_struct = (sl_distance / price) * lev_for_roi * 100.0 if (price > 0 and sl_distance > 0) else float(self.sl_roi_pct)
-            sl_roi_struct = float(sl_roi_struct) if np.isfinite(sl_roi_struct) else float(self.sl_roi_pct)
+            # ROI 模式：TP/SL 使用“相对入场价格的百分比”（TP=+20%，SL=-10%~-15%）
+            # 触发价由 client 侧按 entry_price 计算（与 dashboard 显示一致：百分比）。
+            sl_pct = float(self.sl_roi_pct)
+            tp_pct = float(self.tp_roi_pct)
 
-            sl_roi = float(sl_roi_struct) if self.roi_sl_use_structure else float(self.sl_roi_pct)
+            # 结构止损（如启用）在 ROI(%) 口径下取更“紧”的那个（更小的 adverse pct）
+            sl_pct_eff = sl_pct
+            sl_meta_choice = "pct"
+            if self.roi_sl_use_structure and sl_distance > 0:
+                # struct sl_distance 是“价格距离”，需要换算成 ROI(%)：price_pct * leverage
+                sl_roi_struct_pct = (sl_distance / price) * 100.0 * float(lev_for_roi)
+                if sl_roi_struct_pct > 0:
+                    sl_pct_eff = min(sl_pct, float(sl_roi_struct_pct))
+                    sl_meta_choice = "structure" if sl_pct_eff == float(sl_roi_struct_pct) else "pct"
+
+            # ROI(%) → 等价“价格距离”（用于 fee/rr 估算）
+            # ROI ≈ price_pct * leverage  →  price_pct ≈ ROI / leverage
+            sl_distance_eff = price * (sl_pct_eff / 100.0) / float(lev_for_roi)
+            tp_distance_eff = price * (tp_pct / 100.0) / float(lev_for_roi)
+            sl_distance = sl_distance_eff
+            tp_distance = tp_distance_eff
 
             order["tp_sl_mode"] = "ROI"
-            order["stop_loss"] = sl_roi
-            order["take_profit"] = float(self.tp_roi_pct)
-
-            roi_sl_distance = price * (sl_roi / 100.0) / lev_for_roi if (price > 0 and lev_for_roi > 0) else sl_distance
-            roi_tp_distance = price * (float(self.tp_roi_pct) / 100.0) / lev_for_roi if (price > 0 and lev_for_roi > 0) else tp_distance
+            order["stop_loss"] = round(sl_pct_eff, 6)
+            order["take_profit"] = round(tp_pct, 6)
 
             meta.update({
-                "sl_roi_pct": round(sl_roi, 4),
-                "sl_roi_struct_equiv": round(sl_roi_struct, 4),
-                "roi_sl_use_structure": bool(self.roi_sl_use_structure),
-                "tp_roi_pct": round(float(self.tp_roi_pct), 4),
-                "sl_distance": round(roi_sl_distance, 2),
-                "sl_pct_actual": round(roi_sl_distance / price * 100, 3) if price > 0 else 0.0,
-                "tp_distance_equiv": round(roi_tp_distance, 2),
-                "tp_pct_equiv": round(roi_tp_distance / price * 100, 3) if price > 0 else 0.0,
+                "tp_sl_mode": "ROI_PCT",
+                "sl_pct": round(sl_pct_eff, 4),
+                "tp_pct": round(tp_pct, 4),
+                "sl_source": sl_meta_choice,
+                "sl_distance": round(sl_distance_eff, 2),
+                "tp_distance": round(tp_distance_eff, 2),
+                "raw_rr": round(tp_distance_eff / sl_distance_eff, 2) if sl_distance_eff > 0 else None,
             })
-            if roi_sl_distance > 0:
-                meta["raw_rr_equiv"] = round(roi_tp_distance / roi_sl_distance, 2)
-
-            sl_distance = roi_sl_distance
-            tp_distance = roi_tp_distance
         elif sl_distance > 0:
             sl_price = round(price - sl_distance, 2) if signal == 1 else round(price + sl_distance, 2)
             order["tp_sl_mode"] = "PRICE"
@@ -1557,7 +1603,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
         else:
             meta["mode"] = "trailing_stop" if self.use_trailing_stop else "fixed_tpsl"
 
-        sig_name = "BUY" if signal == 1 else "SELL"
+        sig_name = "LONG" if signal == 1 else "SHORT"
         return {"signal": sig_name, "order": order, "meta": meta}
 
     # ==================================================================
@@ -1572,31 +1618,21 @@ class AdaptiveTrendFusionStrategy(Strategy):
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """根据输入 K 线数据生成 Binance 合约订单。"""
-        await factor_manager("kama", df, periods=[self.kama_trend_period])
-        await factor_manager("hma", df, periods=[self.hma_fast, self.hma_slow])
-        await factor_manager("supertrend", df,
-                             periods=[self.supertrend_period],
-                             multipliers=[self.supertrend_multiplier])
+        await factor_manager("ema", df)
         await factor_manager("rsi", df)
         await factor_manager("atr", df)
         await factor_manager("adx", df)
         await factor_manager("bb_width", df, periods=[self.bb_width_period])
         await factor_manager("vwap", df, periods=[self.vwap_period])
-        if self.use_chop_filter:
-            await factor_manager("chop", df, periods=[self.chop_period])
-        if self.use_mfi_filter:
-            await factor_manager("mfi", df, periods=[self.mfi_period])
         if self.use_macro_slope:
             await factor_manager("roc", df, windows=[self.macro_slope_period])
-        if self.use_hurst_filter:
-            await factor_manager("hurst", df, windows=[self.hurst_window])
         await factor_manager("er", df, periods=[self.er_period])
 
-        ema_macro_col = f"ema_{self.ema_macro_period}"
-        if ema_macro_col not in df.columns:
-            await factor_manager("ema", df)
-            if ema_macro_col not in df.columns:
-                df[ema_macro_col] = df["close"].ewm(span=self.ema_macro_period, adjust=False).mean()
+        # Ensure EMA columns exist (factor may not generate arbitrary spans)
+        for p in (self.ema_fast_period, self.ema_slow_period, self.ema_macro_period):
+            col = f"ema_{p}"
+            if col not in df.columns:
+                df[col] = df["close"].ewm(span=int(p), adjust=False).mean()
 
         price = float(df["close"].iloc[-1])
 
@@ -1613,18 +1649,14 @@ class AdaptiveTrendFusionStrategy(Strategy):
         result = self._build_order(sig_int, current_pos, sizing, price, current_atr)
 
         effective_pos = current_pos
-        if result["signal"] in ("BUY", "SELL"):
-            effective_pos = sizing["quantity"] if result["signal"] == "BUY" else -sizing["quantity"]
+        if result["signal"] in ("LONG", "SHORT"):
+            effective_pos = sizing["quantity"] if result["signal"] == "LONG" else -sizing["quantity"]
         trailing_stop = self._compute_trailing_stop(effective_pos, price, current_atr)
 
-        st_tag = f"{self.supertrend_period}_{int(self.supertrend_multiplier * 10)}"
         factor_cols = [
-            f"kama_{self.kama_trend_period}",
-            f"hma_{self.hma_fast}",
-            f"hma_{self.hma_slow}",
+            f"ema_{self.ema_fast_period}",
+            f"ema_{self.ema_slow_period}",
             f"ema_{self.ema_macro_period}",
-            f"supertrend_{st_tag}",
-            f"supertrend_dir_{st_tag}",
             f"rsi_{self.rsi_period}",
             f"adx_{self.adx_period}", f"plus_di_{self.adx_period}", f"minus_di_{self.adx_period}",
             f"atr_{self.atr_period}",
@@ -1632,14 +1664,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
             f"vwap_{self.vwap_period}",
             f"er_{self.er_period}",
         ]
-        if self.use_chop_filter:
-            factor_cols.append(f"chop_{self.chop_period}")
-        if self.use_mfi_filter:
-            factor_cols.append(f"mfi_{self.mfi_period}")
         if self.use_macro_slope:
             factor_cols.append(f"roc_{self.macro_slope_period}")
-        if self.use_hurst_filter:
-            factor_cols.append(f"hurst_{self.hurst_window}")
 
         factors_json = build_factors_json(df, factor_cols, extra={
             "hold_bars":          self._hold_bars,

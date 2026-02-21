@@ -326,7 +326,7 @@ def build_order(
     meta["mode"] = "trailing_stop" if use_trailing_stop else "fixed_tpsl"
     meta["tp_sl_mode"] = order.get("tp_sl_mode", "PRICE")
 
-    sig_name = "BUY" if signal == 1 else "SELL"
+    sig_name = "LONG" if signal == 1 else "SHORT"
     return {"signal": sig_name, "order": order, "meta": meta}
 
 

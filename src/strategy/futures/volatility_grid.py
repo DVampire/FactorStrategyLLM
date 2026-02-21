@@ -350,7 +350,7 @@ class VolatilityGridStrategy(Strategy):
         )
 
         # 5. 入场时锁定 center/spacing，持仓期间保持不变
-        if result["signal"] in ("BUY", "SELL"):
+        if result["signal"] in ("LONG", "SHORT"):
             self._entry_price = price
             self._hold_bars = 0
             self._entry_center = self._last_center

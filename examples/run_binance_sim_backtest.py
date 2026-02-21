@@ -265,8 +265,8 @@ def parse_args():
     parser.add_argument(
         "--window",
         type=int,
-        default=300,
-        help="策略输入的 OHLCV 窗口 (bars, default: 300).  需 >= 200 以支持 EMA(200)",
+        default=500,
+        help="策略输入的 OHLCV 窗口 (bars, default: 500).  1m BTC 需 >= 250 以支持 EMA(240)",
     )
     parser.add_argument(
         "--api-port",
@@ -391,6 +391,7 @@ class BacktestEngine:
 
         self._strategy = await init_strategy(self.strategy_name)
         self._total_bars = len(all_bars)
+        self._bar_records: List[dict] = []
         needs_funding_rate = self.strategy_name in _FUNDING_RATE_STRATEGIES
 
         print(f"\n{'='*70}")
@@ -603,6 +604,7 @@ class BacktestEngine:
                         symbol=order["symbol"],
                         side=OrderSide(order["side"]),
                         quantity=order["quantity"],
+                        signal=signal,
                         leverage=leverage if leverage > 0 else None,
                         take_profit=order.get("take_profit"),
                         stop_loss=order.get("stop_loss"),
@@ -677,7 +679,7 @@ class BacktestEngine:
                     print(
                         f"  [{ts}] {signal:4s} @ {fill_price:.2f}, "
                         f"qty={order['quantity']}, lev={leverage}x, "
-                        f"pos={current_pos:+.4f} → {current_pos + (order['quantity'] if signal == 'BUY' else -order['quantity']):+.4f}, "
+                        f"pos={current_pos:+.4f} → {current_pos + (order['quantity'] if signal == 'LONG' else -order['quantity']):+.4f}, "
                         f"equity={equity:.2f}"
                     )
 
@@ -704,6 +706,53 @@ class BacktestEngine:
                 pass
 
             # 9. equity / positions 快照由 sim_client.process_bar 自动同步到 user_db
+
+            # 9b. Build per-bar trading_log record (OHLCV + position + equity + trade + factors)
+            bar_stats: Dict[str, Any] = {}
+            try:
+                bar_stats = sim_client.get_simulated_stats()
+            except Exception:
+                pass
+            bar_equity = float(bar_stats.get("equity", equity))
+            bar_balance = float(bar_stats.get("balance_usdt", equity))
+            bar_upnl = float(bar_stats.get("unrealized_pnl", 0))
+            bar_cum_ret = (bar_equity / self.initial_equity - 1.0) * 100.0 if self.initial_equity > 0 else 0.0
+
+            # Get position AFTER this bar's processing (may have changed due to order)
+            pos_after_bar = current_pos
+            entry_price_bar = 0.0
+            try:
+                for p in sim_client.get_positions():
+                    if p.get("symbol", "").upper() == self.symbol:
+                        pos_after_bar = float(p.get("positionAmt", 0) or 0)
+                        entry_price_bar = float(p.get("entryPrice", 0) or 0)
+                        break
+            except Exception:
+                pass
+
+            bar_rec: Dict[str, Any] = {
+                "timestamp": ts,
+                "open": bar.get("open"),
+                "high": bar.get("high"),
+                "low": bar.get("low"),
+                "close": bar.get("close"),
+                "volume": bar.get("volume"),
+                "signal": signal,
+                "position": pos_after_bar,
+                "entry_price": entry_price_bar if abs(pos_after_bar) > 1e-12 else "",
+                "balance": round(bar_balance, 4),
+                "unrealized_pnl": round(bar_upnl, 4),
+                "equity": round(bar_equity, 4),
+                "cumulative_return_pct": round(bar_cum_ret, 4),
+            }
+            if factors_json:
+                try:
+                    fd = json.loads(factors_json)
+                    if isinstance(fd, dict):
+                        bar_rec.update(fd)
+                except Exception:
+                    pass
+            self._bar_records.append(bar_rec)
 
             # 10. Handle trailing stop updates
             # Only update the conditional SL order — do NOT create a new market order.
@@ -800,6 +849,7 @@ class BacktestEngine:
             "total_pnl": total_pnl,
             "total_pnl_pct": total_pnl_pct,
             "total_fee": total_fee,
+            "bar_records": self._bar_records,
         }
 
 
@@ -816,10 +866,9 @@ def generate_report(
     """Generate a post-backtest trading report.
 
     Outputs to workdir/binance_backtest_reports/<strategy>_<symbol>_<ts>/:
-      - trades.csv        — all executed_trades rows
-      - equity_curve.csv  — full equity curve
+      - trading_log.csv   — per-minute OHLCV + position + equity + cumulative return + factors
+      - trades.csv        — executed_trades from DB (open/close events)
       - report.md         — detailed Markdown report (with charts)
-      - report.txt        — legacy text report (for quick terminal viewing)
     Returns the report directory path.
     """
     import csv
@@ -843,7 +892,6 @@ def generate_report(
         return [dict(zip(cols, r)) for r in cur.fetchall()]
 
     trades_rows   = _rows("SELECT * FROM executed_trades    ORDER BY timestamp ASC")
-    equity_rows   = _rows("SELECT * FROM equity_curve       ORDER BY timestamp ASC")
     conn.close()
 
     import json as _json
@@ -870,42 +918,21 @@ def generate_report(
             w.writeheader()
             w.writerows(trades_rows)
 
-    # ── 1b. Save trades_with_factors.csv ───────────────────────────────────
-    trades_factors_csv = report_dir / "trades_with_factors.csv"
-    if trades_rows:
-        factor_cols = [
-            "rsi", "adx", "plus_di", "minus_di",
-            "er", "chop", "mfi",
-            "bb_width", "vwap",
-            "roc_macro", "hurst",
-        ]
-        rows_out: List[dict] = []
-        for t in trades_rows:
-            fj = t.get("factors_json") or ""
-            try:
-                fd = _json.loads(fj) if fj else {}
-                if not isinstance(fd, dict):
-                    fd = {}
-            except Exception:
-                fd = {}
-            out = dict(t)
-            for c in factor_cols:
-                out[c] = _get_factor(fd, c)
-            rows_out.append(out)
-        if rows_out:
-            fieldnames = list(rows_out[0].keys())
-            with open(trades_factors_csv, "w", newline="", encoding="utf-8") as f:
-                w = csv.DictWriter(f, fieldnames=fieldnames)
-                w.writeheader()
-                w.writerows(rows_out)
-
-    # ── 2. Save equity_curve.csv ───────────────────────────────────────────
-    equity_csv = report_dir / "equity_curve.csv"
-    if equity_rows:
-        with open(equity_csv, "w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=list(equity_rows[0].keys()))
+    # ── 2. Save trading_log.csv (the single comprehensive per-bar CSV) ─────
+    bar_records: List[dict] = (result or {}).get("bar_records") or []
+    trading_log_csv = report_dir / "trading_log.csv"
+    if bar_records:
+        all_keys: list = list(bar_records[0].keys())
+        seen = set(all_keys)
+        for rec in bar_records:
+            for k in rec:
+                if k not in seen:
+                    all_keys.append(k)
+                    seen.add(k)
+        with open(trading_log_csv, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=all_keys, extrasaction="ignore")
             w.writeheader()
-            w.writerows(equity_rows)
+            w.writerows(bar_records)
 
     # ── 3. Core metrics ────────────────────────────────────────────────────
     initial_equity = (result or {}).get("initial_balance", args.balance)
@@ -981,11 +1008,13 @@ def generate_report(
 
     # Sharpe (annualised, from daily equity returns)
     daily_returns: List[float] = []
-    if equity_rows:
+    if bar_records:
         daily_eq: dict = {}
-        for r in equity_rows:
-            day = r["timestamp"][:10]
-            daily_eq[day] = float(r["equity"])
+        for r in bar_records:
+            day = str(r.get("timestamp", ""))[:10]
+            eq_val = r.get("equity")
+            if eq_val is not None:
+                daily_eq[day] = float(eq_val)
         sorted_days = sorted(daily_eq)
         for i in range(1, len(sorted_days)):
             prev = daily_eq[sorted_days[i - 1]]
@@ -1004,20 +1033,21 @@ def generate_report(
     # Max drawdown
     max_dd = 0.0
     max_dd_start = max_dd_end = ""
-    if equity_rows:
-        peak_eq = float(equity_rows[0]["equity"])
-        peak_ts = equity_rows[0]["timestamp"]
-        for r in equity_rows:
-            eq = float(r["equity"])
+    if bar_records:
+        peak_eq = float(bar_records[0].get("equity", initial_equity))
+        peak_ts = str(bar_records[0].get("timestamp", ""))
+        for r in bar_records:
+            eq = float(r.get("equity", 0))
+            ts_str = str(r.get("timestamp", ""))
             if eq > peak_eq:
                 peak_eq = eq
-                peak_ts = r["timestamp"]
+                peak_ts = ts_str
             else:
                 dd = (peak_eq - eq) / peak_eq if peak_eq > 0 else 0.0
                 if dd > max_dd:
                     max_dd = dd
                     max_dd_start = peak_ts
-                    max_dd_end   = r["timestamp"]
+                    max_dd_end   = ts_str
 
     calmar = (
         annualized_return / (max_dd * 100)
@@ -1060,7 +1090,7 @@ def generate_report(
             # opened from flat
             current_entry = {
                 "entry_ts": t["timestamp"],
-                "side": "BUY" if pa > 0 else "SELL",
+                "side": "LONG" if pa > 0 else "SHORT",
                 "entry_price": _f(t.get("entry_price", None), _f(t.get("price", 0))),
                 "leverage": int(t.get("leverage", 1) or 1),
             }
@@ -1107,177 +1137,7 @@ def generate_report(
         k = t.get("order_type") or "UNKNOWN"
         exit_types[k] = exit_types.get(k, 0) + 1
 
-    # ── 4. Build report.txt (legacy) ──────────────────────────────────────
-    lines: List[str] = []
-
-    def L(s: str = ""):   lines.append(s)
-    def SEP(c="="):       L(c * 72)
-    def H1(title: str):   L(); SEP("="); L(f"  {title}"); SEP("=")
-    def H2(title: str):   L(); SEP("-"); L(f"  {title}"); SEP("-")
-
-    H1("BACKTEST REPORT")
-    L(f"  Generated : {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')} UTC")
-
-    H2("1. CONFIGURATION")
-    L(f"  Strategy      : {args.strategy}")
-    L(f"  Symbol        : {args.symbol}")
-    L(f"  Interval      : {args.interval}")
-    L(f"  Period        : {args.start}  →  {args.end}")
-    L(f"  Total Bars    : {(result or {}).get('total_bars', len(all_bars))}")
-    L(f"  Initial Bal   : {initial_equity:.2f} USDT")
-    L(f"  Dry Run       : {args.dry_run}")
-
-    H2("2. PERFORMANCE SUMMARY")
-    L(f"  Initial Balance      : {initial_equity:.4f} USDT")
-    L(f"  Final Equity         : {final_equity:.4f} USDT")
-    if result:
-        L(f"  Final Wallet         : {result.get('final_wallet', 0):.4f} USDT")
-        L(f"  Unrealized PnL       : {result.get('unrealized_pnl', 0):+.4f} USDT")
-    L(f"  Total Realized PnL   : {total_pnl:+.4f} USDT")
-    L(f"  Total Fee Paid       : {total_fee:.4f} USDT")
-    L(f"  Net PnL (after fee)  : {total_pnl - total_fee:+.4f} USDT")
-    L(f"  Total Return         : {total_return_pct:+.4f}%")
-    L(f"  Annualized Return    : {annualized_return:+.4f}%  (over {duration_days:.1f} days)")
-    L()
-    L(f"  ── Risk Metrics ────────────────────────────────")
-    L(f"  Sharpe Ratio (ann.)  : {sharpe:.4f}")
-    L(f"  Max Drawdown         : {max_dd * 100:.4f}%")
-    if max_dd_start:
-        L(f"    DD Period          : {max_dd_start}  →  {max_dd_end}")
-    L(f"  Calmar Ratio         : {calmar:.4f}")
-    L(f"  Profit Factor        : {profit_factor:.4f}")
-
-    H2("3. TRADE STATISTICS")
-    L(f"  Total Executions    : {len(trades_rows)}")
-    L(f"  Open  Trades        : {len(open_trades)}")
-    L(f"  Close Trades        : {len(close_trades)}")
-    L(f"  PnL-tracked Trades  : {n_pnl}")
-    L()
-    L(f"  Win  Trades         : {win_count}  ({win_rate:.2f}%)")
-    L(f"  Loss Trades         : {loss_count}  ({100 - win_rate:.2f}%)")
-    L(f"  Break-even Trades   : {n_pnl - win_count - loss_count}")
-    L()
-    L(f"  Gross Profit        : {gross_profit:+.4f} USDT")
-    L(f"  Gross Loss          :  {-gross_loss:.4f} USDT")
-    L(f"  Avg Win             : {avg_win:+.4f} USDT")
-    L(f"  Avg Loss            : {avg_loss:+.4f} USDT")
-    L(f"  Max Win             : {max_win:+.4f} USDT")
-    L(f"  Max Loss            : {max_loss:+.4f} USDT")
-    if avg_loss != 0:
-        L(f"  Win/Loss Ratio      : {abs(avg_win / avg_loss):.4f}  (|avg win| / |avg loss|)")
-    L()
-    L(f"  Max Consecutive Wins   : {max_cw}")
-    L(f"  Max Consecutive Losses : {max_cl}")
-
-    H2("4. TRADE DETAILS")
-    if result:
-        L(f"  Liquidations        : {result.get('liquidations', 0)}")
-    L(f"  Long  Opens         : {long_opens}")
-    L(f"  Short Opens         : {short_opens}")
-    L(f"  Avg Leverage        : {avg_leverage:.1f}x")
-    L(f"  Avg Notional        : {avg_notional:.2f} USDT")
-    L(f"  Max Notional        : {max_notional:.2f} USDT")
-    if trade_pairs:
-        L()
-        L(f"  Trade Duration  ({len(trade_pairs)} matched pairs)")
-        L(f"    Avg  Hold : {avg_hold:.1f} min  ({avg_hold/60:.2f} h)")
-        L(f"    Median    : {med_hold:.1f} min")
-        L(f"    Shortest  : {min_hold:.1f} min")
-        L(f"    Longest   : {max_hold:.1f} min  ({max_hold/60:.2f} h)")
-    if exit_types:
-        L()
-        L("  Exit Type Breakdown:")
-        for k, v in sorted(exit_types.items(), key=lambda x: -x[1]):
-            L(f"    {k:30s}: {v}")
-
-    H2("5. DAILY P&L BREAKDOWN")
-    if daily_pnl:
-        L(f"  {'Date':12s}  {'PnL (USDT)':>14s}  {'Direction':8s}")
-        L(f"  {'-'*12}  {'-'*14}  {'-'*8}")
-        for day in sorted(daily_pnl):
-            p = daily_pnl[day]
-            dir_str = "PROFIT" if p > 0 else ("LOSS" if p < 0 else "FLAT")
-            L(f"  {day:12s}  {p:+14.4f}  {dir_str}")
-        prof_days = sum(1 for v in daily_pnl.values() if v > 0)
-        loss_days = sum(1 for v in daily_pnl.values() if v < 0)
-        L()
-        L(f"  Profitable Days : {prof_days}  |  Losing Days : {loss_days}")
-    else:
-        L("  No closed PnL data available.")
-
-    H2("6. TOP 10 BEST TRADES")
-    if pnl_trades:
-        top10 = sorted(pnl_trades, key=lambda t: float(t.get("realized_pnl") or 0), reverse=True)[:10]
-        hdr = f"  {'#':>3}  {'Timestamp':19s}  {'Side':4s}  {'Price':>10s}  {'Qty':>9s}  {'PnL':>12s}  {'Fee':>8s}"
-        L(hdr); L("  " + "-" * (len(hdr) - 2))
-        for i, t in enumerate(top10, 1):
-            L(f"  {i:3d}  {t['timestamp']:19s}  {t.get('side',''):4s}"
-              f"  {float(t.get('price',0) or 0):10.2f}"
-              f"  {float(t.get('quantity',0) or 0):9.5f}"
-              f"  {float(t.get('realized_pnl',0) or 0):+12.4f}"
-              f"  {float(t.get('fee',0) or 0):8.4f}")
-    else:
-        L("  No PnL data.")
-
-    H2("7. TOP 10 WORST TRADES")
-    if pnl_trades:
-        worst10 = sorted(pnl_trades, key=lambda t: float(t.get("realized_pnl") or 0))[:10]
-        hdr = f"  {'#':>3}  {'Timestamp':19s}  {'Side':4s}  {'Price':>10s}  {'Qty':>9s}  {'PnL':>12s}  {'Fee':>8s}"
-        L(hdr); L("  " + "-" * (len(hdr) - 2))
-        for i, t in enumerate(worst10, 1):
-            L(f"  {i:3d}  {t['timestamp']:19s}  {t.get('side',''):4s}"
-              f"  {float(t.get('price',0) or 0):10.2f}"
-              f"  {float(t.get('quantity',0) or 0):9.5f}"
-              f"  {float(t.get('realized_pnl',0) or 0):+12.4f}"
-              f"  {float(t.get('fee',0) or 0):8.4f}")
-    else:
-        L("  No PnL data.")
-
-    H2("8. TRADE PAIRS  (entry → exit)")
-    if trade_pairs:
-        hdr = (f"  {'#':>3}  {'Entry Time':19s}  {'Exit Time':19s}"
-               f"  {'Dir':4s}  {'Entry':>9s}  {'Exit':>9s}"
-               f"  {'Hold':>6s}  {'PnL':>10s}  {'ExitType'}")
-        L(hdr); L("  " + "-" * (len(hdr) - 2))
-        for i, p in enumerate(trade_pairs, 1):
-            pnl_sign = "+" if p["pnl"] >= 0 else ""
-            L(f"  {i:3d}  {p['entry_ts']:19s}  {p['exit_ts']:19s}"
-              f"  {p['side']:4s}  {p['entry_price']:9.2f}  {p['exit_price']:9.2f}"
-              f"  {p['hold_mins']:5.0f}m  {pnl_sign}{p['pnl']:.4f}  {p['exit_type']}")
-    else:
-        L("  No complete trade pairs found.")
-
-    H2("9. FULL EXECUTION LOG")
-    hdr = (f"  {'#':>4}  {'Timestamp':19s}  {'Side':4s}  {'Signal':6s}"
-           f"  {'Price':>10s}  {'Qty':>9s}  {'Lev':>4s}"
-           f"  {'PnL':>12s}  {'Fee':>8s}  Note")
-    L(hdr); L("  " + "-" * (len(hdr) - 2))
-    for i, t in enumerate(
-        sorted(trades_rows, key=lambda x: x["timestamp"]), 1
-    ):
-        rpnl = t.get("realized_pnl")
-        pnl_str = f"{float(rpnl):+12.4f}" if rpnl is not None else f"{'':12s}"
-        note = (t.get("note") or "")[:40]
-        L(f"  {i:4d}  {t['timestamp']:19s}  {t.get('side',''):4s}"
-          f"  {t.get('signal',''):6s}"
-          f"  {float(t.get('price',0) or 0):10.2f}"
-          f"  {float(t.get('quantity',0) or 0):9.5f}"
-          f"  {int(t.get('leverage',1) or 1):4d}"
-          f"  {pnl_str}"
-          f"  {float(t.get('fee',0) or 0):8.4f}"
-          f"  {note}")
-
-    L()
-    SEP("=")
-    L("  END OF REPORT")
-    SEP("=")
-
-    # ── Write files ────────────────────────────────────────────────────────
-    report_txt = report_dir / "report.txt"
-    with open(report_txt, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
-
-    # ── 5. Charts + report.md (preferred) ─────────────────────────────────
+    # ── 4. Charts + report.md ───────────────────────────────────────────────
     md_lines: List[str] = []
     def MD(s: str = ""):  # noqa: N802
         md_lines.append(s)
@@ -1293,48 +1153,29 @@ def generate_report(
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt  # type: ignore
 
-        # Build price series from all_bars
-        bars_df = pd.DataFrame(all_bars) if all_bars else pd.DataFrame()
-        if not bars_df.empty and "timestamp" in bars_df.columns:
-            bars_df["timestamp"] = pd.to_datetime(bars_df["timestamp"], errors="coerce")
-            bars_df = bars_df.dropna(subset=["timestamp"]).sort_values("timestamp")
-        if not bars_df.empty and "close" in bars_df.columns:
-            trades_df = pd.DataFrame(trades_rows) if trades_rows else pd.DataFrame()
-            if not trades_df.empty and "timestamp" in trades_df.columns:
-                trades_df["timestamp"] = pd.to_datetime(trades_df["timestamp"], errors="coerce")
-                trades_df = trades_df.dropna(subset=["timestamp"]).sort_values("timestamp")
+        # All charts are driven by the single bar_records (trading_log)
+        log_df = pd.DataFrame(bar_records) if bar_records else pd.DataFrame()
+        if not log_df.empty and "timestamp" in log_df.columns:
+            log_df["timestamp"] = pd.to_datetime(log_df["timestamp"], errors="coerce")
+            log_df = log_df.dropna(subset=["timestamp"]).sort_values("timestamp")
+            log_df["close"] = log_df["close"].astype(float)
 
-            # Derive a clean event label for plotting (BUY / SELL / CLOSE)
-            def _event_label(row) -> str:
-                sig = str(row.get("signal") or "").upper()
-                if sig in ("BUY", "SELL", "CLOSE"):
-                    return sig
-                pb = _f(row.get("position_before", 0))
-                pa = _f(row.get("position_after", 0))
-                if abs(pb) < eps and abs(pa) > eps:
-                    return "BUY" if pa > 0 else "SELL"
-                if abs(pb) > eps and abs(pa) < eps:
-                    return "CLOSE"
-                return "OTHER"
-
-            if not trades_df.empty:
-                trades_df["event"] = trades_df.apply(_event_label, axis=1)
-
+        # ── Price chart with LONG/SHORT/CLOSE markers ──────────────────────
+        if not log_df.empty:
             fig, ax = plt.subplots(figsize=(14, 6))
-            ax.plot(bars_df["timestamp"], bars_df["close"].astype(float), linewidth=1.2, color="#1f2937", label="Close")
+            ax.plot(log_df["timestamp"], log_df["close"], linewidth=1.2, color="#1f2937", label="Close")
 
-            if not trades_df.empty:
-                marker_cfg = {
-                    "BUY":   dict(marker="^", color="#16a34a", s=55, label="BUY"),
-                    "SELL":  dict(marker="v", color="#dc2626", s=55, label="SELL"),
-                    "CLOSE": dict(marker="o", color="#facc15", s=35, label="CLOSE"),
-                }
-                for ev, cfg in marker_cfg.items():
-                    sub = trades_df[trades_df["event"] == ev]
-                    if not sub.empty:
-                        ax.scatter(sub["timestamp"], sub["price"].astype(float), **cfg, alpha=0.9, zorder=3)
+            marker_cfg = {
+                "LONG":  dict(marker="^", color="#16a34a", s=55, label="LONG"),
+                "SHORT": dict(marker="v", color="#dc2626", s=55, label="SHORT"),
+                "CLOSE": dict(marker="o", color="#facc15", s=35, label="CLOSE"),
+            }
+            for ev, cfg in marker_cfg.items():
+                sub = log_df[log_df["signal"] == ev]
+                if not sub.empty:
+                    ax.scatter(sub["timestamp"], sub["close"], **cfg, alpha=0.9, zorder=3)
 
-            ax.set_title(f"{args.strategy} — {args.symbol} price with BUY/SELL/CLOSE")
+            ax.set_title(f"{args.strategy} — {args.symbol} price with LONG/SHORT/CLOSE")
             ax.set_xlabel("Time")
             ax.set_ylabel("Price")
             ax.grid(True, alpha=0.25)
@@ -1344,30 +1185,25 @@ def generate_report(
             plt.close(fig)
             charts_ok["price"] = True
 
-        # Equity curve + cumulative return
-        eq_df = pd.DataFrame(equity_rows) if equity_rows else pd.DataFrame()
-        if not eq_df.empty and "timestamp" in eq_df.columns and "equity" in eq_df.columns:
-            eq_df["timestamp"] = pd.to_datetime(eq_df["timestamp"], errors="coerce")
-            eq_df = eq_df.dropna(subset=["timestamp"]).sort_values("timestamp")
-            eq_df["equity"] = eq_df["equity"].astype(float)
-            if initial_equity and initial_equity > 0:
-                eq_df["cum_return_pct"] = (eq_df["equity"] / float(initial_equity) - 1.0) * 100.0
-            else:
-                eq_df["cum_return_pct"] = 0.0
+        # ── Equity curve + cumulative return ─────────────────────────────
+        if not log_df.empty and "equity" in log_df.columns:
+            eq = log_df["equity"].astype(float)
+            cum_ret = log_df.get("cumulative_return_pct")
+            if cum_ret is None:
+                cum_ret = (eq / float(initial_equity) - 1.0) * 100.0 if initial_equity > 0 else 0.0
 
             fig, ax1 = plt.subplots(figsize=(14, 6))
-            ax1.plot(eq_df["timestamp"], eq_df["equity"], color="#2563eb", linewidth=1.4, label="Equity (USDT)")
+            ax1.plot(log_df["timestamp"], eq, color="#2563eb", linewidth=1.4, label="Equity (USDT)")
             ax1.set_ylabel("Equity (USDT)")
             ax1.grid(True, alpha=0.25)
 
             ax2 = ax1.twinx()
-            ax2.plot(eq_df["timestamp"], eq_df["cum_return_pct"], color="#7c3aed", linewidth=1.2, alpha=0.85, label="Cumulative return (%)")
+            ax2.plot(log_df["timestamp"], cum_ret.astype(float), color="#7c3aed", linewidth=1.2, alpha=0.85, label="Cumulative return (%)")
             ax2.set_ylabel("Cumulative return (%)")
 
             ax1.set_title(f"{args.strategy} — {args.symbol} equity & cumulative return")
             ax1.set_xlabel("Time")
 
-            # Combined legend
             h1, l1 = ax1.get_legend_handles_labels()
             h2, l2 = ax2.get_legend_handles_labels()
             ax1.legend(h1 + h2, l1 + l2, loc="best")
@@ -1377,7 +1213,6 @@ def generate_report(
             plt.close(fig)
             charts_ok["equity"] = True
     except Exception:
-        # Charts are optional; keep report generation robust
         pass
 
     def _md_table(headers: List[str], rows: List[List[str]]) -> List[str]:
@@ -1420,7 +1255,7 @@ def generate_report(
     if charts_ok["price"] or charts_ok["equity"]:
         MD("## Charts")
         if charts_ok["price"]:
-            MD(f"### Price with BUY/SELL/CLOSE")
+            MD(f"### Price with LONG/SHORT/CLOSE")
             MD(f"![]({price_png.name})")
             MD()
         if charts_ok["equity"]:
@@ -1530,17 +1365,14 @@ def generate_report(
 
     print(f"\n{'='*72}")
     print(f"  REPORT SAVED → {report_dir}")
-    print(f"    trades.csv      : {len(trades_rows)} rows")
-    if trades_rows:
-        print(f"    trades_with_factors.csv: {len(trades_rows)} rows")
-    if equity_rows:
-        print(f"    equity_curve.csv: {len(equity_rows)} rows")
+    if bar_records:
+        print(f"    trading_log.csv  : {len(bar_records)} rows (per-minute OHLCV + position + equity + factors)")
+    print(f"    trades.csv       : {len(trades_rows)} rows")
     if price_png.exists():
-        print(f"    price_trades.png: 1 file")
+        print(f"    price_trades.png : 1 file")
     if equity_png.exists():
-        print(f"    equity_curve.png: 1 file")
-    print(f"    report.md       : {len(md_lines)} lines")
-    print(f"    report.txt      : {len(lines)} lines (legacy)")
+        print(f"    equity_curve.png : 1 file")
+    print(f"    report.md        : {len(md_lines)} lines")
     print(f"{'='*72}\n")
 
     return str(report_dir)

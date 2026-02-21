@@ -848,15 +848,15 @@ class FundingRateArbitrageStrategy(Strategy):
         if result["signal"] == "CLOSE" and self.flip_mode == "close_then_wait":
             self._reverse_cooldown_remaining = max(0, int(self.reverse_cooldown_bars))
 
-        if result["signal"] in ("BUY", "SELL"):
+        if result["signal"] in ("LONG", "SHORT"):
             self._entry_price = price
             self._best_price = price
 
         # ── Trailing stop info ──
         effective_pos = current_pos
-        if result["signal"] == "BUY":
+        if result["signal"] == "LONG":
             effective_pos = final_sizing["quantity"]
-        elif result["signal"] == "SELL":
+        elif result["signal"] == "SHORT":
             effective_pos = -final_sizing["quantity"]
 
         trailing_info, self._best_price = compute_trailing_stop(

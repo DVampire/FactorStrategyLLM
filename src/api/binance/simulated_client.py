@@ -1037,17 +1037,41 @@ class BinanceFuturesSimulatedClient:
             "realizedPnl": round(pnl, 4),
         }
 
+        # Log TP/SL for dashboard/backtest reports.
+        # - ROI: keep raw % values (matches user's ROI% expectation)
+        # - PRICE/PNL: log resolved trigger prices
+        tp_log = None
+        sl_log = None
+        if (not is_reduce) and (req.take_profit is not None or req.stop_loss is not None):
+            if req.tp_sl_mode == TPSLMode.ROI:
+                tp_log = req.take_profit
+                sl_log = req.stop_loss
+            else:
+                entry_for_req = fill_price
+                try:
+                    pos_after0 = self._positions.get(sym)
+                    if pos_after0 and float(pos_after0.get("positionAmt", 0)) != 0:
+                        entry_for_req = float(pos_after0.get("entryPrice", fill_price) or fill_price)
+                except Exception:
+                    pass
+                try:
+                    tp_log, sl_log = self._resolve_tp_sl_prices(req, entry_for_req)
+                except Exception:
+                    tp_log, sl_log = None, None
+
         # 同步成交记录到 user_db
         self._sync_trade({
             "timestamp": self._current_timestamp,
             "symbol": sym,
             "side": req.side.value,
-            "signal": "CLOSE" if is_reduce else ("CLOSE" if pnl != 0 and abs(new_amt) < 1e-12 else req.side.value),
+            "signal": "CLOSE" if is_reduce else ("CLOSE" if pnl != 0 and abs(new_amt) < 1e-12 else (req.signal or req.side.value)),
             "order_type": req.order_type.value,
             "quantity": executed_qty,
             "price": fill_price,
             "leverage": self._leverage.get(sym, 1),
             "notional": round(executed_qty * fill_price, 4),
+            "take_profit": tp_log,
+            "stop_loss": sl_log,
             "position_before": old_amt,
             "position_after": new_amt,
             "entry_price": old_entry if pnl != 0 else fill_price,

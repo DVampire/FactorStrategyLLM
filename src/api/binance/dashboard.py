@@ -709,9 +709,10 @@ function _renderOrdersTab() {
     if (currentOrderTab === 'algo') {
       body.innerHTML = orders.map(o => {
         const side = o.side || '';
+        const sideLabel = side === 'BUY' ? 'LONG' : side === 'SELL' ? 'SHORT' : side;
         return `<tr>
           <td class="font-semibold text-white">${o.symbol || '--'}</td>
-          <td><span class="symbol-chip ${side === 'BUY' ? 'long-chip' : 'short-chip'}">${side}</span></td>
+          <td><span class="symbol-chip ${side === 'BUY' ? 'long-chip' : 'short-chip'}">${sideLabel}</span></td>
           <td class="mono text-xs">${o.orderType || o.type || '--'}</td>
           <td class="mono">${formatNum(parseFloat(o.triggerPrice || o.stopPrice || 0))}</td>
           <td class="mono">${o.origQty || o.quantity || 'Close All'}</td>
@@ -722,9 +723,10 @@ function _renderOrdersTab() {
     } else {
       body.innerHTML = orders.map(o => {
         const side = o.side || '';
+        const sideLabel = side === 'BUY' ? 'LONG' : side === 'SELL' ? 'SHORT' : side;
         return `<tr>
           <td class="font-semibold text-white">${o.symbol || '--'}</td>
-          <td><span class="symbol-chip ${side === 'BUY' ? 'long-chip' : 'short-chip'}">${side}</span></td>
+          <td><span class="symbol-chip ${side === 'BUY' ? 'long-chip' : 'short-chip'}">${sideLabel}</span></td>
           <td class="mono text-xs">${o.type || '--'}</td>
           <td class="mono">${formatNum(parseFloat(o.price || 0))}</td>
           <td class="mono">${o.origQty || '--'}</td>
@@ -805,7 +807,8 @@ function renderTradeHistory(trades) {
       const pnl = t.realized_pnl;
       const pnlPct = t.pnl_pct;
       const sig = t.signal || '';
-      const sigClass = sig === 'BUY' ? 'long-chip' : sig === 'SELL' ? 'short-chip' : sig === 'CLOSE' ? 'bg-amber-500/15 text-amber-400' : 'bg-white/5 text-slate-400';
+      const sigClass = sig === 'LONG' ? 'long-chip' : sig === 'SHORT' ? 'short-chip' : sig === 'CLOSE' ? 'bg-amber-500/15 text-amber-400' : 'bg-white/5 text-slate-400';
+      const sideDisplay = t.side === 'BUY' ? 'LONG' : t.side === 'SELL' ? 'SHORT' : (t.side || '--');
       const sideClass = t.side === 'BUY' ? 'long-chip' : 'short-chip';
       const isTrailing = t.mode === 'trailing_stop';
       // 价格显示：优先 price，兜底 entry_price
@@ -817,7 +820,7 @@ function renderTradeHistory(trades) {
         <td class="mono text-xs text-slate-400">${(t.timestamp || '').slice(5)}</td>
         <td class="font-semibold text-white text-xs">${t.symbol || '--'}</td>
         <td><span class="symbol-chip ${sigClass}" style="font-size:0.7rem">${sig || '--'}</span></td>
-        <td><span class="symbol-chip ${sideClass}" style="font-size:0.7rem">${t.side || '--'}</span></td>
+        <td><span class="symbol-chip ${sideClass}" style="font-size:0.7rem">${sideDisplay}</span></td>
         <td class="mono text-xs">${formatNum(displayPrice)}</td>
         <td class="mono text-xs">${t.quantity || '--'}</td>
         <td class="mono text-xs">${t.leverage || 1}x</td>
@@ -880,7 +883,7 @@ function renderDecisions(decisions) {
 
     body.innerHTML = decisions.map(d => {
       const sig = d.signal || 'HOLD';
-      const sigColor = sig === 'BUY' ? 'long-chip' : sig === 'SELL' ? 'short-chip' : sig === 'CLOSE' ? 'bg-amber-500/15 text-amber-400' : 'bg-white/5 text-slate-400';
+      const sigColor = sig === 'LONG' ? 'long-chip' : sig === 'SHORT' ? 'short-chip' : sig === 'CLOSE' ? 'bg-amber-500/15 text-amber-400' : 'bg-white/5 text-slate-400';
       const pos = d.current_pos || 0;
       const posColor = pos > 0 ? 'text-emerald-400' : pos < 0 ? 'text-red-400' : 'text-slate-500';
       const sub = d.agent_active_strategy || d.strategy_name || '';
@@ -976,7 +979,7 @@ function initPriceTradesChart() {
     if (trade) {
       tooltip.style.opacity = '1';
       tooltip.style.display = 'block';
-      const sig = trade.signal || (trade.isLong ? 'BUY' : 'SELL');
+      const sig = trade.signal || (trade.isLong ? 'LONG' : 'SHORT');
       const isClose = sig === 'CLOSE';
       const sideIcon = isClose ? '<span style="color:#fbbf24;font-size:1rem;">&#9679;</span>' : trade.isLong ? '<span style="color:#10b981;font-size:1rem;">&#9650;</span>' : '<span style="color:#ef4444;font-size:1rem;">&#9660;</span>';
       const sideLabel = sig;
@@ -1075,7 +1078,7 @@ function renderPerformanceCharts(perfRes, ohlcvData) {
     }
 
     // ══════════════════════════════════════════════════════
-    // 3. BUY/SELL/CLOSE Signal Markers (from merged signals)
+    // 3. LONG/SHORT/CLOSE Signal Markers (from merged signals)
     // ══════════════════════════════════════════════════════
     tradeMarkersData = [];
     const markers = [];
@@ -1087,7 +1090,7 @@ function renderPerformanceCharts(perfRes, ohlcvData) {
         if (!s.timestamp || !s.price) return;
 
         const time = Math.floor(parseTS(s.timestamp) / 60000) * 60; // snap to minute
-        const isLong = (sig === 'BUY');
+        const isLong = (sig === 'LONG');
         const isClose = (sig === 'CLOSE');
         const price = parseFloat(s.price || 0);
         const qty = parseFloat(s.quantity || 0);
@@ -1122,7 +1125,7 @@ function renderPerformanceCharts(perfRes, ohlcvData) {
             position: isLong ? 'belowBar' : 'aboveBar',
             color: isLong ? '#10b981' : '#ef4444',
             shape: isLong ? 'arrowUp' : 'arrowDown',
-            text: (isLong ? 'BUY' : 'SELL') + ' ' + lev + 'x' + qtyLabel,
+            text: (isLong ? 'LONG' : 'SHORT') + ' ' + lev + 'x' + qtyLabel,
           });
         }
       });

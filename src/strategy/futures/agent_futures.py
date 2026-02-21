@@ -404,9 +404,9 @@ class AgentFuturesStrategy(Strategy):
 
         # 检测交易事件（信号转换）
         if signal != self._last_signal:
-            if self._last_signal == "HOLD" and signal in ("BUY", "SELL"):
+            if self._last_signal == "HOLD" and signal in ("LONG", "SHORT"):
                 self._period_trade_count += 1  # 开仓
-            elif self._last_signal in ("BUY", "SELL") and signal in ("BUY", "SELL"):
+            elif self._last_signal in ("LONG", "SHORT") and signal in ("LONG", "SHORT"):
                 self._period_trade_count += 1  # 方向切换
             self._last_signal = signal
 
