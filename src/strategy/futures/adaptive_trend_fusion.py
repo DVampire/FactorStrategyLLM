@@ -308,6 +308,14 @@ class AdaptiveTrendFusionStrategy(Strategy):
         default=0.03,
         description="强趋势覆盖 event_points 时额外要求的 ER 提升（ER >= er_min_entry + boost）",
     )
+    roc_confirm_score: float = Field(
+        default=0.8,
+        description="ROC 顺势确认加分：用于波动市避免过度依赖 EMA 交叉/突破等噪声事件，提升趋势跟随稳定性",
+    )
+    roc_confirm_event_points: float = Field(
+        default=0.5,
+        description="ROC 顺势确认贡献的 event_points（0.5=半个事件）：用来满足 min_event_points 以避免纯对齐入场",
+    )
 
     # ── Trigger 4: 回踩入场参数 ──────────────────────────────
     pullback_ema_lo: float = Field(default=-0.001, description="回踩 EMA 偏离下限（做多方向）")
@@ -370,6 +378,21 @@ class AdaptiveTrendFusionStrategy(Strategy):
     macro_slope_confirm_buf: float = Field(
         default=0.0006,
         description="宏观斜率确认缓冲（0.06%）：用于趋势延续入场的动量确认（比 macro_slope_buf 更严格）",
+    )
+    macro_slope_confirm_margin: float = Field(
+        default=0.0001,
+        description="ROC 确认安全边际（0.01%）：避免贴阈值通过导致的噪声单（波动市常见小亏单来源）",
+    )
+
+    # ── 过度延伸过滤（1m 波动市去噪）───────────────────────────
+    use_extension_filter: bool = Field(default=True, description="是否启用过度延伸过滤（避免追涨杀跌后的反抽小亏/中亏）")
+    max_vwap_extension_atr: float = Field(
+        default=4.0,
+        description="相对 VWAP 的最大延伸（ATR 倍数）。超过此值视为追到极限，禁入；1m BTC 建议 3~6",
+    )
+    max_ema_extension_atr: float = Field(
+        default=3.0,
+        description="相对 EMA 慢线(EMA200) 的最大延伸（ATR 倍数）。超过此值禁入；1m BTC 建议 2~5",
     )
 
     # ── RSI 追涨杀跌过滤 ─────────────────────────────────────
@@ -679,6 +702,26 @@ class AdaptiveTrendFusionStrategy(Strategy):
                (d == -1 and price > ind["vwap_val"] * (1.0 + vbuf)):
                 return True
 
+        # 过度延伸过滤：顺势但过度偏离均值/锚点时，反抽概率显著升高（尤其 1m 永续）
+        if self.use_extension_filter:
+            atr = ind.get("atr_val", float("nan"))
+            if not np.isnan(atr) and atr > 0:
+                vwap = ind.get("vwap_val", float("nan"))
+                if not np.isnan(vwap):
+                    ext_vwap = (price - vwap) / atr
+                    if d == 1 and ext_vwap > float(self.max_vwap_extension_atr):
+                        return True
+                    if d == -1 and ext_vwap < -float(self.max_vwap_extension_atr):
+                        return True
+
+                ema_s = ind.get("ema_slow_val", float("nan"))
+                if not np.isnan(ema_s):
+                    ext_ema = (price - ema_s) / atr
+                    if d == 1 and ext_ema > float(self.max_ema_extension_atr):
+                        return True
+                    if d == -1 and ext_ema < -float(self.max_ema_extension_atr):
+                        return True
+
         # RSI 极值（squeeze 用宽松阈值，趋势延续用严格阈值）
         if is_squeeze:
             if (d == 1 and ind["rsi"] >= self.rsi_block_long_squeeze) or \
@@ -932,7 +975,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
         if self.use_macro_slope and bool(self.strong_trend_override_requires_roc):
             roc = ind.get("roc_macro", float("nan"))
             if not np.isnan(roc):
-                cbuf = float(self.macro_slope_confirm_buf)
+                cbuf = float(self.macro_slope_confirm_buf) + float(self.macro_slope_confirm_margin)
                 if direction == 1 and roc < 1.0 + cbuf:
                     return False
                 if direction == -1 and roc > 1.0 - cbuf:
@@ -1086,7 +1129,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
             # 方向动量确认：避免 ROC 仅“没反向”但仍缺乏顺势动量时开仓
             if self.use_macro_slope and bool(self.require_roc_confirm_for_trend_entry) and not np.isnan(ind["roc_macro"]):
                 roc = float(ind["roc_macro"])
-                cbuf = float(self.macro_slope_confirm_buf)
+                cbuf = float(self.macro_slope_confirm_buf) + float(self.macro_slope_confirm_margin)
                 if direction == 1 and roc < 1.0 + cbuf:
                     self._update_hold_bars(curr_side)
                     return 0.0
@@ -1153,8 +1196,26 @@ class AdaptiveTrendFusionStrategy(Strategy):
             else:
                 bear_score += self.env_align_score
 
+        # ROC 顺势确认：既作为硬门槛（上面已检查），也作为“半事件”参与评分，
+        # 以适配 1m 永续的波动市场（减少对 EMA 交叉/突破的噪声依赖）。
+        if self.use_macro_slope and not np.isnan(ind["roc_macro"]):
+            roc = float(ind["roc_macro"])
+            cbuf = float(self.macro_slope_confirm_buf) + float(self.macro_slope_confirm_margin)
+            if direction == 1 and roc >= 1.0 + cbuf:
+                bull_score += float(self.roc_confirm_score)
+            if direction == -1 and roc <= 1.0 - cbuf:
+                bear_score += float(self.roc_confirm_score)
+
         # Trigger 1: EMA 金叉/死叉（1 分）
         event_points = 0.0
+        # ROC 确认计入 event_points（半事件），避免纯对齐开仓
+        if self.use_macro_slope and not np.isnan(ind["roc_macro"]):
+            roc = float(ind["roc_macro"])
+            cbuf = float(self.macro_slope_confirm_buf) + float(self.macro_slope_confirm_margin)
+            if direction == 1 and roc >= 1.0 + cbuf:
+                event_points += float(self.roc_confirm_event_points)
+            if direction == -1 and roc <= 1.0 - cbuf:
+                event_points += float(self.roc_confirm_event_points)
         if self._last_ema_fast is not None and self._last_ema_slow is not None:
             prev_fast_above = float(self._last_ema_fast) > float(self._last_ema_slow)
             curr_fast_above = float(ema_fast_val) > float(ema_slow_val)
