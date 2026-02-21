@@ -296,6 +296,18 @@ class AdaptiveTrendFusionStrategy(Strategy):
     env_align_score: float = Field(default=0.4, description="趋势环境加分（ER/BBWidth/ADX 等综合通过时）")
     min_event_points: float = Field(default=0.5, description="入场至少需要的“事件触发分”最低值（避免纯对齐导致小亏损单）")
     low_event_adx_override: float = Field(default=35.0, description="若 ADX 很强可放宽事件触发要求")
+    require_roc_confirm_for_trend_entry: bool = Field(
+        default=True,
+        description="趋势延续入场是否要求 ROC 方向确认（做多 roc>=1+confirm_buf，做空 roc<=1-confirm_buf）",
+    )
+    strong_trend_override_requires_roc: bool = Field(
+        default=True,
+        description="当用强趋势覆盖 event_points 时，仍要求 ROC 确认，避免 ADX 高但动量不足的噪声入场",
+    )
+    strong_trend_er_boost: float = Field(
+        default=0.03,
+        description="强趋势覆盖 event_points 时额外要求的 ER 提升（ER >= er_min_entry + boost）",
+    )
 
     # ── Trigger 4: 回踩入场参数 ──────────────────────────────
     pullback_ema_lo: float = Field(default=-0.001, description="回踩 EMA 偏离下限（做多方向）")
@@ -355,6 +367,10 @@ class AdaptiveTrendFusionStrategy(Strategy):
     macro_slope_period: int = Field(default=120, description="宏观斜率 ROC 周期（1m BTC 用 120=2小时，足以过滤逆势，不需要 4 小时）")
     macro_slope_buf: float = Field(default=0.0002, description="宏观斜率缓冲（0.02%）")
     macro_slope_flat_buf: float = Field(default=0.002, description="宏观斜率平坦缓冲（放宽至 0.2%，只拦截真正横盘，不拦截微弱趋势）")
+    macro_slope_confirm_buf: float = Field(
+        default=0.0006,
+        description="宏观斜率确认缓冲（0.06%）：用于趋势延续入场的动量确认（比 macro_slope_buf 更严格）",
+    )
 
     # ── RSI 追涨杀跌过滤 ─────────────────────────────────────
     rsi_block_long_over: float = Field(default=72.0, description="做多 RSI 上限（趋势延续路径）")
@@ -898,6 +914,32 @@ class AdaptiveTrendFusionStrategy(Strategy):
             return False
         return True
 
+    def _strong_trend_event_override_ok(self, ind: Dict[str, Any], direction: int) -> bool:
+        """当 event_points 不足时，是否允许用“强趋势”覆盖。
+
+        目的：避免 1m 高频噪声下“纯对齐”随意开仓，同时在真正强趋势中允许持仓跟随。
+        """
+        if not ind.get("trend_env_ok", False):
+            return False
+        adx = float(ind.get("adx", float("nan")))
+        if np.isnan(adx) or adx < float(self.low_event_adx_override):
+            return False
+
+        er = ind.get("er_val", float("nan"))
+        if not np.isnan(er) and er < float(self.er_min_entry) + float(self.strong_trend_er_boost):
+            return False
+
+        if self.use_macro_slope and bool(self.strong_trend_override_requires_roc):
+            roc = ind.get("roc_macro", float("nan"))
+            if not np.isnan(roc):
+                cbuf = float(self.macro_slope_confirm_buf)
+                if direction == 1 and roc < 1.0 + cbuf:
+                    return False
+                if direction == -1 and roc > 1.0 - cbuf:
+                    return False
+
+        return True
+
     def _check_exit(self, ind: Dict[str, Any], curr_side: int) -> Optional[float]:
         """独立出场逻辑，按优先级依次检查：
 
@@ -1040,6 +1082,17 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 self._last_ema_slow = ema_slow_val
                 self._update_hold_bars(curr_side)
                 return 0.0
+
+            # 方向动量确认：避免 ROC 仅“没反向”但仍缺乏顺势动量时开仓
+            if self.use_macro_slope and bool(self.require_roc_confirm_for_trend_entry) and not np.isnan(ind["roc_macro"]):
+                roc = float(ind["roc_macro"])
+                cbuf = float(self.macro_slope_confirm_buf)
+                if direction == 1 and roc < 1.0 + cbuf:
+                    self._update_hold_bars(curr_side)
+                    return 0.0
+                if direction == -1 and roc > 1.0 - cbuf:
+                    self._update_hold_bars(curr_side)
+                    return 0.0
 
         if self.long_only and direction == -1:
             self._last_ema_fast = ema_fast_val
@@ -1195,10 +1248,12 @@ class AdaptiveTrendFusionStrategy(Strategy):
             self._update_hold_bars(curr_side)
             return 0.0
 
-        # 过滤“纯对齐”导致的小亏损单：至少需要一定事件触发，除非 ADX 很强
-        if curr_side == 0 and event_points < self.min_event_points and ind["adx"] < self.low_event_adx_override:
-            self._update_hold_bars(curr_side)
-            return 0.0
+        # 过滤“纯对齐”导致的小亏损单：至少需要一定事件触发；
+        # 但在真正强趋势中（ADX+ER+ROC 同时确认）允许覆盖，否则容易错过趋势跟随机会。
+        if curr_side == 0 and event_points < self.min_event_points:
+            if not self._strong_trend_event_override_ok(ind, direction):
+                self._update_hold_bars(curr_side)
+                return 0.0
 
         signal = float(direction)
         self._update_hold_bars(curr_side)
