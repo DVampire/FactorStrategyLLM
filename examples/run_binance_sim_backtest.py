@@ -228,7 +228,7 @@ def parse_args():
     parser.add_argument(
         "--start",
         type=str,
-        default="2026-02-15T00:00:00",
+        default="2026-02-08T00:00:00",
         help="回测开始时间 (UTC), e.g. 2026-02-10T00:00",
     )
     parser.add_argument(
@@ -254,6 +254,30 @@ def parse_args():
         type=float,
         default=1000.0,
         help="初始余额 USDT (default: 1000)",
+    )
+    parser.add_argument(
+        "--fee-rate",
+        type=float,
+        default=0.0004,
+        help="模拟环境每侧手续费率 (taker). 0.0004=0.04% (default: 0.0004)",
+    )
+    parser.add_argument(
+        "--default-funding-rate",
+        type=float,
+        default=0.0001,
+        help="无历史 funding 时的默认资金费率 (default: 0.0001=0.01%)",
+    )
+    parser.add_argument(
+        "--slippage-bps-market",
+        type=float,
+        default=0.0,
+        help="市价单滑点 (bps, default: 0)",
+    )
+    parser.add_argument(
+        "--slippage-bps-conditional",
+        type=float,
+        default=0.0,
+        help="条件单(TP/SL)滑点 (bps, default: 0)",
     )
     parser.add_argument(
         "--interval",
@@ -1406,6 +1430,8 @@ def main():
     print(f"  Period:     {start_dt.isoformat()} → {end_dt.isoformat()}")
     print(f"  Symbols:    {args.symbols}")
     print(f"  Balance:    {args.balance} USDT")
+    print(f"  Fee rate:   {args.fee_rate} (per-side)")
+    print(f"  Slippage:   market={args.slippage_bps_market} bps, conditional={args.slippage_bps_conditional} bps")
     print(f"  OHLCV Win:  {args.window} bars")
     print(f"  Dry Run:    {args.dry_run}")
     print(f"{'='*70}")
@@ -1458,6 +1484,10 @@ def main():
         market_db=market_db,
         initial_balance_usdt=args.balance,
         symbols=args.symbols,
+        fee_rate=float(args.fee_rate),
+        default_funding_rate=float(args.default_funding_rate),
+        slippage_bps_market=float(args.slippage_bps_market),
+        slippage_bps_conditional=float(args.slippage_bps_conditional),
         user_db=user_db,
     )
 
@@ -1483,6 +1513,10 @@ def main():
             session_id=session_id,
             initial_balance=args.balance,
             symbols=args.symbols,
+            fee_rate=float(args.fee_rate),
+            default_funding_rate=float(args.default_funding_rate),
+            slippage_bps_market=float(args.slippage_bps_market),
+            slippage_bps_conditional=float(args.slippage_bps_conditional),
         )
     except ValueError:
         pass

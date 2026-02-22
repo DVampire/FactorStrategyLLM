@@ -101,6 +101,10 @@ class SessionManager:
         session_id: str,
         initial_balance: float = 10000.0,
         symbols: Optional[List[str]] = None,
+        fee_rate: float = 0.0004,
+        default_funding_rate: float = 0.0001,
+        slippage_bps_market: float = 0.0,
+        slippage_bps_conditional: float = 0.0,
     ) -> TradingSession:
         """注册模拟交易 session。"""
         from src.api.binance.simulated_client import BinanceFuturesSimulatedClient
@@ -115,6 +119,10 @@ class SessionManager:
                 market_db=self._shared_db,
                 initial_balance_usdt=initial_balance,
                 symbols=syms,
+                fee_rate=float(fee_rate),
+                default_funding_rate=float(default_funding_rate),
+                slippage_bps_market=float(slippage_bps_market),
+                slippage_bps_conditional=float(slippage_bps_conditional),
                 user_db=user_db,
             )
 
@@ -130,6 +138,10 @@ class SessionManager:
                 session_id, "sim",
                 symbols=syms,
                 initial_balance=initial_balance,
+                fee_rate=float(fee_rate),
+                default_funding_rate=float(default_funding_rate),
+                slippage_bps_market=float(slippage_bps_market),
+                slippage_bps_conditional=float(slippage_bps_conditional),
             )
             logger.info("[SessionManager] Registered sim session: %s", session_id)
             return session

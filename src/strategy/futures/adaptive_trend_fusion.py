@@ -283,7 +283,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
     ema_slow_period: int = Field(default=200, description="EMA 慢线周期（用于趋势锚定）")
     ema_trend_buffer: float = Field(default=0.0006, description="EMA 趋势缓冲区（过严会导致方向判定极少触发）")
     adx_period: int = Field(default=14, description="ADX 周期")
-    adx_threshold: float = Field(default=20.0, description="ADX 趋势强度阈值（动态持仓 + 评分加分）")
+    adx_threshold: float = Field(default=28.0, description="ADX 趋势强度阈值（动态持仓 + 评分加分）：原20.0覆盖80%时间区分度为零，提升至28恢复强趋势识别能力")
     adx_no_trade: float = Field(default=12.0, description="ADX 禁止交易阈值（1m BTC ADX 常处于 10~25，12 为合理下限）")
     rsi_period: int = Field(default=14, description="RSI 周期")
     rsi_oversold: float = Field(default=38.0, description="RSI 超卖阈值（评分触发，适合 1m BTC）")
@@ -333,7 +333,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
     # ── 趋势度 / 震荡过滤 ────────────────────────────────────
     er_period: int = Field(default=60, description="Efficiency Ratio 周期")
-    er_min_entry: float = Field(default=0.15, description="趋势延续入场最低趋势度阈值（1m BTC 趋势段 ER 约 0.15~0.35；ER<0.15 属于纯震荡，禁止入场）")
+    er_min_entry: float = Field(default=0.10, description="趋势延续入场最低趋势度阈值（1m BTC 震荡期 ER 中位数约 0.10；原0.15导致趋势方向满足时仍有64%时间被ER截流）")
     er_min_entry_breakout: float = Field(default=0.10, description="squeeze→breakout 最低趋势度阈值（比趋势延续稍宽松，但仍需有一定方向性）")
     er_min_reverse_close: float = Field(default=0.30, description="反向平仓最低趋势度")
     er_max_exit: float = Field(default=0.30, description="独立出场 ER 上限（低于此值允许更果断出场）")
@@ -350,7 +350,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
     # ── BB Width squeeze / regime ─────────────────────────────
     bb_width_period: int = Field(default=20, description="BB Width 计算周期")
-    bb_width_min_entry: float = Field(default=0.008, description="BB Width squeeze 阈值（0.8%）")
+    bb_width_min_entry: float = Field(default=0.005, description="BB Width squeeze 阈值（0.5%）：原0.8%在1分钟BTC下89%时间被触发导致概念失效，降至0.5%恢复区分度")
     bb_width_trend_min: float = Field(default=0.003, description="趋势延续模式最小 BB Width（1m BTC 正常波动 0.3%+ 即满足）")
     squeeze_min_bars: int = Field(default=20, description="触发 squeeze 的最少连续 bar 数（1m 图上 20 分钟压缩即有效）")
     squeeze_breakout_window: int = Field(default=20, description="squeeze 后允许突破入场的窗口 bar 数")
@@ -361,8 +361,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
     vwap_period: int = Field(default=100, description="滚动 VWAP 计算周期")
     use_vwap_filter: bool = Field(default=True, description="是否启用 VWAP 方向偏置过滤")
     vwap_filter_buf_pct: float = Field(
-        default=0.0003,
-        description="VWAP 过滤缓冲（0.03%）：避免在 VWAP 附近因噪声反复被阻止；1m BTC 建议 0.02%~0.10%",
+        default=0.003,
+        description="VWAP 过滤缓冲（0.3%）：放宽至0.3%使 VWAP 只在价格明显偏离时阻止，避免在趋势确认后因价格远离 VWAP 被反向拦截",
     )
 
     # ── 追涨杀跌（耗尽段）保护 ───────────────────────────────
@@ -376,8 +376,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
     macro_slope_buf: float = Field(default=0.0002, description="宏观斜率缓冲（0.02%）")
     macro_slope_flat_buf: float = Field(default=0.002, description="宏观斜率平坦缓冲（放宽至 0.2%，只拦截真正横盘，不拦截微弱趋势）")
     macro_slope_confirm_buf: float = Field(
-        default=0.0006,
-        description="宏观斜率确认缓冲（0.06%）：用于趋势延续入场的动量确认（比 macro_slope_buf 更严格）",
+        default=0.0002,
+        description="宏观斜率确认缓冲（0.02%）：与 macro_slope_buf 对齐，避免确认门槛远高于阻止门槛导致信号窒息",
     )
     macro_slope_confirm_margin: float = Field(
         default=0.0001,
@@ -432,7 +432,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
     # ── 风控参数 ──────────────────────────────────────────────
     min_hold_bars: int = Field(default=15, description="基础最小持仓周期（15 bar=15分钟）")
-    max_hold_bars: int = Field(default=240, description="最大持仓 bar 数保护（1m 图上 240=4小时，防止无限持仓）")
+    max_hold_bars: int = Field(default=360, description="最大持仓 bar 数保护（1m 图上 360=6小时）：原240会在趋势仍在运行时强制截断盈利单（Trade4实证）")
     cooldown_bars: int = Field(default=20, description="止损后冷却周期（20 bar=20分钟）")
     max_consecutive_losses: int = Field(default=3, description="最大连续亏损次数")
     loss_pause_timeout: int = Field(default=200, description="连续亏损暂停自动重置超时（200 bar）")
@@ -443,8 +443,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
     )
     # ── 出场参数（替代 EMA 交叉出场）────────────────────────────
     exit_ema_atr_mult: float = Field(
-        default=1.5,
-        description="结构反转出场：价格穿越 EMA 慢线幅度超过此倍数 × ATR 时出场（1m BTC 建议 1.5~2.0）",
+        default=2.5,
+        description="结构反转出场：价格穿越 EMA 慢线幅度超过此倍数 × ATR 时出场（1m BTC 建议 2.0~3.0；原1.5过小，入场1分钟内正常回调即触发出场）",
     )
     exit_trail_atr: float = Field(
         default=2.0,
