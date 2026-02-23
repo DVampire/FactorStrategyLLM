@@ -24,7 +24,6 @@ import uvicorn
 
 from src.api.binance.market.manager import MarketDatabaseManager
 from src.api.binance.session import SessionManager, TradingSession
-from src.api.binance.user.manager import UserDatabaseManager
 from src.api.binance.types import (
     OHLCVRecord,
     OHLCVResponse,

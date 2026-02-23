@@ -33,10 +33,6 @@ class TradingSession:
     paused: bool = False
 
 
-# 向后兼容别名
-SessionDatabase = UserDatabaseManager
-
-
 class SessionManager:
     """交易会话注册中心。
 
