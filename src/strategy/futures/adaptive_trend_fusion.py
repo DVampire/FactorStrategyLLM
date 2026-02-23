@@ -450,6 +450,10 @@ class AdaptiveTrendFusionStrategy(Strategy):
         default=2.0,
         description="ATR 追踪止损倍数：价格从最高水位回落超过此倍数 × ATR 时出场（1m BTC 建议 2.0~3.0）",
     )
+    trail_activate_atr: float = Field(
+        default=0.8,
+        description="追踪止损激活所需的最小浮盈（ATR 倍数）：避免未走出成本区就被噪声洗出；走出后用追踪锁定利润",
+    )
     exit_ema_atr_mult_long: Optional[float] = Field(
         default=None,
         description="做多结构反转出场 ATR 倍数（可选覆盖 exit_ema_atr_mult）",
@@ -1026,6 +1030,15 @@ class AdaptiveTrendFusionStrategy(Strategy):
         if self._entry_price is not None and self._entry_price > 0:
             pnl_pct = (price - self._entry_price) / self._entry_price * curr_side
 
+        # ── 持仓以来最佳价格跟踪（无论是否启用 ROI TP/SL，都必须更新；否则追踪止损会失效）
+        if self._best_price is None:
+            self._best_price = price
+        else:
+            if curr_side == 1 and price > self._best_price:
+                self._best_price = price
+            if curr_side == -1 and price < self._best_price:
+                self._best_price = price
+
         # ── 1. 紧急止损（ROI 硬止损，无视 min_hold）
         roi_pnl = pnl_pct * self._entry_leverage
         if roi_pnl < -self.emergency_exit_pct:
@@ -1046,6 +1059,17 @@ class AdaptiveTrendFusionStrategy(Strategy):
             return None
 
         if not np.isnan(atr) and atr > 0 and self._best_price is not None:
+            # 只有当“最佳价格相对入场价”的浮盈超过一定阈值，才启用追踪止损锁定利润；
+            # 否则在 1m 噪声下容易频繁小亏/手续费亏。
+            if self._entry_price is not None and self._entry_price > 0:
+                best_profit = (
+                    (self._best_price - self._entry_price)
+                    if curr_side == 1
+                    else (self._entry_price - self._best_price)
+                )
+                if best_profit < atr * float(self.trail_activate_atr):
+                    return None
+
             trail_dist = atr * trail_mult
             if curr_side == 1 and price < self._best_price - trail_dist:
                 return -float(curr_side)

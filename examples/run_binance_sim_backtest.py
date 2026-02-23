@@ -63,6 +63,7 @@ from src.logger import logger
 # ---------------------------------------------------------------------------
 AVAILABLE_STRATEGIES = {
     "adaptive_trend_fusion":      "保守多因子趋势跟踪 (ADX > 20, 杠杆 5-10x)",
+    "adaptive_trend_fusion_light":"轻量趋势融合 (SMA200 + EMA20/50 + ADX过滤, 杠杆 5x)",
     "mean_reversion":             "均值回归 (ADX < 22, 震荡市, 杠杆 3-5x)",
     "funding_rate_arbitrage":     "资金费率套利 (极端费率, 杠杆 2-3x)",
     "momentum_breakout":          "动量突破 (波动率压缩后突破, 杠杆 5-8x)",
