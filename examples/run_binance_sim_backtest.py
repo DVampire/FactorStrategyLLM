@@ -290,7 +290,7 @@ def parse_args():
     parser.add_argument(
         "--window",
         type=int,
-        default=500,
+        default=300,
         help="策略输入的 OHLCV 窗口 (bars, default: 500).  1m BTC 需 >= 250 以支持 EMA(240)",
     )
     parser.add_argument(
@@ -306,14 +306,16 @@ def parse_args():
         help="Dashboard 服务端口 (default: 8001)",
     )
     parser.add_argument(
-        "--no-dashboard",
+        "--dashboard",
         action="store_true",
-        help="不启动 Dashboard Web 服务",
+        default=False,
+        help="启动 Dashboard Web 服务",
     )
     parser.add_argument(
-        "--no-browser",
+        "--browser",
         action="store_true",
-        help="不自动打开浏览器",
+        default=False,
+        help="自动打开浏览器",
     )
     parser.add_argument(
         "--speed",
@@ -334,7 +336,7 @@ def parse_args():
     parser.add_argument(
         "--no-report",
         action="store_true",
-        help="跳过生成回测报告 (默认: 生成 CSV + TXT 报告)",
+        help="跳过生成回测报告 (默认: 生成 CSV 报告)",
     )
     return parser.parse_args()
 
@@ -652,7 +654,8 @@ class BacktestEngine:
                     decision_record["status"] = "ORDERED"
 
                     # Pull position AFTER from sim client (correct for flips/netting)
-                    pos_after = current_pos
+                    # Default to 0: if no position is found the symbol was fully closed.
+                    pos_after = 0.0
                     try:
                         positions_post = sim_client.get_positions()
                         for p in positions_post:
@@ -660,7 +663,7 @@ class BacktestEngine:
                                 pos_after = float(p.get("positionAmt", 0) or 0)
                                 break
                     except Exception:
-                        # fallback to old approximate calculation
+                        # fallback: BUY adds qty, SELL subtracts qty
                         if order["side"] == "BUY":
                             pos_after = current_pos + order["quantity"]
                         else:
@@ -704,7 +707,7 @@ class BacktestEngine:
                     print(
                         f"  [{ts}] {signal:4s} @ {fill_price:.2f}, "
                         f"qty={order['quantity']}, lev={leverage}x, "
-                        f"pos={current_pos:+.4f} → {current_pos + (order['quantity'] if signal == 'LONG' else -order['quantity']):+.4f}, "
+                        f"pos={current_pos:+.4f} → {pos_after:+.4f}, "
                         f"equity={equity:.2f}"
                     )
 
@@ -1176,69 +1179,302 @@ def generate_report(
         import pandas as pd  # type: ignore
         import matplotlib
         matplotlib.use("Agg")
-        import matplotlib.pyplot as plt  # type: ignore
+        import matplotlib.pyplot as plt        # type: ignore
+        import matplotlib.patches as mpatches  # type: ignore
+        import matplotlib.gridspec as gridspec # type: ignore
 
-        # All charts are driven by the single bar_records (trading_log)
+        # ── colour palette (dark trading terminal) ────────────────────
+        C = dict(
+            bg      = "#0d1117",
+            panel   = "#161b22",
+            grid    = "#21262d",
+            border  = "#30363d",
+            text    = "#e6edf3",
+            subtext = "#8b949e",
+            price   = "#c9d1d9",
+            long_mk = "#3fb950",
+            short_mk= "#f85149",
+            close_mk= "#d29922",
+            fill_l  = "#238636",
+            fill_s  = "#da3633",
+            eq_line = "#58a6ff",
+            eq_pos  = "#1f6feb",
+            eq_neg  = "#da3633",
+            pnl_pos = "#3fb950",
+            pnl_neg = "#f85149",
+            init_ln = "#6e7681",
+        )
+
+        def _style_ax(ax):
+            ax.set_facecolor(C["panel"])
+            ax.tick_params(colors=C["subtext"], labelsize=8, length=3)
+            ax.xaxis.label.set_color(C["subtext"])
+            ax.yaxis.label.set_color(C["subtext"])
+            for spine in ax.spines.values():
+                spine.set_edgecolor(C["border"])
+                spine.set_linewidth(0.6)
+            ax.grid(True, color=C["grid"], linewidth=0.5, linestyle="-", alpha=1.0)
+            ax.set_axisbelow(True)
+
+        # ── shared data frame ─────────────────────────────────────────
         log_df = pd.DataFrame(bar_records) if bar_records else pd.DataFrame()
         if not log_df.empty and "timestamp" in log_df.columns:
             log_df["timestamp"] = pd.to_datetime(log_df["timestamp"], errors="coerce")
             log_df = log_df.dropna(subset=["timestamp"]).sort_values("timestamp")
-            log_df["close"] = log_df["close"].astype(float)
+            log_df["close"] = pd.to_numeric(log_df["close"], errors="coerce")
 
-        # ── Price chart with LONG/SHORT/CLOSE markers ──────────────────────
+        # ── helper: shade holding periods ────────────────────────────
+        def _shade_position(ax, df):
+            if "position" not in df.columns:
+                return
+            pos = df["position"].astype(float).fillna(0)
+            ts  = df["timestamp"].values
+            seg_start = seg_side = None
+            for i, (t, p) in enumerate(zip(ts, pos)):
+                side = 1 if p > 0 else (-1 if p < 0 else 0)
+                if side != seg_side:
+                    if seg_side and seg_start is not None:
+                        clr = C["fill_l"] if seg_side == 1 else C["fill_s"]
+                        ax.axvspan(seg_start, ts[i - 1], color=clr, alpha=0.08, linewidth=0)
+                    seg_start, seg_side = t, side
+            if seg_side and seg_start is not None:
+                clr = C["fill_l"] if seg_side == 1 else C["fill_s"]
+                ax.axvspan(seg_start, ts[-1], color=clr, alpha=0.08, linewidth=0)
+
+        # ── CHART 1: price_trades.png ─────────────────────────────────
+        # Two-panel layout: price (tall) + equity (short), shared x-axis.
         if not log_df.empty:
-            fig, ax = plt.subplots(figsize=(14, 6))
-            ax.plot(log_df["timestamp"], log_df["close"], linewidth=1.2, color="#1f2937", label="Close")
+            has_eq = "equity" in log_df.columns
+            fig = plt.figure(figsize=(16, 9), facecolor=C["bg"])
+            gs  = gridspec.GridSpec(
+                2 if has_eq else 1, 1, figure=fig,
+                hspace=0.04,
+                height_ratios=[3, 1] if has_eq else [1],
+            )
+            ax_p = fig.add_subplot(gs[0])
+            _style_ax(ax_p)
 
-            marker_cfg = {
-                "LONG":  dict(marker="^", color="#16a34a", s=55, label="LONG"),
-                "SHORT": dict(marker="v", color="#dc2626", s=55, label="SHORT"),
-                "CLOSE": dict(marker="o", color="#facc15", s=35, label="CLOSE"),
+            # price line — subtle gradient via linewidth variation is skipped
+            # for simplicity; single crisp line instead
+            ax_p.plot(
+                log_df["timestamp"], log_df["close"],
+                linewidth=1.0, color=C["price"], alpha=0.95, zorder=2,
+            )
+
+            # position shading
+            _shade_position(ax_p, log_df)
+
+            # entry / exit markers + price labels
+            MARKER_CFG = {
+                "LONG":  ("^", C["long_mk"],  120),
+                "SHORT": ("v", C["short_mk"], 120),
+                "CLOSE": ("o", C["close_mk"],  60),
             }
-            for ev, cfg in marker_cfg.items():
-                sub = log_df[log_df["signal"] == ev]
-                if not sub.empty:
-                    ax.scatter(sub["timestamp"], sub["close"], **cfg, alpha=0.9, zorder=3)
+            for sig, (mk, clr, sz) in MARKER_CFG.items():
+                sub = log_df[log_df["signal"] == sig]
+                if sub.empty:
+                    continue
+                ax_p.scatter(
+                    sub["timestamp"], sub["close"],
+                    marker=mk, color=clr, s=sz, zorder=5,
+                    edgecolors="white", linewidths=0.5, alpha=1.0,
+                )
+                for _, row in sub.iterrows():
+                    above = sig != "SHORT"
+                    ax_p.annotate(
+                        f"{row['close']:,.0f}",
+                        xy=(row["timestamp"], row["close"]),
+                        xytext=(0, 7 if above else -7),
+                        textcoords="offset points",
+                        fontsize=7.5, color=clr, fontweight="bold",
+                        ha="center", va="bottom" if above else "top",
+                        zorder=6,
+                    )
 
-            ax.set_title(f"{args.strategy} — {args.symbol} price with LONG/SHORT/CLOSE")
-            ax.set_xlabel("Time")
-            ax.set_ylabel("Price")
-            ax.grid(True, alpha=0.25)
-            ax.legend(loc="best")
-            fig.tight_layout()
-            fig.savefig(price_png, dpi=160)
+            # title + labels
+            date_range = (
+                f"{log_df['timestamp'].iloc[0].strftime('%Y-%m-%d')} "
+                f"→ {log_df['timestamp'].iloc[-1].strftime('%Y-%m-%d')}"
+            )
+            ax_p.set_title(
+                f"{args.strategy}   {args.symbol}   {date_range}",
+                color=C["text"], fontsize=11, fontweight="bold",
+                loc="left", pad=10,
+            )
+            ax_p.set_ylabel("Price (USDT)", color=C["subtext"], fontsize=9)
+            ax_p.yaxis.set_label_coords(-0.04, 0.5)
+            ax_p.xaxis.set_visible(False)
+
+            # compact legend (top-right)
+            legend_items = [
+                mpatches.Patch(color=C["price"],   label="Price"),
+                plt.Line2D([], [], marker="^", color=C["long_mk"],
+                           markerfacecolor=C["long_mk"],  markersize=7,
+                           linestyle="None", label="LONG"),
+                plt.Line2D([], [], marker="v", color=C["short_mk"],
+                           markerfacecolor=C["short_mk"], markersize=7,
+                           linestyle="None", label="SHORT"),
+                plt.Line2D([], [], marker="o", color=C["close_mk"],
+                           markerfacecolor=C["close_mk"], markersize=5,
+                           linestyle="None", label="CLOSE"),
+                mpatches.Patch(color=C["fill_l"], alpha=0.4, label="Long held"),
+                mpatches.Patch(color=C["fill_s"], alpha=0.4, label="Short held"),
+            ]
+            ax_p.legend(
+                handles=legend_items, loc="upper right",
+                fontsize=7.5, framealpha=0.5,
+                facecolor=C["panel"], edgecolor=C["border"],
+                labelcolor=C["text"], ncol=3,
+                handlelength=1.2, handletextpad=0.5, columnspacing=1.0,
+            )
+
+            # equity sub-panel
+            if has_eq:
+                ax_e = fig.add_subplot(gs[1], sharex=ax_p)
+                _style_ax(ax_e)
+                eq = log_df["equity"].astype(float)
+                base = float(initial_equity)
+                ax_e.plot(log_df["timestamp"], eq,
+                          color=C["eq_line"], linewidth=1.0, zorder=3)
+                ax_e.fill_between(
+                    log_df["timestamp"], eq, base,
+                    where=(eq >= base), color=C["eq_pos"], alpha=0.25,
+                )
+                ax_e.fill_between(
+                    log_df["timestamp"], eq, base,
+                    where=(eq < base),  color=C["eq_neg"], alpha=0.25,
+                )
+                ax_e.axhline(base, color=C["init_ln"],
+                             linewidth=0.7, linestyle="--", alpha=0.8)
+                ax_e.set_ylabel("Equity", color=C["subtext"], fontsize=8)
+                ax_e.yaxis.set_label_coords(-0.04, 0.5)
+                ax_e.tick_params(axis="x", labelsize=8, colors=C["subtext"])
+                ax_e.tick_params(axis="y", labelsize=7)
+                # final PnL annotation
+                final_eq = float(eq.iloc[-1])
+                pnl_pct  = (final_eq / base - 1) * 100 if base else 0
+                pnl_clr  = C["pnl_pos"] if pnl_pct >= 0 else C["pnl_neg"]
+                ax_e.annotate(
+                    f"{pnl_pct:+.2f}%  ({final_eq:,.2f})",
+                    xy=(log_df["timestamp"].iloc[-1], final_eq),
+                    xytext=(-6, 6 if pnl_pct >= 0 else -6),
+                    textcoords="offset points",
+                    fontsize=8, color=pnl_clr, fontweight="bold", ha="right",
+                    va="bottom" if pnl_pct >= 0 else "top",
+                )
+                fig.autofmt_xdate(rotation=0, ha="center")
+
+            fig.patch.set_facecolor(C["bg"])
+            fig.savefig(price_png, dpi=180, bbox_inches="tight",
+                        facecolor=C["bg"], edgecolor="none")
             plt.close(fig)
             charts_ok["price"] = True
 
-        # ── Equity curve + cumulative return ─────────────────────────────
+        # ── CHART 2: equity_curve.png ─────────────────────────────────
+        # Equity line (top) + per-trade PnL bars (bottom, if trades exist).
         if not log_df.empty and "equity" in log_df.columns:
             eq = log_df["equity"].astype(float)
             cum_ret = log_df.get("cumulative_return_pct")
             if cum_ret is None:
-                cum_ret = (eq / float(initial_equity) - 1.0) * 100.0 if initial_equity > 0 else 0.0
+                cum_ret = (eq / float(initial_equity) - 1.0) * 100.0 \
+                          if initial_equity > 0 else eq * 0.0
+            cum_ret = pd.to_numeric(cum_ret, errors="coerce")
 
-            fig, ax1 = plt.subplots(figsize=(14, 6))
-            ax1.plot(log_df["timestamp"], eq, color="#2563eb", linewidth=1.4, label="Equity (USDT)")
-            ax1.set_ylabel("Equity (USDT)")
-            ax1.grid(True, alpha=0.25)
+            closed_trades = [t for t in trades_rows
+                             if float(t.get("realized_pnl", 0) or 0) != 0]
+            trade_pnl = [float(t.get("realized_pnl", 0) or 0)
+                         for t in closed_trades]
+            has_trades = len(trade_pnl) > 0
 
-            ax2 = ax1.twinx()
-            ax2.plot(log_df["timestamp"], cum_ret.astype(float), color="#7c3aed", linewidth=1.2, alpha=0.85, label="Cumulative return (%)")
-            ax2.set_ylabel("Cumulative return (%)")
+            fig2 = plt.figure(
+                figsize=(16, 7 if has_trades else 5),
+                facecolor=C["bg"],
+            )
+            gs2 = gridspec.GridSpec(
+                2 if has_trades else 1, 1,
+                figure=fig2, hspace=0.08,
+                height_ratios=[3, 1] if has_trades else [1],
+            )
+            ax_eq = fig2.add_subplot(gs2[0])
+            _style_ax(ax_eq)
 
-            ax1.set_title(f"{args.strategy} — {args.symbol} equity & cumulative return")
-            ax1.set_xlabel("Time")
+            base = float(initial_equity)
+            ax_eq.plot(log_df["timestamp"], eq,
+                       color=C["eq_line"], linewidth=1.2, zorder=3, label="Equity")
+            ax_eq.fill_between(
+                log_df["timestamp"], eq, base,
+                where=(eq >= base), color=C["eq_pos"], alpha=0.20,
+            )
+            ax_eq.fill_between(
+                log_df["timestamp"], eq, base,
+                where=(eq < base),  color=C["eq_neg"], alpha=0.25,
+            )
+            ax_eq.axhline(base, color=C["init_ln"],
+                          linewidth=0.8, linestyle="--", alpha=0.8,
+                          label=f"Initial ({base:,.0f})")
 
-            h1, l1 = ax1.get_legend_handles_labels()
-            h2, l2 = ax2.get_legend_handles_labels()
-            ax1.legend(h1 + h2, l1 + l2, loc="best")
+            # cumulative return on right axis
+            ax_r = ax_eq.twinx()
+            ax_r.plot(log_df["timestamp"], cum_ret,
+                      color="#7c3aed", linewidth=0.8, alpha=0.6,
+                      linestyle="-", label="Return %")
+            ax_r.axhline(0, color=C["grid"], linewidth=0.4)
+            ax_r.set_ylabel("Return (%)", color=C["subtext"], fontsize=8)
+            ax_r.tick_params(colors=C["subtext"], labelsize=7)
+            for s in ax_r.spines.values():
+                s.set_edgecolor(C["border"])
+            ax_r.set_facecolor(C["panel"])
 
-            fig.tight_layout()
-            fig.savefig(equity_png, dpi=160)
-            plt.close(fig)
+            ax_eq.set_title(
+                f"{args.strategy}   {args.symbol}   Equity Curve",
+                color=C["text"], fontsize=11, fontweight="bold",
+                loc="left", pad=10,
+            )
+            ax_eq.set_ylabel("Equity (USDT)", color=C["subtext"], fontsize=9)
+            ax_eq.xaxis.set_visible(False)
+            h1, l1 = ax_eq.get_legend_handles_labels()
+            h2, l2 = ax_r.get_legend_handles_labels()
+            ax_eq.legend(
+                h1 + h2, l1 + l2, loc="upper left",
+                fontsize=7.5, framealpha=0.4,
+                facecolor=C["panel"], edgecolor=C["border"],
+                labelcolor=C["text"],
+            )
+
+            if has_trades:
+                ax_bar = fig2.add_subplot(gs2[1])
+                _style_ax(ax_bar)
+                bar_clrs = [C["pnl_pos"] if p >= 0 else C["pnl_neg"]
+                            for p in trade_pnl]
+                xs = range(len(trade_pnl))
+                ax_bar.bar(xs, trade_pnl, color=bar_clrs, alpha=0.9, width=0.6)
+                ax_bar.axhline(0, color=C["init_ln"], linewidth=0.6)
+                ax_bar.set_ylabel("Trade PnL", color=C["subtext"], fontsize=8)
+                ax_bar.set_xlabel(
+                    f"Trades (n={len(trade_pnl)})", color=C["subtext"], fontsize=8,
+                )
+                ax_bar.set_xticks(list(xs))
+                ax_bar.set_xticklabels(
+                    [str(i + 1) for i in xs], fontsize=7, color=C["subtext"],
+                )
+                for i, pv in enumerate(trade_pnl):
+                    ax_bar.text(
+                        i, pv + (0.04 if pv >= 0 else -0.04),
+                        f"{pv:+.2f}",
+                        ha="center", va="bottom" if pv >= 0 else "top",
+                        fontsize=6.5,
+                        color=C["pnl_pos"] if pv >= 0 else C["pnl_neg"],
+                        fontweight="bold",
+                    )
+
+            fig2.patch.set_facecolor(C["bg"])
+            fig2.autofmt_xdate(rotation=0, ha="center")
+            fig2.savefig(equity_png, dpi=180, bbox_inches="tight",
+                         facecolor=C["bg"], edgecolor="none")
+            plt.close(fig2)
             charts_ok["equity"] = True
     except Exception:
-        pass
+        import traceback; traceback.print_exc()
 
     def _md_table(headers: List[str], rows: List[List[str]]) -> List[str]:
         if not headers:
@@ -1540,7 +1776,7 @@ def main():
 
     # ── 4. Start Dashboard server ──
     dashboard_url = ""
-    if not args.no_dashboard:
+    if args.dashboard:
         bt_period = f"{args.start} → {args.end}"
         dashboard_app = _create_dashboard_app(
             api_url, session_id,
@@ -1559,7 +1795,7 @@ def main():
         dashboard_url = f"http://localhost:{args.dashboard_port}"
         print(f"  Dashboard started on {dashboard_url}")
 
-        if not args.no_browser:
+        if args.browser:
             try:
                 webbrowser.open(dashboard_url)
                 print(f"  Browser opened: {dashboard_url}")
@@ -1607,7 +1843,7 @@ def main():
             traceback.print_exc()
 
     # ── 7. Keep dashboard alive after backtest ──
-    if dashboard_url and not args.no_dashboard:
+    if dashboard_url and args.dashboard:
         print(f"\n  Dashboard is still running at: {dashboard_url}")
         print(f"  Press Ctrl+C to exit.\n")
         try:

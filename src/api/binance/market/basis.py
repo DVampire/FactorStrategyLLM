@@ -1,7 +1,5 @@
 import sqlite3
 import time
-import urllib.request
-import json as _json
 from datetime import datetime, timezone, timedelta
 from typing import List
 
@@ -95,13 +93,7 @@ class BasisDatabase(Database):
                 f"?pair={pair}&contractType=PERPETUAL&period={period}"
                 f"&startTime={current_start}&endTime={end_ms}&limit=500"
             )
-            try:
-                with urllib.request.urlopen(url, timeout=15) as resp:
-                    raw = _json.loads(resp.read())
-            except Exception as e:
-                logger.error("[Basis] 请求失败 %s: %s", sym, e)
-                break
-
+            raw = self._http_get(url)
             if not raw:
                 break
 
@@ -110,7 +102,7 @@ class BasisDatabase(Database):
             if last_ms <= current_start or len(raw) < 500:
                 break
             current_start = last_ms + 1
-            time.sleep(0.05)
+            time.sleep(0.3)  # 300ms 间隔，避免触发 Binance 频率限制
 
         if not all_records:
             return 0

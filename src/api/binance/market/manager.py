@@ -132,7 +132,14 @@ class MarketDatabaseManager:
 
     def download(self, symbols: List[str], start: datetime,
                  end: Optional[datetime] = None, interval: str = "1m"):
-        """批量下载所有市场数据。"""
+        """批量下载所有市场数据。
+
+        数据源间插入 1s 间隔，避免连续请求触发 Binance IP 限速（HTTP 418/429）。
+        Binance /futures/data/* 端点限制约 10 req/min；每类数据翻页间已有 300ms 间隔，
+        数据源切换时再追加 1s 缓冲。
+        """
+        import time as _time
+
         _end = end if end is not None else datetime.now(tz=timezone.utc)
         aux_start = start - timedelta(days=3)
 
@@ -148,6 +155,7 @@ class MarketDatabaseManager:
                 ("期现基差",   self.basis),
                 ("爆仓订单",   self.liquidation),
             ]:
+                _time.sleep(1.0)  # 数据源切换间隔，防止 418
                 try:
                     n = store.download(sym, aux_start, _end)
                     logger.info("[Database] %s: 已下载 %d 条%s", sym, n, name)

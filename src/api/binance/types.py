@@ -263,15 +263,45 @@ class Database:
             conn.commit()
             return cur.lastrowid  # type: ignore[return-value]
 
+    # Binance 公开接口可接受的 User-Agent（模拟主流 SDK 风格，避免裸 Python 被 418 拦截）
+    _UA = "Mozilla/5.0 (compatible; BinanceClient/1.0; +https://github.com/binance)"
+
+    @staticmethod
+    def _http_get(url: str, timeout: int = 15,
+                  retries: int = 3, backoff: float = 2.0):
+        """带 User-Agent + 指数退避重试的 GET 请求。
+
+        Binance 返回 418（IP 限速）或 429（频率超限）时自动等待后重试。
+        """
+        req = urllib.request.Request(url, headers={"User-Agent": Database._UA})
+        last_exc: Exception = RuntimeError("no attempt")
+        for attempt in range(retries):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                last_exc = e
+                if e.code in (418, 429):
+                    wait = backoff * (2 ** attempt)
+                    logger.warning(
+                        "[Database] HTTP %d 限速，%.1fs 后重试 (attempt %d/%d): %s",
+                        e.code, wait, attempt + 1, retries, url,
+                    )
+                    time.sleep(wait)
+                else:
+                    logger.error("[Database] HTTP %d: %s", e.code, url)
+                    break
+            except Exception as e:
+                last_exc = e
+                logger.error("[Database] 请求失败: %s — %s", e, url)
+                break
+        logger.error("[Database] 放弃请求 (最终错误: %s): %s", last_exc, url)
+        return None
+
     @staticmethod
     def _rest_get(url: str, timeout: int = 15):
         """通用 REST GET 请求，返回解析后的 JSON 或 None。"""
-        try:
-            with urllib.request.urlopen(url, timeout=timeout) as resp:
-                return json.loads(resp.read())
-        except Exception as e:
-            logger.error("[Database] REST 请求失败: %s", e)
-            return None
+        return Database._http_get(url, timeout=timeout)
 
     @staticmethod
     def _ts_ms_to_str(ms: int) -> str:
@@ -356,13 +386,7 @@ class Database:
                 f"&startTime={current_start}&endTime={end_ms}"
                 f"&limit={batch_size}"
             )
-            try:
-                with urllib.request.urlopen(url, timeout=15) as resp:
-                    raw = json.loads(resp.read())
-            except Exception as e:
-                logger.error("[Database] 请求失败 %s %s: %s", endpoint, sym, e)
-                break
-
+            raw = Database._http_get(url)
             if not raw:
                 break
 
@@ -372,6 +396,6 @@ class Database:
             if last_ms <= current_start or len(raw) < batch_size:
                 break
             current_start = last_ms + 1
-            time.sleep(0.05)
+            time.sleep(0.3)  # 300ms 间隔，避免触发 Binance 频率限制
 
         return all_records

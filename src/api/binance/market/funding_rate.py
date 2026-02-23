@@ -1,7 +1,5 @@
 import sqlite3
 import time
-import urllib.request
-import json as _json
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional
 
@@ -145,13 +143,7 @@ class FundingRateDatabase(Database):
                 f"?symbol={sym}&startTime={current_start}"
                 f"&endTime={end_ms}&limit={batch_size}"
             )
-            try:
-                with urllib.request.urlopen(url, timeout=15) as resp:
-                    raw = _json.loads(resp.read())
-            except Exception as e:
-                logger.error("[FundingRate] 请求失败 %s: %s", sym, e)
-                break
-
+            raw = self._http_get(url)
             if not raw:
                 break
 
@@ -170,7 +162,7 @@ class FundingRateDatabase(Database):
             if last_ms <= current_start or len(raw) < batch_size:
                 break
             current_start = last_ms + 1
-            time.sleep(0.05)
+            time.sleep(0.3)
 
         logger.info("[FundingRate] %s: 已保存 %d 条", sym, total)
         return total

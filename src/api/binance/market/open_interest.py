@@ -124,14 +124,13 @@ class OpenInterestDatabase(Database):
             self.upsert(sym, [record])
             logger.debug("[OI-Poll] %s: %.2f (≈$%.0f)", sym, oi_qty, oi_value)
 
-    @staticmethod
-    def _estimate_oi_value(symbol: str, oi_qty: float) -> float:
+    def _estimate_oi_value(self, symbol: str, oi_qty: float) -> float:
         """用 mark price 估算 OI 的美元价值。"""
         url = f"https://fapi.binance.com/fapi/v1/premiumIndex?symbol={symbol}"
         try:
-            import urllib.request, json as _json
-            with urllib.request.urlopen(url, timeout=5) as resp:
-                data = _json.loads(resp.read())
+            data = self._http_get(url, timeout=5, retries=2, backoff=1.0)
+            if not data:
+                return 0.0
             mark_price = float(data.get("markPrice", 0))
             return round(oi_qty * mark_price, 2) if mark_price else 0.0
         except Exception:
