@@ -709,7 +709,8 @@ function _renderOrdersTab() {
     if (currentOrderTab === 'algo') {
       body.innerHTML = orders.map(o => {
         const side = o.side || '';
-        const sideLabel = side === 'BUY' ? 'LONG' : side === 'SELL' ? 'SHORT' : side;
+        // BUY/SELL is the order side; it is not equal to LONG/SHORT in futures.
+        const sideLabel = side || '--';
         return `<tr>
           <td class="font-semibold text-white">${o.symbol || '--'}</td>
           <td><span class="symbol-chip ${side === 'BUY' ? 'long-chip' : 'short-chip'}">${sideLabel}</span></td>
@@ -723,7 +724,8 @@ function _renderOrdersTab() {
     } else {
       body.innerHTML = orders.map(o => {
         const side = o.side || '';
-        const sideLabel = side === 'BUY' ? 'LONG' : side === 'SELL' ? 'SHORT' : side;
+        // BUY/SELL is the order side; it is not equal to LONG/SHORT in futures.
+        const sideLabel = side || '--';
         return `<tr>
           <td class="font-semibold text-white">${o.symbol || '--'}</td>
           <td><span class="symbol-chip ${side === 'BUY' ? 'long-chip' : 'short-chip'}">${sideLabel}</span></td>
@@ -808,8 +810,10 @@ function renderTradeHistory(trades) {
       const pnlPct = t.pnl_pct;
       const sig = t.signal || '';
       const sigClass = sig === 'LONG' ? 'long-chip' : sig === 'SHORT' ? 'short-chip' : sig === 'CLOSE' ? 'bg-amber-500/15 text-amber-400' : 'bg-white/5 text-slate-400';
-      const sideDisplay = t.side === 'BUY' ? 'LONG' : t.side === 'SELL' ? 'SHORT' : (t.side || '--');
-      const sideClass = t.side === 'BUY' ? 'long-chip' : 'short-chip';
+      // NOTE: BUY/SELL is not equal to LONG/SHORT in futures (BUY can close a SHORT).
+      // Direction is already shown in `signal`.
+      const sideDisplay = (t.side || '--');
+      const sideClass = t.side === 'BUY' ? 'long-chip' : t.side === 'SELL' ? 'short-chip' : 'bg-white/5 text-slate-400';
       const isTrailing = t.mode === 'trailing_stop';
       // 价格显示：优先 price，兜底 entry_price
       const displayPrice = (t.price && t.price > 0) ? t.price : (t.entry_price || 0);

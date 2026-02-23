@@ -651,7 +651,8 @@ class UserDatabaseManager:
             f"""
             SELECT timestamp, symbol, side, signal, quantity, price,
                    leverage, notional, take_profit, stop_loss,
-                   realized_pnl, pnl_pct, fee, strategy_name
+                   realized_pnl, pnl_pct, fee, strategy_name,
+                   position_before, position_after
             FROM executed_trades
             WHERE timestamp >= ? {sym_clause}
             ORDER BY timestamp ASC
@@ -661,12 +662,36 @@ class UserDatabaseManager:
         trade_cols = [d[0] for d in cur.description]
         executed = [dict(zip(trade_cols, row)) for row in cur.fetchall()]
 
+        def _norm_sig(t: dict) -> str:
+            raw = str(t.get("signal") or "").upper().strip()
+            if raw in ("LONG", "SHORT", "CLOSE", "HOLD"):
+                return raw
+            side = str(t.get("side") or "").upper().strip()
+            try:
+                pb = float(t.get("position_before") or 0.0)
+                pa = float(t.get("position_after") or 0.0)
+            except Exception:
+                pb, pa = 0.0, 0.0
+            eps = 1e-12
+            # If reducing/closing an existing position, mark as CLOSE to avoid BUY/SELL ambiguity.
+            if abs(pb) > eps and (pb * pa >= 0) and abs(pa) < abs(pb) - eps:
+                return "CLOSE"
+            # Otherwise, infer from resulting position direction when possible.
+            if abs(pa) > eps:
+                return "LONG" if pa > 0 else "SHORT"
+            # Fallback: map side to direction for open trades.
+            if side == "BUY":
+                return "LONG"
+            if side == "SELL":
+                return "SHORT"
+            return raw or side or ""
+
         merged: list = []
         for t in executed:
             merged.append({
                 "timestamp": t["timestamp"],
                 "symbol": t.get("symbol", ""),
-                "signal": t.get("signal") or t.get("side", ""),
+                "signal": _norm_sig(t),
                 "price": t.get("price", 0),
                 "quantity": t.get("quantity", 0),
                 "leverage": t.get("leverage", 1),

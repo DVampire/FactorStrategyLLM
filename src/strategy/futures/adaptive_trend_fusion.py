@@ -31,7 +31,7 @@
   - 最多连续 3 次亏损 → 暂停开仓（200 bar 后自动重置，防止永久锁死）
   - squeeze breakout 路径有 RSI 极值保护（73/27 阈值）
   - 动态持仓时间: 强趋势持仓最长 2.5 × min_hold_bars(15) = 37 bar（约 37 分钟）
-  - 仓位管理: 杠杆 5x，基于风险百分比 sizing
+  - 仓位管理: 默认按“投入保证金占比”计算仓位（margin_pct），杠杆由 leverage/min/max_leverage 限制
   - 止损止盈: 默认 ROI 模式（TP +20% / SL -12.5%），可选追踪止损、固定价格 TP/SL
   - 手续费模型: 报告往返手续费影响和扣费后实际风险回报比
 
@@ -96,6 +96,86 @@ class PositionSizer:
             "notional": quantity * price,
             "risk_usdt": 0.0,
             "method": "fixed",
+        }
+
+    @staticmethod
+    def notional_percent(
+        equity: float,
+        notional_pct: float,
+        price: float,
+        leverage: int = 1,
+        max_leverage: int = 20,
+        min_quantity: float = 0.0,
+        quantity_precision: int = 3,
+    ) -> Dict[str, float]:
+        """按名义价值占权益比例开仓（notional = equity * notional_pct）。"""
+        if equity <= 0 or price <= 0:
+            return {
+                "quantity": 0.0,
+                "leverage": max(1, int(leverage or 1)),
+                "notional": 0.0,
+                "risk_usdt": 0.0,
+                "method": "notional_pct",
+            }
+
+        pct = max(0.0, float(notional_pct or 0.0))
+        notional = equity * pct
+        quantity = notional / price
+        if min_quantity and min_quantity > 0:
+            quantity = max(quantity, float(min_quantity))
+        quantity = round(quantity, quantity_precision)
+        notional = quantity * price
+
+        lev = max(1, int(leverage or 1))
+        lev = min(lev, int(max_leverage))
+        return {
+            "quantity": float(quantity),
+            "leverage": lev,
+            "notional": float(notional),
+            "risk_usdt": 0.0,
+            "notional_pct": float(pct),
+            "method": "notional_pct",
+        }
+
+    @staticmethod
+    def margin_percent(
+        equity: float,
+        margin_pct: float,
+        price: float,
+        leverage: int = 1,
+        max_leverage: int = 20,
+        min_quantity: float = 0.0,
+        quantity_precision: int = 3,
+    ) -> Dict[str, float]:
+        """按投入保证金占权益比例开仓（margin = equity * margin_pct, notional = margin * leverage）。"""
+        if equity <= 0 or price <= 0:
+            return {
+                "quantity": 0.0,
+                "leverage": max(1, int(leverage or 1)),
+                "notional": 0.0,
+                "risk_usdt": 0.0,
+                "method": "margin_pct",
+            }
+
+        pct = max(0.0, float(margin_pct or 0.0))
+        lev = max(1, int(leverage or 1))
+        lev = min(lev, int(max_leverage))
+        margin_usdt = equity * pct
+        notional = margin_usdt * float(lev)
+        quantity = notional / price
+        if min_quantity and min_quantity > 0:
+            quantity = max(quantity, float(min_quantity))
+        quantity = round(quantity, quantity_precision)
+        notional = quantity * price
+        margin_usdt = notional / float(lev) if lev > 0 else 0.0
+        return {
+            "quantity": float(quantity),
+            "leverage": lev,
+            "notional": float(notional),
+            "margin_usdt": float(margin_usdt),
+            "margin_pct": float(pct),
+            "risk_usdt": 0.0,
+            "method": "margin_pct",
         }
 
     @staticmethod
@@ -236,12 +316,12 @@ class AdaptiveTrendFusionStrategy(Strategy):
     quantity: float = Field(default=0.02, description="固定下单数量（sizing_mode='fixed' 时使用）")
     leverage: int = Field(default=5, description="固定杠杆倍数（sizing_mode='fixed' 时使用）")
     quantity_precision: int = Field(default=3, description="下单数量小数位数")
-    min_quantity: float = Field(default=0.04, description="最小下单数量")
+    min_quantity: float = Field(default=0.001, description="最小下单数量")
 
     # ── 仓位管理 ──────────────────────────────────────────────
     sizing_mode: str = Field(
-        default="risk_pct",
-        description="仓位计算模式: fixed/risk_pct/volatility/kelly",
+        default="margin_pct",
+        description="仓位计算模式: fixed/risk_pct/volatility/kelly/notional_pct/margin_pct",
     )
     risk_per_trade: float = Field(default=0.02, description="每笔交易风险占权益比例（2%）")
     atr_sl_multiplier: float = Field(default=2.0, description="止损 ATR 倍数")
@@ -249,12 +329,20 @@ class AdaptiveTrendFusionStrategy(Strategy):
     kelly_win_rate: float = Field(default=0.55, description="历史胜率（凯利模式）")
     kelly_avg_win: float = Field(default=1.5, description="平均盈亏比（凯利模式）")
     kelly_fraction: float = Field(default=0.5, description="凯利分数（0.5 = 半凯利）")
+    notional_pct: float = Field(default=1.0, description="名义价值占权益比例（sizing_mode='notional_pct'）")
+    margin_pct: float = Field(default=0.25, description="投入保证金占权益比例（sizing_mode='margin_pct'）")
 
     # ── 硬性限制 ──────────────────────────────────────────────
-    min_leverage: int = Field(default=5, description="最小杠杆倍数")
+    min_leverage: int = Field(default=1, description="最小杠杆倍数")
     max_leverage: int = Field(default=10, description="最大杠杆倍数")
-    min_notional_pct: float = Field(default=1.00, description="最小名义价值占权益比例")
-    max_notional_pct: float = Field(default=1.00, description="最大名义价值占权益比例")
+    min_notional_pct: float = Field(default=0.0, description="最小名义价值占权益比例（0=不强制）")
+    max_notional_pct: float = Field(default=10.0, description="最大名义价值占权益比例（建议≈max_leverage）")
+
+    # ── 出场权威（避免 ROI 挂单 vs 策略市价出场冲突）──────────────
+    exit_authority: str = Field(
+        default="strategy",
+        description="出场权威: strategy(仅策略出场，不下 TP/SL 挂单) / exchange(仅下 TP/SL 挂单，不做策略市价出场)",
+    )
 
     # ── 止盈 / 止损 ──────────────────────────────────────────
     use_trailing_stop: bool = Field(default=True, description="是否使用追踪止损")
@@ -432,6 +520,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
     # ── 风控参数 ──────────────────────────────────────────────
     min_hold_bars: int = Field(default=15, description="基础最小持仓周期（15 bar=15分钟）")
+    min_position_bars: int = Field(default=500, description="最小持仓周期（bars）。除紧急止损外，禁止提前出场。")
     max_hold_bars: int = Field(default=360, description="最大持仓 bar 数保护（1m 图上 360=6小时）：原240会在趋势仍在运行时强制截断盈利单（Trade4实证）")
     cooldown_bars: int = Field(default=20, description="止损后冷却周期（20 bar=20分钟）")
     max_consecutive_losses: int = Field(default=3, description="最大连续亏损次数")
@@ -573,7 +662,11 @@ class AdaptiveTrendFusionStrategy(Strategy):
         self._pending_breakout_is_squeeze = False
 
     def _update_risk_state(self, current_pos: float, current_price: float):
-        """更新冷却期和连续亏损状态（每 bar 调用一次）。"""
+        """更新冷却期和连续亏损状态（每 bar 调用一次）。
+
+        说明：若外部能提供真实平仓成交价（如回测 sim_client 的 last_exit_price），
+        应优先使用以避免用下一根 close 推断导致的输赢误判。
+        """
         inferred_pnl: Optional[float] = None
 
         position_just_closed = (self._last_position != 0.0 and current_pos == 0.0)
@@ -583,11 +676,14 @@ class AdaptiveTrendFusionStrategy(Strategy):
         )
         old_position_exited = position_just_closed or position_reversed
 
+        exit_price = getattr(self, "_last_exit_price", None)
+        px = float(exit_price) if exit_price is not None else float(current_price)
+
         if old_position_exited and self._entry_price is not None:
             if self._last_position > 0:
-                inferred_pnl = (current_price - self._entry_price) * abs(self._last_position)
+                inferred_pnl = (px - self._entry_price) * abs(self._last_position)
             else:
-                inferred_pnl = (self._entry_price - current_price) * abs(self._last_position)
+                inferred_pnl = (self._entry_price - px) * abs(self._last_position)
 
         if inferred_pnl is not None:
             if inferred_pnl < 0:
@@ -1001,6 +1097,10 @@ class AdaptiveTrendFusionStrategy(Strategy):
         if curr_side == 0:
             return None
 
+        # exchange 权威：策略不主动出场，避免与挂单 TP/SL 冲突
+        if str(self.exit_authority).lower() == "exchange":
+            return None
+
         price = ind["current_price"]
         ema_s = ind["ema_slow_val"]
         atr = ind["atr_val"]
@@ -1044,6 +1144,17 @@ class AdaptiveTrendFusionStrategy(Strategy):
         if roi_pnl < -self.emergency_exit_pct:
             return -float(curr_side)
 
+        # ── 最小持仓周期（除紧急止损外禁止提前出场）──
+        try:
+            min_pos = int(self.min_position_bars)
+        except Exception:
+            min_pos = 0
+        # 避免 min_position_bars > max_hold_bars 时出现“到点立刻被 max_hold 强制平仓”
+        if min_pos > 0:
+            max_hold = max(int(max_hold), int(min_pos))
+        if min_pos > 0 and self._hold_bars < min_pos:
+            return None
+
         # ── 2. 结构性反转：价格穿越慢线的幅度超过 exit_ema_atr_mult × ATR
         # 不用 EMA 交叉（1m 交叉频率过高），改用价格与慢线距离的绝对量判断
         if not np.isnan(ema_s) and not np.isnan(atr) and atr > 0:
@@ -1053,7 +1164,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
             if curr_side == -1 and price > ema_s + atr_buf:
                 return -float(curr_side)
 
-        # ── 3. ATR 追踪止损（需满足最小持仓时长，避免噪声洗出）
+        # ── 3. ATR 追踪止损（需满足动态最小持仓时长，避免噪声洗出）
         min_hold = self._dynamic_hold_bars(ind["adx"])
         if self._hold_bars < min_hold:
             return None
@@ -1448,36 +1559,67 @@ class AdaptiveTrendFusionStrategy(Strategy):
         lev = sizing["leverage"]
         notional = qty * price
 
-        lev = max(self.min_leverage, min(self.max_leverage, lev))
+        lev = max(int(self.min_leverage), min(int(self.max_leverage), int(lev)))
 
         if equity > 0:
-            min_notional = equity * self.min_notional_pct
-            max_notional = equity * self.max_notional_pct
+            min_pct = float(self.min_notional_pct or 0.0)
+            max_pct = float(self.max_notional_pct or 0.0)
+            min_notional = equity * min_pct if min_pct > 0 else 0.0
+            max_notional = equity * max_pct if max_pct > 0 else 0.0
+            # 不允许名义价值超过“权益×最大杠杆”（假设最多使用全权益做保证金）
+            max_notional_by_lev = equity * float(self.max_leverage)
+            if max_notional <= 0:
+                max_notional = max_notional_by_lev
+            else:
+                max_notional = min(max_notional, max_notional_by_lev)
 
-            if notional < min_notional:
+            if min_notional > 0 and notional < min_notional:
                 notional = min_notional
-            elif notional > max_notional:
+            if max_notional > 0 and notional > max_notional:
                 notional = max_notional
 
             qty = notional / price if price > 0 else qty
+            # 若资金过小导致“最小下单量”本身就超过最大允许名义价值，则禁止开仓，
+            # 避免通过 min_quantity 反向放大仓位。
+            min_qty_notional = float(self.min_quantity) * float(price) if price > 0 else 0.0
+            if max_notional > 0 and min_qty_notional > max_notional:
+                sizing.update({
+                    "quantity": 0.0,
+                    "leverage": int(self.min_leverage),
+                    "notional": 0.0,
+                    "blocked": "min_quantity_over_max_notional",
+                    "blocked_min_qty_notional": round(min_qty_notional, 4),
+                    "blocked_max_notional": round(max_notional, 4),
+                    "clamped": True,
+                })
+                return sizing
+
             qty = max(qty, self.min_quantity)
             qty = round(qty, self.quantity_precision)
             notional = qty * price
+            # round() 可能把 notional 推过 max_notional：若超出则向下取一档 precision
+            if max_notional > 0 and price > 0 and notional > max_notional:
+                step = 10 ** int(self.quantity_precision)
+                qty = np.floor((max_notional / price) * step) / step
+                qty = max(float(qty), 0.0)
+                notional = qty * price
 
             required_lev = max(1, int(np.ceil(notional / equity)))
-            lev = max(self.min_leverage, min(self.max_leverage, required_lev))
+            # 只在“杠杆不足以支撑名义价值”时上调；不再覆盖上游 sizing 的杠杆选择
+            lev = max(int(lev), int(required_lev))
+            lev = max(int(self.min_leverage), min(int(self.max_leverage), int(lev)))
 
         sl_distance = sizing.get("sl_distance", 0.0)
         actual_risk_usdt = qty * sl_distance if sl_distance > 0 else 0.0
         actual_risk_pct = actual_risk_usdt / equity if equity > 0 else 0.0
 
-        sizing["quantity"] = qty
-        sizing["leverage"] = lev
-        sizing["notional"] = notional
+        sizing["quantity"] = float(qty)
+        sizing["leverage"] = int(lev)
+        sizing["notional"] = float(notional)
         if equity > 0:
-            sizing["notional_pct"] = round(notional / equity, 4)
-        sizing["actual_risk_usdt"] = round(actual_risk_usdt, 4)
-        sizing["actual_risk_pct"] = round(actual_risk_pct, 6)
+            sizing["notional_pct"] = float(round(float(notional) / float(equity), 4))
+        sizing["actual_risk_usdt"] = float(round(float(actual_risk_usdt), 4))
+        sizing["actual_risk_pct"] = float(round(float(actual_risk_pct), 6))
         sizing["clamped"] = True
         return sizing
 
@@ -1488,6 +1630,30 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
         if self.sizing_mode == "fixed":
             raw = PositionSizer.fixed(self.quantity, self.leverage, price)
+            return self._clamp_sizing(raw, price, equity)
+
+        # 这两种模式不依赖 ATR：直接由权益占比推导 quantity
+        if self.sizing_mode == "notional_pct":
+            raw = PositionSizer.notional_percent(
+                equity=equity,
+                notional_pct=self.notional_pct,
+                price=price,
+                leverage=self.leverage,
+                max_leverage=self.max_leverage,
+                min_quantity=self.min_quantity,
+                quantity_precision=self.quantity_precision,
+            )
+            return self._clamp_sizing(raw, price, equity)
+        if self.sizing_mode == "margin_pct":
+            raw = PositionSizer.margin_percent(
+                equity=equity,
+                margin_pct=self.margin_pct,
+                price=price,
+                leverage=self.leverage,
+                max_leverage=self.max_leverage,
+                min_quantity=self.min_quantity,
+                quantity_precision=self.quantity_precision,
+            )
             return self._clamp_sizing(raw, price, equity)
 
         atr_col = f"atr_{self.atr_period}"
@@ -1528,7 +1694,11 @@ class AdaptiveTrendFusionStrategy(Strategy):
         """计算当前追踪止损价位（基于持仓以来最佳价格）。"""
         _inactive = {"active": False, "should_update": False, "sl_price": None,
                      "best_price": None, "entry_price": self._entry_price}
-        if self.use_roi_tpsl:
+        # exchange 权威：由交易所端 TP/SL 处理，策略不更新追踪止损单
+        if str(self.exit_authority).lower() == "exchange":
+            return _inactive
+        # strategy 权威时允许追踪止损更新；ROI 仅在 exchange 权威时生效
+        if self.use_roi_tpsl and str(self.exit_authority).lower() != "strategy":
             return _inactive
         if current_pos == 0 or not self.use_trailing_stop or (atr <= 0 and not self.use_pct_sl_tp):
             return _inactive
@@ -1636,6 +1806,10 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
         meta: Dict[str, Any] = {}
         open_qty = sizing["quantity"]
+        if open_qty is None or float(open_qty) <= 0:
+            meta["blocked"] = sizing.get("blocked", "invalid_quantity")
+            meta["sizing"] = sizing
+            return {"signal": "HOLD", "order": None, "meta": meta}
 
         if cur_side != 0 and cur_side != signal and self.flip_mode in ("close_only", "close_then_wait"):
             close_side = "SELL" if current_pos > 0 else "BUY"
@@ -1674,7 +1848,10 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
         lev_for_roi = max(1, int(sizing.get("leverage", 1) or 1))
 
-        if self.use_roi_tpsl:
+        # strategy 权威：不下 TP/SL 挂单，避免与策略出场冲突
+        if str(self.exit_authority).lower() == "strategy":
+            meta["tp_sl_mode"] = "NONE"
+        elif self.use_roi_tpsl:
             # ROI 模式：TP/SL 使用“相对入场价格的百分比”（TP=+20%，SL=-10%~-15%）
             # 触发价由 client 侧按 entry_price 计算（与 dashboard 显示一致：百分比）。
             sl_pct = float(self.sl_roi_pct)
@@ -1710,7 +1887,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 "tp_distance": round(tp_distance_eff, 2),
                 "raw_rr": round(tp_distance_eff / sl_distance_eff, 2) if sl_distance_eff > 0 else None,
             })
-        elif sl_distance > 0:
+        elif sl_distance > 0 and str(self.exit_authority).lower() != "strategy":
             sl_price = round(price - sl_distance, 2) if signal == 1 else round(price + sl_distance, 2)
             order["tp_sl_mode"] = "PRICE"
             order["stop_loss"] = sl_price
@@ -1738,7 +1915,9 @@ class AdaptiveTrendFusionStrategy(Strategy):
         meta["sizing"] = sizing
         meta["entry_price"] = price
         meta["open_qty"] = open_qty
-        if self.use_roi_tpsl:
+        if str(self.exit_authority).lower() == "strategy":
+            meta["mode"] = "strategy_exit"
+        elif self.use_roi_tpsl:
             meta["mode"] = "roi_tpsl"
         else:
             meta["mode"] = "trailing_stop" if self.use_trailing_stop else "fixed_tpsl"
@@ -1758,6 +1937,9 @@ class AdaptiveTrendFusionStrategy(Strategy):
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """根据输入 K 线数据生成 Binance 合约订单。"""
+        # 外部若提供“真实平仓成交价”（回测/实盘 fills），用于更准的连败/冷却统计
+        self._last_exit_price = kwargs.get("last_exit_price")
+
         await factor_manager("ema", df)
         await factor_manager("rsi", df)
         await factor_manager("atr", df)
