@@ -91,7 +91,7 @@ class MarketDatabaseManager:
         self.liquidation = LiquidationDatabase(self._connect, api_key=api_key)
         self.databases: List[Database] = [
             self.ohlcv, self.funding, self.oi,
-            self.ls_ratio, self.taker, self.basis, self.liquidation,
+            self.ls_ratio, self.taker, self.liquidation,
         ]
 
         # 建表
@@ -152,7 +152,6 @@ class MarketDatabaseManager:
                 ("持仓量",     self.oi),
                 ("多空比",     self.ls_ratio),
                 ("主动买卖量", self.taker),
-                ("期现基差",   self.basis),
                 ("爆仓订单",   self.liquidation),
             ]:
                 _time.sleep(1.0)  # 数据源切换间隔，防止 418

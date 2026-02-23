@@ -235,7 +235,7 @@ def parse_args():
     parser.add_argument(
         "--end",
         type=str,
-        default="2026-02-23T00:00:00",
+        default="2026-02-24T02:00:00",
         help="回测结束时间 (UTC), e.g. 2026-02-17T00:00",
     )
     parser.add_argument(
@@ -290,8 +290,8 @@ def parse_args():
     parser.add_argument(
         "--window",
         type=int,
-        default=300,
-        help="策略输入的 OHLCV 窗口 (bars, default: 500).  1m BTC 需 >= 250 以支持 EMA(240)",
+        default=400,
+        help="策略输入的 OHLCV 窗口 (bars).  400根1m bar: 5m=80根, 15m=26根, 支持 MTF EMA(20)",
     )
     parser.add_argument(
         "--api-port",
@@ -421,15 +421,15 @@ class BacktestEngine:
         self._bar_records: List[dict] = []
         needs_funding_rate = self.strategy_name in _FUNDING_RATE_STRATEGIES
 
-        print(f"\n{'='*70}")
-        print(f"  BACKTEST START")
-        print(f"  Strategy:  {self.strategy_name}")
-        print(f"  Symbol:    {self.symbol}")
-        print(f"  Bars:      {self._total_bars}")
-        print(f"  Period:    {all_bars[0]['timestamp']} → {all_bars[-1]['timestamp']}")
-        print(f"  Balance:   {self.initial_equity} USDT")
-        print(f"  Dry Run:   {self.dry_run}")
-        print(f"{'='*70}\n")
+        logger.info(f"\n{'='*70}")
+        logger.info(f"  BACKTEST START")
+        logger.info(f"  Strategy:  {self.strategy_name}")
+        logger.info(f"  Symbol:    {self.symbol}")
+        logger.info(f"  Bars:      {self._total_bars}")
+        logger.info(f"  Period:    {all_bars[0]['timestamp']} → {all_bars[-1]['timestamp']}")
+        logger.info(f"  Balance:   {self.initial_equity} USDT")
+        logger.info(f"  Dry Run:   {self.dry_run}")
+        logger.info(f"{'='*70}\n")
 
         for i, bar in enumerate(all_bars):
             self._processed_bars = i + 1
@@ -461,9 +461,11 @@ class BacktestEngine:
                 side_str = fo.get("side", "")
                 fo_type = fo.get("type", "")
                 label = "LIQUIDATION" if fo_type == "LIQUIDATION" else "TP/SL FILLED"
-                print(
-                    f"  [{ts}] {label}: {side_str} "
+                _fo_mkt = float(df["close"].iloc[-1]) if df is not None and not df.empty else 0.0
+                logger.info(
+                    f"  {label}: {side_str} "
                     f"@ {fo.get('avgPrice', 0):.2f}, "
+                    f"mkt={_fo_mkt:.2f}, "
                     f"PnL={pnl:+.2f}, Fee={fee:.4f}"
                 )
                 # Track exit price for strategy's risk-state update (non-liquidation only)
@@ -491,7 +493,7 @@ class BacktestEngine:
             window_bars = all_bars[window_start_idx:i + 1]
             if len(window_bars) < 30:
                 if i % 100 == 0:
-                    print(f"  [{ts}] Warming up... ({len(window_bars)}/{self.ohlcv_window} bars)")
+                    logger.info(f" Warming up... ({len(window_bars)}/{self.ohlcv_window} bars)")
                 continue
 
             df = pd.DataFrame(window_bars)
@@ -540,7 +542,7 @@ class BacktestEngine:
             except Exception as e:
                 self._errors += 1
                 if self._errors <= 5:
-                    print(f"  [{ts}] STRATEGY ERROR: {e}")
+                    logger.info(f"  [{ts}] STRATEGY ERROR: {e}")
                     traceback.print_exc()
                 continue
 
@@ -704,11 +706,36 @@ class BacktestEngine:
                     except Exception:
                         pass
 
-                    print(
-                        f"  [{ts}] {signal:4s} @ {fill_price:.2f}, "
+                    # 通知策略层成交价，使 ExitController 的入场价生效
+                    if hasattr(self._strategy, "_trade_state") and not order.get("reduce_only"):
+                        self._strategy._trade_state.update_from_fill(fill_price, leverage)
+
+                    _sl = order.get("stop_loss")
+                    _tp = order.get("take_profit")
+                    _tpsl_str = ""
+                    if _sl is not None or _tp is not None:
+                        _tpsl_str = (
+                            f", SL={_sl if _sl is not None else 'N/A'}"
+                            f"/TP={_tp if _tp is not None else 'N/A'}"
+                        )
+                    # 平仓时显示已实现盈亏，开仓时不显示 UPnL（刚成交 UPnL 永远是 0）
+                    _is_close = bool(order.get("reduce_only"))
+                    if _is_close:
+                        try:
+                            _new_eq = float(sim_client.get_simulated_stats().get("equity", equity))
+                        except Exception:
+                            _new_eq = equity
+                        _rpnl = _new_eq - equity
+                        _extra_str = f", PnL={_rpnl:+.2f}"
+                    else:
+                        _extra_str = ""
+                    _mkt_price = float(df["close"].iloc[-1]) if df is not None and not df.empty else fill_price
+                    logger.info(
+                        f"  {signal:4s} @ {fill_price:.2f}, "
+                        f"mkt={_mkt_price:.2f}, "
                         f"qty={order['quantity']}, lev={leverage}x, "
                         f"pos={current_pos:+.4f} → {pos_after:+.4f}, "
-                        f"equity={equity:.2f}"
+                        f"equity={equity:.2f}{_tpsl_str}{_extra_str}"
                     )
 
                 except Exception as e:
@@ -716,12 +743,12 @@ class BacktestEngine:
                     decision_record["status"] = "ORDER_ERROR"
                     decision_record["note"] = str(e)
                     if self._errors <= 10:
-                        print(f"  [{ts}] ORDER ERROR: {e}")
+                        logger.info(f"  ORDER ERROR: {e}")
             elif order and signal != "HOLD" and self.dry_run:
                 decision_record["status"] = "DRY_RUN"
                 if self._total_decisions % 50 == 0 or signal != "HOLD":
-                    print(
-                        f"  [{ts}] DRY_RUN {signal:4s} @ {float(df['close'].iloc[-1]):.2f}, "
+                    logger.info(
+                        f"  DRY_RUN {signal:4s} @ {float(df['close'].iloc[-1]):.2f}, "
                         f"qty={order.get('quantity', 0)}, lev={leverage}x"
                     )
             else:
@@ -814,10 +841,16 @@ class BacktestEngine:
                 pnl_val = eq - self.initial_equity
                 pnl_pct = (pnl_val / self.initial_equity * 100) if self.initial_equity > 0 else 0
                 liq_str = f", Liqs: {liqs}" if liqs > 0 else ""
-                upnl_str = f", UPnL: {upnl:+.2f}" if abs(upnl) > 0.01 else ""
-                print(
+                if abs(upnl) > 0.01:
+                    _uroi_prog = (upnl / self.initial_equity * 100) if self.initial_equity > 0 else 0.0
+                    upnl_str = f", UPnL: {upnl:+.2f} ({_uroi_prog:+.2f}%)"
+                else:
+                    upnl_str = ""
+                _cur_price = float(df["close"].iloc[-1]) if df is not None and not df.empty else 0.0
+                logger.info(
                     f"  Progress: {i+1}/{self._total_bars} bars "
                     f"({(i+1)/self._total_bars*100:.1f}%), "
+                    f"Price: {_cur_price:.2f}, "
                     f"Orders: {self._total_orders}, "
                     f"Equity: {eq:.2f} USDT ({pnl_val:+.2f}, {pnl_pct:+.2f}%)"
                     f"{upnl_str}{liq_str}"
@@ -838,31 +871,31 @@ class BacktestEngine:
         realized_pnl = stats.get("realized_pnl", 0)
         liq_count = stats.get("liquidation_count", 0)
 
-        print(f"\n{'='*70}")
-        print(f"  BACKTEST COMPLETE")
-        print(f"{'='*70}")
-        print(f"  Strategy:        {self.strategy_name}")
-        print(f"  Symbol:          {self.symbol}")
-        print(f"  Period:          {all_bars[0]['timestamp']} → {all_bars[-1]['timestamp']}")
-        print(f"  Total Bars:      {self._total_bars}")
-        print(f"  Total Decisions: {self._total_decisions}")
-        print(f"  Total Orders:    {self._total_orders}")
-        print(f"  Liquidations:    {liq_count}")
-        print(f"  Errors:          {self._errors}")
+        logger.info(f"\n{'='*70}")
+        logger.info(f"  BACKTEST COMPLETE")
+        logger.info(f"{'='*70}")
+        logger.info(f"  Strategy:        {self.strategy_name}")
+        logger.info(f"  Symbol:          {self.symbol}")
+        logger.info(f"  Period:          {all_bars[0]['timestamp']} → {all_bars[-1]['timestamp']}")
+        logger.info(f"  Total Bars:      {self._total_bars}")
+        logger.info(f"  Total Decisions: {self._total_decisions}")
+        logger.info(f"  Total Orders:    {self._total_orders}")
+        logger.info(f"  Liquidations:    {liq_count}")
+        logger.info(f"  Errors:          {self._errors}")
         if self._diag_reason_counts:
             top = sorted(self._diag_reason_counts.items(), key=lambda x: x[1], reverse=True)[:12]
-            print(f"  Top diag reasons:")
+            logger.info(f"  Top diag reasons:")
             for r, c in top:
-                print(f"    - {r}: {c}")
-        print(f"  ────────────────────────────────────")
-        print(f"  Initial Balance: {self.initial_equity:.2f} USDT")
-        print(f"  Final Wallet:    {final_wallet:.2f} USDT")
-        print(f"  Unrealized PnL:  {unrealized:+.2f} USDT")
-        print(f"  Final Equity:    {final_equity:.2f} USDT")
-        print(f"  Total PnL:       {total_pnl:+.2f} USDT ({total_pnl_pct:+.2f}%)")
-        print(f"  Realized PnL:    {realized_pnl:+.2f} USDT")
-        print(f"  Total Fee:       {total_fee:.4f} USDT")
-        print(f"{'='*70}\n")
+                logger.info(f"    - {r}: {c}")
+        logger.info(f"  ────────────────────────────────────")
+        logger.info(f"  Initial Balance: {self.initial_equity:.2f} USDT")
+        logger.info(f"  Final Wallet:    {final_wallet:.2f} USDT")
+        logger.info(f"  Unrealized PnL:  {unrealized:+.2f} USDT")
+        logger.info(f"  Final Equity:    {final_equity:.2f} USDT")
+        logger.info(f"  Total PnL:       {total_pnl:+.2f} USDT ({total_pnl_pct:+.2f}%)")
+        logger.info(f"  Realized PnL:    {realized_pnl:+.2f} USDT")
+        logger.info(f"  Total Fee:       {total_fee:.4f} USDT")
+        logger.info(f"{'='*70}\n")
 
         return {
             "strategy": self.strategy_name,
@@ -1624,17 +1657,17 @@ def generate_report(
     with open(report_md, "w", encoding="utf-8") as f:
         f.write("\n".join(md_lines))
 
-    print(f"\n{'='*72}")
-    print(f"  REPORT SAVED → {report_dir}")
+    logger.info(f"\n{'='*72}")
+    logger.info(f"  REPORT SAVED → {report_dir}")
     if bar_records:
-        print(f"    trading_log.csv  : {len(bar_records)} rows (per-minute OHLCV + position + equity + factors)")
-    print(f"    trades.csv       : {len(trades_rows)} rows")
+        logger.info(f"    trading_log.csv  : {len(bar_records)} rows (per-minute OHLCV + position + equity + factors)")
+    logger.info(f"    trades.csv       : {len(trades_rows)} rows")
     if price_png.exists():
-        print(f"    price_trades.png : 1 file")
+        logger.info(f"    price_trades.png : 1 file")
     if equity_png.exists():
-        print(f"    equity_curve.png : 1 file")
-    print(f"    report.md        : {len(md_lines)} lines")
-    print(f"{'='*72}\n")
+        logger.info(f"    equity_curve.png : 1 file")
+    logger.info(f"    report.md        : {len(md_lines)} lines")
+    logger.info(f"{'='*72}\n")
 
     return str(report_dir)
 
@@ -1648,30 +1681,30 @@ def main():
 
     # List strategies and exit
     if args.list_strategies:
-        print("\nAvailable strategies:\n")
+        logger.info("\nAvailable strategies:\n")
         for name, desc in AVAILABLE_STRATEGIES.items():
-            print(f"  {name:32s}  {desc}")
-        print()
+            logger.info(f"  {name:32s}  {desc}")
+        logger.info()
         return
 
     # Parse time
     start_dt = datetime.fromisoformat(args.start).replace(tzinfo=timezone.utc)
     end_dt = datetime.fromisoformat(args.end).replace(tzinfo=timezone.utc)
 
-    print(f"\n{'='*70}")
-    print(f"  Binance Sim Backtest")
-    print(f"{'='*70}")
-    print(f"  Strategy:   {args.strategy}")
-    print(f"  Symbol:     {args.symbol}")
-    print(f"  Interval:   {args.interval}")
-    print(f"  Period:     {start_dt.isoformat()} → {end_dt.isoformat()}")
-    print(f"  Symbols:    {args.symbols}")
-    print(f"  Balance:    {args.balance} USDT")
-    print(f"  Fee rate:   {args.fee_rate} (per-side)")
-    print(f"  Slippage:   market={args.slippage_bps_market} bps, conditional={args.slippage_bps_conditional} bps")
-    print(f"  OHLCV Win:  {args.window} bars")
-    print(f"  Dry Run:    {args.dry_run}")
-    print(f"{'='*70}")
+    logger.info(f"\n{'='*70}")
+    logger.info(f"  Binance Sim Backtest")
+    logger.info(f"{'='*70}")
+    logger.info(f"  Strategy:   {args.strategy}")
+    logger.info(f"  Symbol:     {args.symbol}")
+    logger.info(f"  Interval:   {args.interval}")
+    logger.info(f"  Period:     {start_dt.isoformat()} → {end_dt.isoformat()}")
+    logger.info(f"  Symbols:    {args.symbols}")
+    logger.info(f"  Balance:    {args.balance} USDT")
+    logger.info(f"  Fee rate:   {args.fee_rate} (per-side)")
+    logger.info(f"  Slippage:   market={args.slippage_bps_market} bps, conditional={args.slippage_bps_conditional} bps")
+    logger.info(f"  OHLCV Win:  {args.window} bars")
+    logger.info(f"  Dry Run:    {args.dry_run}")
+    logger.info(f"{'='*70}")
 
     # ── 1. Setup data directory & database ──
     data_dir = str(ROOT / "workdir" / "binance_backtest_data")
@@ -1690,7 +1723,7 @@ def main():
     db_suffix = "" if interval == "1m" else f"_{interval}"
     shared_db_path = os.path.join(data_dir, f"shared{db_suffix}.db")
 
-    print(f"\n  Loading market data ({interval})...")
+    logger.info(f"\n  Loading market data ({interval})...")
     market_db = MarketDatabaseManager(
         db_path=shared_db_path,
         symbols=args.symbols,
@@ -1706,10 +1739,10 @@ def main():
         end_dt.strftime("%Y-%m-%d %H:%M:%S"),
     )
     if not all_bars:
-        print(f"\n  ERROR: No OHLCV data for {args.symbol} in [{start_dt} ~ {end_dt}]")
-        print(f"  Please check --start / --end or ensure data is downloaded.")
+        logger.info(f"\n  ERROR: No OHLCV data for {args.symbol} in [{start_dt} ~ {end_dt}]")
+        logger.info(f"  Please check --start / --end or ensure data is downloaded.")
         sys.exit(1)
-    print(f"  Loaded {len(all_bars)} bars for {args.symbol}")
+    logger.info(f"  Loaded {len(all_bars)} bars for {args.symbol}")
 
     # ── 2. Create sim client & user DB ──
     user_db_path = os.path.join(sessions_dir, f"{session_id}.db")
@@ -1772,7 +1805,7 @@ def main():
     api_thread = threading.Thread(target=_run_api, daemon=True, name="api-server")
     api_thread.start()
     time.sleep(1.0)
-    print(f"  API server started on {api_url}")
+    logger.info(f"  API server started on {api_url}")
 
     # ── 4. Start Dashboard server ──
     dashboard_url = ""
@@ -1793,12 +1826,12 @@ def main():
         dash_thread.start()
         time.sleep(0.5)
         dashboard_url = f"http://localhost:{args.dashboard_port}"
-        print(f"  Dashboard started on {dashboard_url}")
+        logger.info(f"  Dashboard started on {dashboard_url}")
 
         if args.browser:
             try:
                 webbrowser.open(dashboard_url)
-                print(f"  Browser opened: {dashboard_url}")
+                logger.info(f"  Browser opened: {dashboard_url}")
             except Exception:
                 pass
 
@@ -1820,11 +1853,11 @@ def main():
             engine.run(market_db, sim_client, user_db, all_bars, loop)
         )
     except KeyboardInterrupt:
-        print("\n  Backtest interrupted by user.")
+        logger.info("\n  Backtest interrupted by user.")
         result = None
     except Exception as e:
         traceback.print_exc()
-        print(f"\n  Backtest failed: {e}")
+        logger.info(f"\n  Backtest failed: {e}")
         result = None
     finally:
         loop.close()
@@ -1839,18 +1872,18 @@ def main():
                 all_bars=all_bars,
             )
         except Exception as _rep_err:
-            print(f"\n  [WARNING] Report generation failed: {_rep_err}")
+            logger.info(f"\n  [WARNING] Report generation failed: {_rep_err}")
             traceback.print_exc()
 
     # ── 7. Keep dashboard alive after backtest ──
     if dashboard_url and args.dashboard:
-        print(f"\n  Dashboard is still running at: {dashboard_url}")
-        print(f"  Press Ctrl+C to exit.\n")
+        logger.info(f"\n  Dashboard is still running at: {dashboard_url}")
+        logger.info(f"  Press Ctrl+C to exit.\n")
         try:
             while True:
                 time.sleep(1)
         except KeyboardInterrupt:
-            print("\n  Shutting down...")
+            logger.info("\n  Shutting down...")
 
     return result
 

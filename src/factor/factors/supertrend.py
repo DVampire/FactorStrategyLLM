@@ -72,8 +72,23 @@ class Supertrend(Factor):
 
         hl2 = divide(add(high, low), 2.0)
 
+        def _wilder_atr(tr_series: pd.Series, period: int) -> pd.Series:
+            """Wilder ATR / RMA(TR, period) to match TradingView/Binance Supertrend."""
+            tr_vals = tr_series.astype(float).values
+            n = len(tr_vals)
+            atr_vals = np.full(n, np.nan, dtype=float)
+            p = int(period)
+            if p <= 0 or n < p:
+                return pd.Series(atr_vals, index=tr_series.index)
+            atr_vals[p - 1] = float(np.nanmean(tr_vals[:p]))
+            for i in range(p, n):
+                prev = atr_vals[i - 1]
+                atr_vals[i] = (prev * (p - 1) + tr_vals[i]) / p
+            return pd.Series(atr_vals, index=tr_series.index)
+
         for period in _periods:
-            atr = ts_mean(tr, period)
+            # Binance/TradingView 的 Supertrend 通常使用 Wilder ATR（RMA），不是 SMA。
+            atr = _wilder_atr(tr, int(period))
 
             for mult in _multipliers:
                 tag = f"{period}_{int(mult * 10)}"
@@ -89,7 +104,11 @@ class Supertrend(Factor):
                 st_val = np.full(n, np.nan)
                 st_dir = np.full(n, np.nan)
 
-                start = period
+                # 第一个可用 ATR 通常在 period-1
+                # 注意：本文件从 src.operator 导入了 max（Series op），不能用 Python 内置 max()
+                start = int(period) - 1
+                if start < 0:
+                    start = 0
                 if start < n:
                     st_dir[start] = 1.0
                     st_val[start] = lower_vals[start]
