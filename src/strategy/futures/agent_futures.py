@@ -1,7 +1,7 @@
 """
 LLM Agent 元策略 — Binance USDT-M 永续合约 (BTCUSDT)
 
-一个基于大语言模型的元策略，能够根据实时市场状态从 7 个子策略中
+一个基于大语言模型的元策略，能够根据实时市场状态从若干子策略中
 动态选择最适合当前行情的策略进行交易决策。
 
 设计理念: **智能策略调度，自适应市场环境**
@@ -32,7 +32,7 @@ LLM Agent 元策略 — Binance USDT-M 永续合约 (BTCUSDT)
 
 import asyncio
 from typing import List, Dict, Any, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, create_model
 import numpy as np
 import pandas as pd
 import time
@@ -134,18 +134,26 @@ _STRATEGY_PROFILES: Dict[str, Dict[str, str]] = {
 class AgentDecision(BaseModel):
     """LLM 策略选择决策。"""
     strategy_name: str = Field(
-        description=(
-            "要激活的策略名称，必须是以下之一: "
-            "adaptive_trend_fusion, mean_reversion, funding_rate_arbitrage, "
-            "momentum_breakout, volatility_grid, multi_timeframe_confluence, "
-            "liquidation_cascade"
-        )
+        description="要激活的策略名称（从可用策略列表中选择）"
     )
     reasoning: str = Field(
         description="4-5句话中文解释: (1) 当前市场处于什么状态 (2) 为什么选这个策略 (3) 如果参考了上一周期教训，说明如何避免同样的错误"
     )
     hold_bars: int = Field(
         description="建议持续使用该策略的 bar 数 (60-480)"
+    )
+
+
+def _make_decision_model(strategy_names: List[str]) -> type:
+    """动态创建 AgentDecision 模型，strategy_name description 只包含当前启用的策略。"""
+    names_str = ", ".join(strategy_names)
+    return create_model(
+        "AgentDecision",
+        __base__=AgentDecision,
+        strategy_name=(
+            str,
+            Field(description=f"要激活的策略名称，必须是以下之一: {names_str}"),
+        ),
     )
 
 
@@ -241,7 +249,7 @@ class AgentFuturesStrategy(Strategy):
     # ── 策略元信息 ────────────────────────────────────────────
     name: str = Field(default="agent_futures", description="策略名称")
     description: str = Field(
-        default="LLM Agent 元策略，智能调度 7 个子策略并周期性复盘",
+        default="LLM Agent 元策略，智能调度子策略并周期性复盘",
         description="策略描述",
     )
     factor_names: List[str] = Field(
@@ -266,12 +274,12 @@ class AgentFuturesStrategy(Strategy):
     enabled_strategies: List[str] = Field(
         default=[
             "adaptive_trend_fusion",
-            "mean_reversion",
+            # "mean_reversion",
             "funding_rate_arbitrage",
-            "momentum_breakout",
-            "volatility_grid",
-            "multi_timeframe_confluence",
-            "liquidation_cascade",
+            # "momentum_breakout",
+            # "volatility_grid",
+            # "multi_timeframe_confluence",
+            # "liquidation_cascade",
         ],
         description="启用的子策略名称列表（默认全部 7 个）",
     )
@@ -642,10 +650,13 @@ class AgentFuturesStrategy(Strategy):
             HumanMessage(content=user_prompt),
         ]
 
+        # 动态模型：strategy_name description 只列出当前启用的策略
+        DecisionModel = _make_decision_model(list(self._strategies.keys()))
+
         try:
             logger.info(f"| AgentFutures: 调用 LLM 进行策略选择...")
             response = await asyncio.wait_for(
-                model_manager(self.model_name, messages=messages, response_format=AgentDecision),
+                model_manager(self.model_name, messages=messages, response_format=DecisionModel),
                 timeout=self.llm_timeout,
             )
 

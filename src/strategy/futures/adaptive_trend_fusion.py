@@ -9,23 +9,19 @@ Pipeline:
 Module Responsibilities
 ─────────────────────────────────────────────────────────────
 FeatureEngine    : Feature computation   (pure data transformation, no trading logic)
-                   Now also ingests perpetual-specific bar fields:
-                   funding_rate / open_interest / basis_rate
 RegimeClassifier : Market regime detection (trend_up / trend_down / ranging)
                    Regime is now a first-class gate across the whole pipeline.
 AlphaEngine      : Alpha signal generation (squeeze-breakout + multi-factor trend scoring)
                    ranging → trend entries suppressed (use_regime_gate=True)
                    trend   → pyramiding & scoring bonus
 RiskFilter       : Pre-trade risk gates + directional validity checks
-                   Includes funding/OI/basis extreme gates.
                    Includes estimated slippage cost in fee-edge filter.
 ExitController   : In-position exit management (stops / trailing / timeout)
                    min_position_bars split into min_hold_before_trailing /
                    min_hold_before_timeout for finer control.
                    trend regime → wider stops / longer hold.
 PositionSizer    : Capital allocation and position sizing
-                   Applies a regime_scale (ranging < 1) and
-                   funding_scale (extreme funding < 1) to raw sizing.
+                   Applies a regime_scale (ranging < 1) to raw sizing.
 OrderRouter      : Order construction and routing to exchange
                    Maker/taker adaptive: strong signals use MARKET,
                    weak signals emit LIMIT (post-only intent flag).
@@ -33,7 +29,7 @@ OrderRouter      : Order construction and routing to exchange
 
 info dict lifecycle
 ─────────────────────────────────────────────────────────────
-FeatureEngine    writes  info["features"]  (includes funding/OI/basis)
+FeatureEngine    writes  info["features"]
 RegimeClassifier writes  info["regime"], info["macro_dir"]
 AlphaEngine      writes  info["alpha"] = {direction, score, signal_type}
 RiskFilter       writes  info["trade_signal"] (±1 or 0), info["risk_blocked"]
@@ -293,33 +289,8 @@ class FeatureEngine:
             if   roc_macro > 1.0 + sb: macro_dir =  1
             elif roc_macro < 1.0 - sb: macro_dir = -1
 
-        # ── 永续合约特有因子（由 MarketDatabaseManager._enrich() 注入 df 列） ──
-        funding_rate   = _last("funding_rate")     # NaN if unavailable
-        open_interest  = _last("sum_open_interest_value")  # in USD; fallback to sum_open_interest
-        if np.isnan(open_interest):
-            open_interest = _last("sum_open_interest")
-        basis_rate     = _last("basis_rate")       # NaN if unavailable
-
-        # 计算 OI 变化率（相对于 N 根 bar 前）
-        oi_change_pct = float("nan")
-        oi_col = "sum_open_interest_value" if "sum_open_interest_value" in df.columns else "sum_open_interest"
-        if oi_col in df.columns:
-            lb = min(int(getattr(c, "oi_lookback", 20)), len(df))
-            if lb >= 2:
-                oi_series = df[oi_col].astype(float).replace(0, np.nan)
-                oi_prev   = float(oi_series.iloc[-lb])
-                oi_curr   = float(oi_series.iloc[-1])
-                if not np.isnan(oi_prev) and oi_prev > 0:
-                    oi_change_pct = (oi_curr - oi_prev) / oi_prev
-
-        # 计算 funding_rate 历史分位数（rolling）
-        funding_pct = float("nan")
-        if "funding_rate" in df.columns:
-            lb = min(int(getattr(c, "funding_lookback", 500)), len(df))
-            fr_series = df["funding_rate"].astype(float).dropna()
-            if len(fr_series) >= 30 and not np.isnan(funding_rate):
-                funding_pct = float(
-                    np.sum(fr_series.iloc[-lb:] <= funding_rate) / len(fr_series.iloc[-lb:]))
+        # funding_rate（仅用于日志记录，不做门控）
+        funding_rate = _last("funding_rate")
 
         info["features"] = {
             "closes":  closes, "highs": highs, "lows": lows, "volumes": volumes,
@@ -345,12 +316,7 @@ class FeatureEngine:
             "vol_ratio":  vol_ratio,
             "ext_vwap_thresh": ext_vwap_thresh,
             "ext_ema_thresh":  ext_ema_thresh,
-            # ── 永续合约特有 ──────────────────────────────
-            "funding_rate":   funding_rate,
-            "open_interest":  open_interest,
-            "basis_rate":     basis_rate,
-            "oi_change_pct":  oi_change_pct,
-            "funding_pct":    funding_pct,    # 分位数 [0,1]，越高表示 funding 越贵
+            "funding_rate":   funding_rate,   # 仅日志，不做门控
         }
         return df, info
 
@@ -1044,17 +1010,6 @@ class RiskFilter:
                 dir_blocked        = True
                 dir_blocked_reason = "direction_blocked"
 
-        # direction 阻断细化
-        if not dir_blocked_reason and not sys_blocked and raw_dir != 0:
-            if ft.get("_blocked_funding_long") and raw_dir == 1:
-                dir_blocked_reason = "funding_extreme_long"
-            elif ft.get("_blocked_funding_short") and raw_dir == -1:
-                dir_blocked_reason = "funding_extreme_short"
-            elif ft.get("_blocked_basis_long") and raw_dir == 1:
-                dir_blocked_reason = "basis_extreme_long"
-            elif ft.get("_blocked_basis_short") and raw_dir == -1:
-                dir_blocked_reason = "basis_extreme_short"
-
         info["trade_signal"] = 0 if (sys_blocked or dir_blocked) else raw_dir
 
         info["decision_trace"].append({
@@ -1065,9 +1020,6 @@ class RiskFilter:
             "cooldown":        self._cooldown_remaining,
             "consec_losses":   self._consecutive_losses,
             "trade_signal":    info["trade_signal"],
-            "funding_pct":     ft.get("funding_pct"),
-            "oi_change_pct":   ft.get("oi_change_pct"),
-            "basis_rate":      ft.get("basis_rate"),
         })
 
         return df, info
@@ -1085,16 +1037,6 @@ class RiskFilter:
         price = float(ft["price"])
 
         if c.long_only and d == -1:
-            return True
-
-        # Funding / Basis 方向阻断（由 _env_gates 写入 ft 临时字段）
-        if d ==  1 and ft.get("_blocked_funding_long"):
-            return True
-        if d == -1 and ft.get("_blocked_funding_short"):
-            return True
-        if d ==  1 and ft.get("_blocked_basis_long"):
-            return True
-        if d == -1 and ft.get("_blocked_basis_short"):
             return True
 
         # 过度延伸过滤
@@ -1196,40 +1138,6 @@ class RiskFilter:
 
         if any(np.isnan(v) for v in [ft["ema_fast"], ft["ema_slow"], ft["rsi"], ft["adx"]]):
             return True
-
-        # ── 永续合约极端门控（funding / OI / basis）──────────────────────
-        if curr_side == 0:
-            # 1) Funding 极端分位：超过上限时禁止顺 funding 方向开仓
-            funding_pct = ft.get("funding_pct", float("nan"))
-            funding_val = ft.get("funding_rate", float("nan"))
-            if (bool(getattr(c, "use_funding_gate", True))
-                    and not np.isnan(funding_pct) and not np.isnan(funding_val)):
-                hi  = float(getattr(c, "funding_gate_long_pct_max",  0.85))
-                lo  = float(getattr(c, "funding_gate_short_pct_min", 0.15))
-                # funding 极高（多头付空头）→ 禁止追多
-                # funding 极低/负（空头付多头）→ 禁止追空
-                # 通过把 "blocked_funding_dir" 写入 ft 传递给 is_direction_blocked
-                if funding_pct >= hi:
-                    ft["_blocked_funding_long"]  = True
-                if funding_pct <= lo:
-                    ft["_blocked_funding_short"] = True
-
-            # 2) OI 急速萎缩（踩踏信号）→ 禁止全方向开新仓
-            oi_change = ft.get("oi_change_pct", float("nan"))
-            if (bool(getattr(c, "use_oi_gate", True)) and not np.isnan(oi_change)):
-                oi_crash_thresh = float(getattr(c, "oi_crash_pct_thresh", -0.10))
-                if oi_change <= oi_crash_thresh:
-                    return True
-
-            # 3) Basis 极端（期现溢价/折价过大）→ 禁止顺溢价方向开仓
-            basis_rate = ft.get("basis_rate", float("nan"))
-            if (bool(getattr(c, "use_basis_gate", True)) and not np.isnan(basis_rate)):
-                b_hi = float(getattr(c, "basis_gate_hi",  0.003))  # 溢价 >0.3%
-                b_lo = float(getattr(c, "basis_gate_lo", -0.003))  # 折价 <-0.3%
-                if basis_rate >= b_hi:
-                    ft["_blocked_basis_long"]  = True
-                if basis_rate <= b_lo:
-                    ft["_blocked_basis_short"] = True
 
         return False
 
@@ -1434,9 +1342,7 @@ class PositionSizer:
     自适应缩放因子（乘在原始 notional 上）：
       regime_scale   : ranging → sizer_ranging_scale（默认 0.5）
                        trend   → sizer_trend_scale（默认 1.0）
-      funding_scale  : |funding_rate| 极端分位 → sizer_funding_scale（默认 0.7）
-
-    输出：info["sizing"] = {quantity, leverage, notional, regime_scale, funding_scale, ...}
+    输出：info["sizing"] = {quantity, leverage, notional, regime_scale, ...}
     """
 
     def __init__(self, cfg: Any) -> None:
@@ -1483,15 +1389,13 @@ class PositionSizer:
             else:
                 raw = _SizingAlgorithms.fixed(c.quantity, c.leverage, price)
 
-        # ── Regime / Funding 自适应缩放 ──────────────────────────────────
+        # ── Regime 自适应缩放 ─────────────────────────────────────────────
         ft     = info.get("features", {})
         regime = str(info.get("regime", ft.get("regime", "ranging")))
         signal_dir = int(info.get("signal", 0))
 
-        regime_scale  = 1.0
-        funding_scale = 1.0
+        regime_scale = 1.0
 
-        # regime 缩放
         if regime == "ranging":
             regime_scale = float(getattr(c, "sizer_ranging_scale", 0.5))
         elif regime in ("trend_up", "trend_down"):
@@ -1502,20 +1406,10 @@ class PositionSizer:
             regime_scale = float(getattr(c, "sizer_trend_scale",
                                          1.2 if trend_matches_signal else 0.8))
 
-        # funding 缩放（极端分位时减仓）
-        funding_pct = ft.get("funding_pct", float("nan"))
-        if not np.isnan(funding_pct):
-            hi = float(getattr(c, "funding_gate_long_pct_max",  0.85))
-            lo = float(getattr(c, "funding_gate_short_pct_min", 0.15))
-            if funding_pct >= hi or funding_pct <= lo:
-                funding_scale = float(getattr(c, "sizer_funding_scale", 0.7))
-
-        combined_scale = max(0.1, regime_scale * funding_scale)
-        raw["quantity"] = round(float(raw.get("quantity", 0.0)) * combined_scale,
+        raw["quantity"] = round(float(raw.get("quantity", 0.0)) * max(0.1, regime_scale),
                                 int(c.quantity_precision))
-        raw["notional"] = float(raw["quantity"]) * price
-        raw["regime_scale"]  = regime_scale
-        raw["funding_scale"] = funding_scale
+        raw["notional"]     = float(raw["quantity"]) * price
+        raw["regime_scale"] = regime_scale
 
         info["sizing"] = self._apply_constraints(raw, price, equity)
         return df, info
@@ -2040,35 +1934,11 @@ class AdaptiveTrendFusionStrategy(Strategy):
         description="Structural Reversal（EMA±ATR buffer）触发前的最小 bar 数，"
                     "防止入场后立即被小幅反弹止损。None/0 = 无约束（原行为）。")
 
-    # ── Sizer regime / funding 缩放（Issue#8）──────────────────────────
+    # ── Sizer regime 缩放 ───────────────────────────────────────────────
     sizer_ranging_scale:  float = Field(default=0.5,
         description="ranging regime 时仓位缩放因子（0.5 = 半仓）")
     sizer_trend_scale:    float = Field(default=1.0,
         description="trend regime 顺势时仓位缩放因子（可>1 放大，但受 max_notional 约束）")
-    sizer_funding_scale:  float = Field(default=0.7,
-        description="funding 极端分位时仓位缩放因子")
-
-    # ── 永续合约风险因子（Issue#9）──────────────────────────────────────
-    oi_lookback:              int   = Field(default=20,
-        description="OI 变化率计算的回溯 bar 数")
-    funding_lookback:         int   = Field(default=500,
-        description="funding 分位数计算的历史 bar 数")
-    use_funding_gate:         bool  = Field(default=True,
-        description="funding 极端分位时禁止顺方向开仓")
-    funding_gate_long_pct_max:  float = Field(default=0.85,
-        description="funding 历史分位 > 此值时禁止追多（多头付费过高）")
-    funding_gate_short_pct_min: float = Field(default=0.15,
-        description="funding 历史分位 < 此值时禁止追空（空头付费过高）")
-    use_oi_gate:              bool  = Field(default=True,
-        description="OI 急速萎缩（踩踏）时禁止所有新开仓")
-    oi_crash_pct_thresh:      float = Field(default=-0.10,
-        description="OI 变化率低于此值时触发 OI 踩踏门控（默认 -10%）")
-    use_basis_gate:           bool  = Field(default=True,
-        description="basis 极端溢价/折价时禁止顺溢价方向开仓")
-    basis_gate_hi:            float = Field(default=0.003,
-        description="basis_rate > 此值时禁止追多（现货溢价过高）")
-    basis_gate_lo:            float = Field(default=-0.003,
-        description="basis_rate < 此值时禁止追空（现货折价过深）")
 
     # ── 兼容性保留字段 ──────────────────────────────────────────────────
     use_di_filter:          bool  = Field(default=False)
@@ -2200,13 +2070,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 "macro_dir":          info.get("macro_dir", 0),
                 "alpha_score":        float(_alpha_info.get("score", 0.0)),
                 "alpha_type":         str(_alpha_info.get("signal_type", "none")),
-                "funding_rate":  _ft.get("funding_rate"),
-                "open_interest": _ft.get("open_interest"),
-                "basis_rate":    _ft.get("basis_rate"),
-                "oi_change_pct": _ft.get("oi_change_pct"),
-                "funding_pct":   _ft.get("funding_pct"),
-                "regime_scale":  None,
-                "funding_scale": None,
+                "funding_rate": _ft.get("funding_rate"),
+                "regime_scale": None,
             })
             return self._empty_result(info, factors_json=_blocked_fj)
 
@@ -2265,15 +2130,8 @@ class AdaptiveTrendFusionStrategy(Strategy):
             "macro_dir":          info.get("macro_dir", 0),
             "alpha_score":        float(alpha_info.get("score", 0.0)),
             "alpha_type":         str(alpha_info.get("signal_type", "none")),
-            # ── 永续特有因子 ──────────────────────────────────────
-            "funding_rate":  ft.get("funding_rate"),
-            "open_interest": ft.get("open_interest"),
-            "basis_rate":    ft.get("basis_rate"),
-            "oi_change_pct": ft.get("oi_change_pct"),
-            "funding_pct":   ft.get("funding_pct"),
-            # ── 仓位缩放信息 ──────────────────────────────────────
-            "regime_scale":  sizing.get("regime_scale"),
-            "funding_scale": sizing.get("funding_scale"),
+            "funding_rate": ft.get("funding_rate"),
+            "regime_scale": sizing.get("regime_scale"),
         })
 
         meta              = result.get("meta", {})
