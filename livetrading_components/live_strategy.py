@@ -73,7 +73,7 @@ AVAILABLE_FACTOR_NAMES = [
     'corr', 'ema', 'er', 'funding_percentile', 'funding_volatility', 'hurst', 'imax', 'imin',
     'imxd', 'kc', 'kdj', 'klen', 'klow', 'kmid', 'ksft', 'kup', 'logvol', 'ma', 'macd', 'max',
     'mfi', 'min', 'obv', 'price_acceleration', 'qtld', 'qtlu', 'rank', 'roc', 'rsi', 'rsv',
-    'sma', 'std', 'stoch_rsi', 'sum', 'ttm_squeeze', 'vma', 'vstd', 'vsum', 'vwap', 'wvma', 'zscore_price',
+    'sma', 'std', 'stoch_rsi', 'sum', 'supertrend', 'ttm_squeeze', 'vma', 'vstd', 'vsum', 'vwap', 'wvma', 'zscore_price',
 ]
 # ---------------------------------------------------------------------------
 # 可用策略列表（与 src/strategy/futures/ 中的 name 字段一致）
