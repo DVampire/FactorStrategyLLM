@@ -7,3 +7,6 @@
 [submodule "data/SFT"]
 	path = data/SFT
 	url = https://huggingface.co/datasets/FactorStrategyLLM/SFT
+[submodule "libs/langflow"]
+	path = libs/langflow
+	url = git@github.com:DVampire/langflow.git

@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 from pydantic import Field
-from typing import List
+from typing import List, Optional
 
 from src.operator import divide
 from src.factor.types import Factor
@@ -21,17 +21,21 @@ class IMIN(Factor):
         self.windows = windows
         self.names = [f"imin_{window}" for window in windows]
 
-    async def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, df: pd.DataFrame, windows: Optional[List[int]] = None) -> pd.DataFrame:
         """
         Calculate the IMIN factor.
         
         Args:
             df (pd.DataFrame): The input DataFrame containing the price data
+            windows (Optional[List[int]]): Dynamic windows override. If None, uses self.windows.
             
         Returns:
             pd.DataFrame: The DataFrame containing the IMIN indicators
         """
-        for window in self.windows:
+        _windows = windows if windows is not None else self.windows
+        _names = [f"imin_{window}" for window in _windows]
+
+        for window in _windows:
             df[f"imin_{window}"] = divide(df["low"].rolling(window=window).apply(np.argmin, raw=True), float(window))
             
-        return df[self.names]
+        return df[_names]

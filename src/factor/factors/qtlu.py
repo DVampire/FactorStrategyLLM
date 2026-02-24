@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 from pydantic import Field
-from typing import List
+from typing import List, Optional
 
 from src.operator import divide
 from src.factor.types import Factor
@@ -21,18 +21,22 @@ class QTLU(Factor):
         self.windows = windows
         self.names = [f"qtlu_{window}" for window in windows]
 
-    async def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, df: pd.DataFrame, windows: Optional[List[int]] = None) -> pd.DataFrame:
         """
         Calculate the QTLU factor.
         
         Args:
             df (pd.DataFrame): The input DataFrame containing the price data
+            windows (Optional[List[int]]): Dynamic windows override. If None, uses self.windows.
             
         Returns:
             pd.DataFrame: The DataFrame containing the QTLU indicators
         """
-        for window in self.windows:
+        _windows = windows if windows is not None else self.windows
+        _names = [f"qtlu_{window}" for window in _windows]
+
+        for window in _windows:
             quantile_val = df["close"].rolling(window=window).quantile(0.8)
             df[f"qtlu_{window}"] = divide(df["close"] - quantile_val, df["close"] + EPS)
             
-        return df[self.names]
+        return df[_names]

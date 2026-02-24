@@ -46,7 +46,6 @@ class ARR(Metric):
                                                        level = self.level)
 
         arr = (np.prod(1 + ret) ** (num_periods / len(ret))) - 1
-        arr = arr * 100  # Convert to percentage
 
         return float(arr)
 

@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 from pydantic import Field
-from typing import List
+from typing import List, Optional
 
 from src.operator import ts_mean, delta, abs as abs_op, divide, multiply, add
 from src.factor.types import Factor
@@ -19,18 +19,21 @@ class MFI(Factor):
         self.periods = periods
         self.names = [f"mfi_{period}" for period in periods]
 
-    async def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, df: pd.DataFrame, periods: Optional[List[int]] = None) -> pd.DataFrame:
         """
         Calculate the Money Flow Index (MFI) indicator.
         
         Args:
             df (pd.DataFrame): The input DataFrame containing the price and volume data
+            periods (Optional[List[int]]): Dynamic periods override. If None, uses self.periods.
         
         Returns:
             pd.DataFrame: The DataFrame containing the MFI indicator
         """
+        _periods = periods if periods is not None else self.periods
+        _names = [f"mfi_{period}" for period in _periods]
         
-        for period in self.periods:
+        for period in _periods:
             # Calculate typical price
             typical_price = divide(add(add(df["high"], df["low"]), df["close"]), 3)
             
@@ -57,4 +60,4 @@ class MFI(Factor):
             
             df[f"mfi_{period}"] = mfi
         
-        return df[self.names]
+        return df[_names]

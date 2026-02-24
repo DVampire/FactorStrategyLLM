@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 from pydantic import Field
-from typing import List
+from typing import List, Optional
 
 from src.operator import ts_mean, ts_stddev, add, multiply
 from src.factor.types import Factor
@@ -22,18 +22,23 @@ class BB(Factor):
         for period in periods:
             self.names.extend([f"bb_upper_{period}", f"bb_middle_{period}", f"bb_lower_{period}"])
 
-    async def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, df: pd.DataFrame, periods: Optional[List[int]] = None) -> pd.DataFrame:
         """
         Calculate the Bollinger Bands (BB) indicator.
         
         Args:
             df (pd.DataFrame): The input DataFrame containing the price data
+            periods (Optional[List[int]]): Dynamic periods override. If None, uses self.periods.
         
         Returns:
             pd.DataFrame: The DataFrame containing the BB indicator (upper, middle, lower bands)
         """
+        _periods = periods if periods is not None else self.periods
+        _names = []
+        for period in _periods:
+            _names.extend([f"bb_upper_{period}", f"bb_middle_{period}", f"bb_lower_{period}"])
         
-        for period in self.periods:
+        for period in _periods:
             middle = ts_mean(df["close"], period)
             std = ts_stddev(df["close"], period)
             
@@ -41,4 +46,4 @@ class BB(Factor):
             df[f"bb_upper_{period}"] = add(middle, multiply(std, self.nbdev))
             df[f"bb_lower_{period}"] = add(middle, multiply(std, -self.nbdev))
         
-        return df[self.names]
+        return df[_names]

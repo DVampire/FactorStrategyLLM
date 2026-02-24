@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 from pydantic import Field
-from typing import List
+from typing import List, Optional
 
 from src.operator import ts_min, ts_max, divide, multiply, add, ts_mean
 from src.factor.types import Factor
@@ -23,18 +23,23 @@ class KDJ(Factor):
         for period in periods:
             self.names.extend([f"stoch_k_{period}", f"stoch_d_{period}"])
 
-    async def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, df: pd.DataFrame, periods: Optional[List[int]] = None) -> pd.DataFrame:
         """
         Calculate the KDJ (Stochastic Oscillator) indicator.
         
         Args:
             df (pd.DataFrame): The input DataFrame containing the price data
+            periods (Optional[List[int]]): Dynamic periods override. If None, uses self.periods.
         
         Returns:
             pd.DataFrame: The DataFrame containing the KDJ indicator (stoch_k, stoch_d)
         """
+        _periods = periods if periods is not None else self.periods
+        _names = []
+        for period in _periods:
+            _names.extend([f"stoch_k_{period}", f"stoch_d_{period}"])
         
-        for period in self.periods:
+        for period in _periods:
             # Calculate RSV (Raw Stochastic Value)
             lowest_low = ts_min(df["low"], period)
             highest_high = ts_max(df["high"], period)
@@ -51,4 +56,4 @@ class KDJ(Factor):
             df[f"stoch_k_{period}"] = k
             df[f"stoch_d_{period}"] = d
         
-        return df[self.names]
+        return df[_names]

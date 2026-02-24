@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 from pydantic import Field
-from typing import List
+from typing import List, Optional
 
 from src.operator import divide, ts_sum, ts_delay
 from src.factor.types import Factor
@@ -30,26 +30,32 @@ class VSUM(Factor):
             names.extend([f"vsump_{window}", f"vsumn_{window}", f"vsumd_{window}"])
         self.names = names
 
-    async def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, df: pd.DataFrame, windows: Optional[List[int]] = None) -> pd.DataFrame:
         """
         Calculate the VSUM factors.
         
         Args:
             df (pd.DataFrame): The input DataFrame containing the price data
+            windows (Optional[List[int]]): Dynamic windows override. If None, uses self.windows.
             
         Returns:
             pd.DataFrame: The DataFrame containing the VSUM indicators
         """
+        _windows = windows if windows is not None else self.windows
+        _names = []
+        for window in _windows:
+            _names.extend([f"vsump_{window}", f"vsumn_{window}", f"vsumd_{window}"])
+
         vchg1 = df["volume"] - ts_delay(df["volume"], 1)
         abs_vchg1 = vchg1.abs()
         pos_vchg1 = np.where(vchg1 < 0, 0, vchg1)
         pos_vchg1 = pd.Series(pos_vchg1, index=df.index)
         
-        for window in self.windows:
+        for window in _windows:
             vsump = divide(ts_sum(pos_vchg1, window), ts_sum(abs_vchg1, window) + EPS)
             
             df[f"vsump_{window}"] = vsump
             df[f"vsumn_{window}"] = 1.0 - vsump
             df[f"vsumd_{window}"] = 2.0 * vsump - 1.0
             
-        return df[self.names]
+        return df[_names]

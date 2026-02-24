@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 from pydantic import Field
-from typing import List
+from typing import List, Optional
 
 from src.operator import ts_corr, divide, ts_delay, log
 from src.factor.types import Factor
@@ -21,20 +21,24 @@ class CORD(Factor):
         self.windows = windows
         self.names = [f"cord_{window}" for window in windows]
 
-    async def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, df: pd.DataFrame, windows: Optional[List[int]] = None) -> pd.DataFrame:
         """
         Calculate the CORD factor.
         
         Args:
             df (pd.DataFrame): The input DataFrame containing the price data
+            windows (Optional[List[int]]): Dynamic windows override. If None, uses self.windows.
             
         Returns:
             pd.DataFrame: The DataFrame containing the CORD indicators
         """
+        _windows = windows if windows is not None else self.windows
+        _names = [f"cord_{window}" for window in _windows]
+
         close_chg = divide(df["close"], ts_delay(df["close"], 1) + EPS)
         vol_chg = log(divide(df["volume"], ts_delay(df["volume"], 1) + EPS) + 1)
         
-        for window in self.windows:
+        for window in _windows:
             df[f"cord_{window}"] = ts_corr(close_chg, vol_chg, window)
             
-        return df[self.names]
+        return df[_names]
