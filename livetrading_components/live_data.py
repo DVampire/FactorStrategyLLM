@@ -53,20 +53,44 @@ def _auto_session_id(component: Component) -> str:
     """尝试从 Langflow 上下文自动获取 session_id。
 
     优先级:
-      1. component._session_id  (Flow 会话 ID — 最稳定的 session 标识)
-      2. component.user_id      (Langflow 认证系统的用户 UUID)
-      3. "default_session"      (兜底)
+      1. component.graph.flow_id  (Flow 图的唯一 ID — 每个 flow 不同，最可靠)
+      2. component._session_id    (Flow 运行会话 ID)
+      3. component.user_id + flow_id 组合 (同用户不同 flow 也能区分)
+      4. component.user_id        (Langflow 认证系统的用户 UUID)
+      5. "default_session"        (兜底)
+
+    注意: 使用 flow_id 确保同一个 Langflow 用户运行的不同 flow（配置了不同
+    Binance API Key）会生成不同的 session_id，避免多账号之间互相覆盖。
     """
-    # Flow session ID (每次 flow 运行的唯一标识)
+    # 1. Flow 图 ID (每个 flow 独一无二，是最可靠的区分方式)
     try:
-        sid = getattr(component, "_session_id", None)
-        if sid and str(sid).strip():
-            # session_id 通常很长，取前 12 位 hash 做简短标识
-            return "ses_" + hashlib.md5(str(sid).encode()).hexdigest()[:12]
+        graph = getattr(component, "graph", None)
+        flow_id = getattr(graph, "flow_id", None) if graph is not None else None
+        if flow_id and str(flow_id).strip():
+            # 可选：与 user_id 组合，让同一 flow 不同用户也能区分
+            uid = getattr(component, "user_id", None)
+            if uid and str(uid).strip():
+                combined = f"{uid}:{flow_id}"
+            else:
+                combined = str(flow_id)
+            return "ses_" + hashlib.md5(combined.encode()).hexdigest()[:12]
     except Exception:
         pass
 
-    # Langflow 认证用户 ID
+    # 2. Flow 运行 session ID (每次从 playground 聊天触发时不同)
+    try:
+        sid = getattr(component, "_session_id", None)
+        if sid and str(sid).strip():
+            uid = getattr(component, "user_id", None)
+            if uid and str(uid).strip():
+                combined = f"{uid}:{sid}"
+            else:
+                combined = str(sid)
+            return "ses_" + hashlib.md5(combined.encode()).hexdigest()[:12]
+    except Exception:
+        pass
+
+    # 3. 仅 user_id (同用户不同 flow 会碰撞，但至少不同用户互不干扰)
     try:
         uid = getattr(component, "user_id", None)
         if uid and str(uid).strip():
@@ -97,10 +121,16 @@ class LiveDataComponent(Component):
     inputs = [
         StrInput(
             name="custom_session_id",
-            display_name="Session ID",
-            info="会话标识（留空则自动从 Langflow session 获取）",
+            display_name="Session ID（多账号必填）",
+            info=(
+                "会话标识，用于隔离不同账号的交易数据。"
+                "⚠️ 如果你在同一个 Langflow 用户下运行多个 flow（对应不同 Binance 账号），"
+                "必须为每个 flow 填写不同的唯一 ID（如 account_a / account_b），"
+                "否则多个 flow 会共用同一个 session，导致账号互相覆盖！"
+                "留空则由系统自动生成（仅单账号场景下安全）。"
+            ),
             value="",
-            advanced=True,
+            advanced=False,
         ),
         DropdownInput(
             name="mode",
@@ -240,7 +270,8 @@ class LiveDataComponent(Component):
     def _resolve_binance_keys(self) -> tuple:
         """解析 Binance API Key / Secret：组件输入优先，其次环境变量。
 
-        同时将最终值写入 os.environ，确保进程内所有代码使用一致的 key。
+        注意：不再将 key 写回 os.environ，避免多个 flow 同时运行时互相覆盖
+        彼此的 Binance API Key（进程级环境变量是所有 flow 共享的）。
         """
         api_key = getattr(self, "binance_api_key", "") or ""
         api_secret = getattr(self, "binance_api_secret", "") or ""
@@ -248,13 +279,7 @@ class LiveDataComponent(Component):
             api_key = os.environ.get("BINANCE_API_KEY", "")
         if not api_secret.strip():
             api_secret = os.environ.get("BINANCE_API_SECRET", "")
-        api_key = api_key.strip()
-        api_secret = api_secret.strip()
-        if api_key:
-            os.environ["BINANCE_API_KEY"] = api_key
-        if api_secret:
-            os.environ["BINANCE_API_SECRET"] = api_secret
-        return api_key, api_secret
+        return api_key.strip(), api_secret.strip()
 
     def _register_session(self, base_url: str, session_id: str):
         """向 API 注册当前 session（若已注册则先移除旧 session 再重新注册）。"""
