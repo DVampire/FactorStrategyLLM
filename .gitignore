@@ -33,16 +33,6 @@ MANIFEST
 *.spec
 
 # useless context
-.cluade
-.codex
-.vscode
-.ccx/
-
-# 三文件协议 (Planning-with-files)
-task_plan.md
-notes.md
-deliverable.md
-claude-log-*.md
 
 # DS_Store
 .DS_Store
@@ -224,4 +214,5 @@ __marimo__/
 
 workdir/
 
-.claude/
+datasets/
+results/
