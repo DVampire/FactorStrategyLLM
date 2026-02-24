@@ -456,6 +456,14 @@ class ChatOpenRouter(BaseModel):
                     }
                 )
 
+                # Empty response should be treated as failure
+                if not content:
+                    return LLMResponse(
+                        success=False,
+                        message="Empty response content from model",
+                        extra=extra
+                    )
+
                 return LLMResponse(
                     success=True,
                     message=content,

@@ -40,7 +40,7 @@ class ModelManager:
         self.model_clients: Dict[str, Union[ChatOpenAI, ResponseOpenAI, TranscribeOpenAI, EmbeddingOpenAI, ChatOpenRouter, ChatAnthropic]] = {}
         
         # Default parameters
-        self.max_tokens: int = 16384
+        self.max_tokens: int = 32384
         self.default_temperature: float = 0.7
         self.default_reasoning: Dict[str, Any] = {
             "reasoning_effort": "high"
@@ -457,9 +457,27 @@ class ModelManager:
                 "temperature": self.default_temperature,
                 "max_completion_tokens": self.max_tokens,
                 "fallback_model": "openrouter/gemini-3-flash-preview",
-            }
+            },
+            # DeepSeek models
+            {
+                "model_name": "openrouter/deepseek-v3.2",
+                "model_id": "deepseek/deepseek-v3.2",
+                "model_type": "chat/completions",
+                "temperature": self.default_temperature,
+                "max_completion_tokens": self.max_tokens,
+                "fallback_model": "openrouter/gpt-5.2",
+            },
+            # xAI Grok models
+            {
+                "model_name": "openrouter/grok-4.1-fast",
+                "model_id": "x-ai/grok-4.1-fast",
+                "model_type": "chat/completions",
+                "temperature": self.default_temperature,
+                "max_completion_tokens": self.max_tokens,
+                "fallback_model": "openrouter/gpt-5.2",
+            },
         ]
-        
+
         # Register OpenRouter models
         for model in chat_models:
             config = ModelConfig(

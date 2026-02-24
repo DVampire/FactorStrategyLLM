@@ -1,7 +1,12 @@
 {
     "symbols": [
         "BTCUSDT",
-        "ETHUSDT"
+        "ETHUSDT",
+        "AAPL",
+        "MSFT",
+        "GOOGL",
+        "NVDA",
+        "TSLA"
     ],
     "symbols_info": {
         "BTCUSDT": {
@@ -125,6 +130,76 @@
             "website": null,
             "ipoDate": null,
             "image": null
+        },
+        "AAPL": {
+            "symbol": "AAPL",
+            "price": null,
+            "baseAsset": "AAPL",
+            "quoteAsset": "USD",
+            "exchange": "NASDAQ",
+            "exchangeShortName": "NASDAQ",
+            "currency": "USD",
+            "companyName": "Apple Inc.",
+            "sector": "Technology",
+            "industry": "Consumer Electronics",
+            "country": "US",
+            "status": "TRADING"
+        },
+        "MSFT": {
+            "symbol": "MSFT",
+            "price": null,
+            "baseAsset": "MSFT",
+            "quoteAsset": "USD",
+            "exchange": "NASDAQ",
+            "exchangeShortName": "NASDAQ",
+            "currency": "USD",
+            "companyName": "Microsoft Corporation",
+            "sector": "Technology",
+            "industry": "Software",
+            "country": "US",
+            "status": "TRADING"
+        },
+        "GOOGL": {
+            "symbol": "GOOGL",
+            "price": null,
+            "baseAsset": "GOOGL",
+            "quoteAsset": "USD",
+            "exchange": "NASDAQ",
+            "exchangeShortName": "NASDAQ",
+            "currency": "USD",
+            "companyName": "Alphabet Inc.",
+            "sector": "Technology",
+            "industry": "Internet Services",
+            "country": "US",
+            "status": "TRADING"
+        },
+        "NVDA": {
+            "symbol": "NVDA",
+            "price": null,
+            "baseAsset": "NVDA",
+            "quoteAsset": "USD",
+            "exchange": "NASDAQ",
+            "exchangeShortName": "NASDAQ",
+            "currency": "USD",
+            "companyName": "NVIDIA Corporation",
+            "sector": "Technology",
+            "industry": "Semiconductors",
+            "country": "US",
+            "status": "TRADING"
+        },
+        "TSLA": {
+            "symbol": "TSLA",
+            "price": null,
+            "baseAsset": "TSLA",
+            "quoteAsset": "USD",
+            "exchange": "NASDAQ",
+            "exchangeShortName": "NASDAQ",
+            "currency": "USD",
+            "companyName": "Tesla, Inc.",
+            "sector": "Consumer Cyclical",
+            "industry": "Auto Manufacturers",
+            "country": "US",
+            "status": "TRADING"
         }
     },
     "tags": [
@@ -145,6 +220,26 @@
                 "ETHUSDT": {
                     "start_date": "2025-01-01 00:00:00",
                     "end_date": "2025-12-30 00:00:00"
+                },
+                "AAPL": {
+                    "start_date": "2020-01-02 00:00:00",
+                    "end_date": "2025-12-31 00:00:00"
+                },
+                "MSFT": {
+                    "start_date": "2020-01-02 00:00:00",
+                    "end_date": "2025-12-31 00:00:00"
+                },
+                "GOOGL": {
+                    "start_date": "2020-01-02 00:00:00",
+                    "end_date": "2025-12-31 00:00:00"
+                },
+                "NVDA": {
+                    "start_date": "2020-01-02 00:00:00",
+                    "end_date": "2025-12-31 00:00:00"
+                },
+                "TSLA": {
+                    "start_date": "2020-01-02 00:00:00",
+                    "end_date": "2025-12-31 00:00:00"
                 }
             },
             "names": [
@@ -168,6 +263,26 @@
                 "ETHUSDT": {
                     "start_date": "2025-01-01 00:00:00",
                     "end_date": "2025-12-30 00:00:00"
+                },
+                "AAPL": {
+                    "start_date": "2020-01-02 00:00:00",
+                    "end_date": "2025-12-31 00:00:00"
+                },
+                "MSFT": {
+                    "start_date": "2020-01-02 00:00:00",
+                    "end_date": "2025-12-31 00:00:00"
+                },
+                "GOOGL": {
+                    "start_date": "2020-01-02 00:00:00",
+                    "end_date": "2025-12-31 00:00:00"
+                },
+                "NVDA": {
+                    "start_date": "2020-01-02 00:00:00",
+                    "end_date": "2025-12-31 00:00:00"
+                },
+                "TSLA": {
+                    "start_date": "2020-01-02 00:00:00",
+                    "end_date": "2025-12-31 00:00:00"
                 }
             },
             "names": [

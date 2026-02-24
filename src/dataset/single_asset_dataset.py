@@ -13,7 +13,6 @@ pd.set_option('display.max_columns', 100000)
 pd.set_option('display.max_rows', 100000)
 
 from typing import Dict, List, Any, Union
-from datasets import load_dataset
 from pandas import DataFrame
 from copy import deepcopy
 from pydantic import BaseModel, ConfigDict
@@ -175,10 +174,19 @@ class SingleAssetDataset(BaseModel):
         
         # Load from file
         file_path = os.path.join(self.data_path, config["tag"], f"{symbol}.jsonl")
-        df = load_dataset("json", data_files=file_path)['train'].to_pandas()
+        df = pd.read_json(file_path, lines=True)
         
-        # Process timestamp
-        df["timestamp"] = pd.to_datetime(df["timestamp"], format='%Y-%m-%d %H:%M:%S', errors='coerce')
+        # Process timestamp - handle both string format and millisecond timestamps
+        ts_col = df["timestamp"]
+        if ts_col.dtype == 'object':
+            # String format: '2020-01-01 00:00:00'
+            df["timestamp"] = pd.to_datetime(ts_col, format='%Y-%m-%d %H:%M:%S', errors='coerce')
+        elif pd.api.types.is_numeric_dtype(ts_col):
+            # Numeric format: milliseconds since epoch (e.g., 1577836800000)
+            df["timestamp"] = pd.to_datetime(ts_col, unit='ms', errors='coerce')
+        else:
+            # Try automatic parsing
+            df["timestamp"] = pd.to_datetime(ts_col, errors='coerce')
         df = df.drop_duplicates(subset=["timestamp"], keep="first")
         df = df.sort_values(by="timestamp")
         df.set_index("timestamp", inplace=True)

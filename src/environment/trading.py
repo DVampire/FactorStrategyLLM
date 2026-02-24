@@ -1,6 +1,4 @@
 import warnings
-from copy import deepcopy
-
 from pandas import DataFrame
 
 warnings.filterwarnings('ignore')
@@ -128,8 +126,9 @@ class TradingEnvironment(gym.Env):
         Returns:
             Filtered DataFrame containing only rows within the time range
         """
-        df_copy = deepcopy(df)
-        return df_copy[(df_copy.index >= start_timestamp) & (df_copy.index <= end_timestamp)]
+        # 使用 loc 切片代替 deepcopy，避免每次调用都深拷贝整个 DataFrame
+        mask = (df.index >= start_timestamp) & (df.index <= end_timestamp)
+        return df.loc[mask].copy()
 
     def _init_timestamp_index(self):
         return self.timestamp_min_index
