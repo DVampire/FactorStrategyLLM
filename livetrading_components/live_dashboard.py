@@ -163,8 +163,14 @@ class LiveDashboardComponent(Component):
         return ""
 
     @classmethod
-    def _create_dashboard_app(cls, api_internal_url: str, session_id: str = ""):
-        """创建 Dashboard FastAPI 应用，内置反向代理到内部 API。"""
+    def _create_dashboard_app(cls, api_internal_url: str):
+        """创建 Dashboard FastAPI 应用，内置反向代理到内部 API。
+
+        Session 路由方案：
+          - GET /dashboard?session_id=ses_xxx → 返回 HTML（SESSION_ID 从 URL param 动态读取）
+          - /api/* 反向代理：从请求的 X-Session-Id header 或 ?session_id= query param 注入
+            session header，确保不同账号的请求打到正确的后端 session。
+        """
         import httpx
         from fastapi import FastAPI, Request
         from fastapi.middleware.cors import CORSMiddleware
@@ -180,44 +186,60 @@ class LiveDashboardComponent(Component):
             allow_headers=["*"],
         )
 
-        # 动态读取 HTML: 每次请求从文件重新加载，开发时无需重启即可看到更改
-        _dashboard_py_path = str(Path(__file__).resolve())
-        _sid = session_id
+        # 缓存 dashboard.py 路径（用于开发热重载）
+        _dashboard_src_path = str(
+            Path(__file__).resolve().parent.parent / "src" / "api" / "binance" / "dashboard.py"
+        )
         backend_base = api_internal_url.rstrip("/")
 
         def _load_html() -> str:
-            """从磁盘重新读取 DASHBOARD_HTML 并替换占位符。"""
+            """从磁盘重新读取 DASHBOARD_HTML（开发时热重载）。
+            __SESSION_ID__ 替换为空字符串——JS 从 URL query param 动态读取，
+            __API_BASE__ 替换为空字符串——使用相对路径走反向代理。
+            """
             import re as _re
+            raw = DASHBOARD_HTML
             try:
-                with open(_dashboard_py_path, "r", encoding="utf-8") as fh:
+                with open(_dashboard_src_path, "r", encoding="utf-8") as fh:
                     src = fh.read()
-                # 提取 DASHBOARD_HTML = r"""..."""  之间的内容
                 m = _re.search(r'DASHBOARD_HTML\s*=\s*r"""(.*?)"""', src, _re.DOTALL)
                 if m:
                     raw = m.group(1)
-                else:
-                    raw = DASHBOARD_HTML
             except Exception:
-                raw = DASHBOARD_HTML
+                pass
             h = raw.replace("__API_BASE__", "")
-            h = h.replace("__SESSION_ID__", _sid)
+            # SESSION_ID 留空 — JS 侧从 URL search param 读取
+            h = h.replace("__SESSION_ID__", "")
             return h
 
         @app.get("/", response_class=HTMLResponse)
         @app.get("/dashboard", response_class=HTMLResponse)
         async def serve_dashboard():
+            """返回 Dashboard HTML。session_id 由 JS 从 URL ?session_id= 读取。"""
             return HTMLResponse(content=_load_html())
 
         # 反向代理: /api/* → localhost:8000/api/*
+        # session_id 注入优先级：
+        #   1. 请求已携带 X-Session-Id header（JS 发送）
+        #   2. URL query param ?session_id=xxx（API 请求时带上的 fallback）
         @app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
         async def reverse_proxy(request: Request, path: str):
             target_url = f"{backend_base}/api/{path}"
-            if request.url.query:
-                target_url += f"?{request.url.query}"
+            # 构建 query string，去掉 session_id（不传给后端，后端用 header）
+            params = dict(request.query_params)
+            sid_from_param = params.pop("session_id", "")
+            if params:
+                from urllib.parse import urlencode
+                target_url += f"?{urlencode(params)}"
+
             fwd_headers = {
                 k: v for k, v in request.headers.items()
                 if k.lower() not in ("host", "content-length")
             }
+            # 如果 JS 未发送 X-Session-Id，从 query param 补充
+            if "x-session-id" not in {k.lower() for k in fwd_headers} and sid_from_param:
+                fwd_headers["X-Session-Id"] = sid_from_param
+
             body = await request.body()
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.request(
@@ -244,57 +266,66 @@ class LiveDashboardComponent(Component):
         return app
 
     @classmethod
-    def _run_server(cls, api_url: str, session_id: str = "", port: int = 8001) -> int:
-        """在后台线程启动 Dashboard 服务。同一 api_url + session_id 只启动一次。"""
+    def _run_server(cls, api_url: str, port: int = 8001) -> int:
+        """在后台线程启动 Dashboard 服务。同一 api_url 只启动一个服务实例。
+
+        多个 session 共享同一个 Dashboard server，通过 URL ?session_id= 路由区分。
+        """
         import threading
         import time
 
-        key = api_url.strip().rstrip("/") + "|" + session_id
+        key = api_url.strip().rstrip("/")
         if key in cls._servers:
-            _, p = cls._servers[key]
-            return p
+            info = cls._servers[key]
+            if info["thread"].is_alive():
+                return info["port"]
+            # thread died, restart
+            del cls._servers[key]
 
         import uvicorn
-        app = cls._create_dashboard_app(api_url.strip().rstrip("/"), session_id=session_id)
+        app = cls._create_dashboard_app(api_url.strip().rstrip("/"))
 
         def _run():
             uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
 
-        t = threading.Thread(target=_run, daemon=True)
+        t = threading.Thread(target=_run, daemon=True, name=f"dashboard-{port}")
         t.start()
-        cls._servers[key] = (t, port)
+        cls._servers[key] = {"thread": t, "port": port}
         time.sleep(0.8)
         return port
 
-    def _start_dashboard(self) -> int:
-        """启动 Dashboard 服务，返回端口号。"""
+    def _start_dashboard(self) -> tuple:
+        """启动 Dashboard 服务，返回 (port, session_id)。"""
         api_url = self._resolve_api_url()
         if not api_url:
-            return 0
+            return 0, ""
         session_id = self._resolve_session_id()
-        return self._run_server(api_url, session_id=session_id)
+        port = self._run_server(api_url)
+        return port, session_id
 
     def _get_dashboard_url(self) -> str:
-        """获取 Dashboard 的对外访问 URL。
+        """获取 Dashboard 的对外访问 URL（含 ?session_id= 参数）。
 
         优先查询 ngrok 隧道（dashboard 端口 8001），
         如果有隧道返回公网地址，否则返回 localhost。
+        URL 中携带 session_id，JS 从 search params 读取以发送正确的 X-Session-Id header。
         """
-        port = self._start_dashboard()
+        port, session_id = self._start_dashboard()
         if not port:
             return ""
 
         public_url = _query_ngrok_tunnel(port)
-        if public_url:
-            return public_url
+        base = public_url if public_url else f"http://127.0.0.1:{port}"
 
-        return f"http://127.0.0.1:{port}"
+        if session_id:
+            return f"{base}/dashboard?session_id={session_id}"
+        return f"{base}/dashboard"
 
     def get_dashboard_url(self) -> Data:
         """输出 Dashboard URL 为 Data（供 Live Web View 连接）。
 
         自动检测 ngrok 隧道：如果 dashboard 端口 (8001) 有 ngrok 隧道，
-        输出公网地址；否则输出 localhost。
+        输出公网地址；否则输出 localhost。URL 已包含 ?session_id= 参数。
         """
         url = self._get_dashboard_url()
         if not url:

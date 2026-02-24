@@ -369,9 +369,13 @@ tailwind.config = {
 </footer>
 
 <script>
-// Config (injected by dashboard server)
+// Config
+// API_BASE: 留空表示使用相对路径（走 dashboard 服务器的反向代理）
 const API_BASE = "__API_BASE__";
-const SESSION_ID = "__SESSION_ID__";
+// SESSION_ID 优先从 URL query param 读取（多账号路由），
+// 其次使用服务器注入的占位符（单账号向后兼容）。
+const _injectedSessionId = "__SESSION_ID__";
+const SESSION_ID = new URLSearchParams(window.location.search).get('session_id') || _injectedSessionId || "";
 const SESSION_HEADERS = SESSION_ID ? { "X-Session-Id": SESSION_ID } : {};
 let currentSymbol = 'BTCUSDT';
 let currentWindow = 240;
