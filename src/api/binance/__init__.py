@@ -2,6 +2,7 @@ from src.api.binance.market.manager import MarketDatabaseManager
 from src.api.binance.user.manager import UserDatabaseManager
 from src.api.binance.session import SessionManager, TradingSession
 from src.api.binance.simulated_client import BinanceFuturesSimulatedClient
+from src.api.binance.fast_simulated_client import FastSimClient
 
 try:
     from src.api.binance.online_client import BinanceFuturesOnlineClient
@@ -26,5 +27,6 @@ __all__ = [
     "TradingSession",
     "BinanceFuturesOnlineClient",
     "BinanceFuturesSimulatedClient",
+    "FastSimClient",
     "DASHBOARD_HTML",
 ]

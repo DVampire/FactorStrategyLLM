@@ -3,7 +3,7 @@ Adaptive Trend Fusion Strategy — Simplified v3
 Binance USDT-M Perpetual Futures (BTCUSDT)
 
 Core pipeline:
-  FeatureEngine → SignalEngine → ExitController → PositionSizer → OrderRouter
+  FeatureEngine → EnterController → ExitController → PositionSizer → OrderRouter
 
 Entry（三重过滤，假信号大幅减少）:
   LONG  : Supertrend_dir == +1 (1m)
@@ -13,11 +13,9 @@ Entry（三重过滤，假信号大幅减少）:
           AND  rsi_long_min ≤ RSI ≤ rsi_long_max
   SHORT : 反向
 
-Exit (in priority order):
-  1. Hard TP/SL        — ROI ≥ tp_roi_pct / ≤ -sl_roi_pct (no min-hold)
-  2. EMA Structural    — price crosses EMA_slow by exit_ema_atr_mult × ATR
-  3. ATR Trailing Stop — activates after trail_activate_atr × ATR profit,
-                         exits when price pulls back exit_trail_atr × ATR from peak
+Exit:
+  Pure TP/SL — ROI ≥ tp_roi_pct → take profit / ROI ≤ -sl_roi_pct → stop loss
+  (trend / range / chase 各用各的 TP/SL 参数)
 """
 
 from __future__ import annotations
@@ -89,6 +87,7 @@ class TradeState:
     entry_leverage: int             = 1
     entry_alpha_type: str           = "none"   # "trend" | "range" | "none"
     entry_regime:     str           = "n/a"    # "trend" | "range" | "transition" | "n/a"
+    entry_atr:      float           = 0.0
     last_position:  float           = 0.0
     hold_bars:      int             = 0
     last_side:      int             = 0
@@ -154,10 +153,10 @@ class FeatureEngine:
 
 
 # ===========================================================================
-# SignalEngine — 入场信号
+# EnterController — 入场信号
 # ===========================================================================
 
-class SignalEngine:
+class EnterController:
     """
     Supertrend(1m) + MTF EMA(5m/15m) 方向一致 + ADX 强度 + RSI 区间四重确认。
     内部维护平仓后的冷却计数器，避免同一价位反复进出。
@@ -315,12 +314,16 @@ class SignalEngine:
         s_dist = _clip01((float(dist_atr) - chase_dist_min) / max(1e-9, float(getattr(c, "chase_dist_span", 6.0))))
         chase_score = (0.45 * max(s_down, s_up) + 0.35 * s_mom + 0.20 * s_dist)
 
+        chase_rsi_long_ok = rsi <= float(getattr(c, "chase_rsi_long_max", 75.0))
+        chase_rsi_short_ok = rsi >= float(getattr(c, "chase_rsi_short_min", 25.0))
+
         if chase_enabled and chase_dist_ok and (chase_down_ok or chase_up_ok or chase_mom_ok) and chase_adx_ok:
             if (chase_down_ok or (not np.isnan(mom) and mom < 0.0 and chase_mom_ok)):
                 chase_short_gate = (
                     (not bool(c.long_only))
                     and st_dir == -1.0
                     and _mtf_relaxed_ok(-1)
+                    and chase_rsi_short_ok
                 )
                 if chase_short_gate and chase_score >= float(getattr(c, "chase_score_threshold", 0.60)):
                     info["signal_direction"] = -1
@@ -331,6 +334,7 @@ class SignalEngine:
                 chase_long_gate = (
                     st_dir == 1.0
                     and _mtf_relaxed_ok(1)
+                    and chase_rsi_long_ok
                 )
                 if chase_long_gate and chase_score >= float(getattr(c, "chase_score_threshold", 0.60)):
                     info["signal_direction"] = 1
@@ -391,6 +395,11 @@ class SignalEngine:
 
         else:
             # trend-follow：原 gate + score
+            # ADX 极强时旁路 RSI（极端趋势中 RSI 超买/超卖失去反转含义）
+            adx_bypass_rsi = adx >= float(c.adx_rsi_bypass_min)
+            rsi_long_ok = adx_bypass_rsi or (float(c.rsi_long_min) <= rsi <= float(c.rsi_long_max))
+            rsi_short_ok = adx_bypass_rsi or (float(c.rsi_short_min) <= rsi <= float(c.rsi_short_max))
+
             long_gate = (
                 st_dir == 1.0
                 and _mtf_ok(1)
@@ -399,7 +408,7 @@ class SignalEngine:
                 and ema_dist_ok
                 and adx_gate_ok
                 and price_above_ema
-                and float(c.rsi_long_min) <= rsi <= float(c.rsi_long_max)
+                and rsi_long_ok
             )
             short_gate = (
                 (not bool(c.long_only))
@@ -410,7 +419,7 @@ class SignalEngine:
                 and ema_dist_ok
                 and adx_gate_ok
                 and price_below_ema
-                and float(c.rsi_short_min) <= rsi <= float(c.rsi_short_max)
+                and rsi_short_ok
             )
 
             if long_gate and score_long >= float(c.entry_score_threshold):
@@ -429,28 +438,25 @@ class SignalEngine:
 
 
 # ===========================================================================
-# ExitController — 出场管理
+# ExitController — 出场信号 (TP/SL + 波动率控制)
 # ===========================================================================
 
 class ExitController:
     """
-    三道出场逻辑（优先级从高到低）：
-      1. Hard SL            — sl_pct 亏损立即触发，无 min_hold 约束
-      2. EMA Structural     — 价格越过 EMA_slow ± exit_ema_atr_mult × ATR
-      3. ATR Trailing Stop  — 浮盈 ≥ trail_activate_atr × ATR 后激活，
-                              从峰值回撤 exit_trail_atr × ATR 触发平仓
+    出场信号（任一条件触发即 CLOSE）：
+      1. TP/SL  — 保证金 ROI% 硬止盈止损（安全网）
+      2. ATR 波动率飙升 — 当前 ATR > N × 入场 ATR，市场失控
     """
 
     def __init__(self, cfg: Any) -> None:
-        self._c          = cfg
-        self._best_price: Optional[float] = None
+        self._c = cfg
 
     def reset(self) -> None:
-        self._best_price = None
+        pass
 
     def __call__(self, df: pd.DataFrame, info: Dict) -> Tuple[pd.DataFrame, Dict]:
         ts: TradeState = info["trade_state"]
-        curr_side      = int(ts.last_side)
+        curr_side = int(ts.last_side)
 
         if curr_side == 0:
             info["exit_signal"] = None
@@ -458,89 +464,46 @@ class ExitController:
 
         ft = info["features"]
         info["exit_signal"] = self._check(
-            self._c, ts, curr_side,
-            ft["price"], ft["atr"], ft["ema_slow"],
+            self._c, ts, curr_side, ft["price"], ft["atr"],
         )
         return df, info
 
     def _check(self, c, ts: TradeState, curr_side: int,
-               price: float, atr: float, ema_slow: float) -> Optional[float]:
+               price: float, atr: float) -> Optional[float]:
         if ts.entry_price is None or ts.entry_price <= 0:
             return None
 
-        # 追踪最佳价格
-        if self._best_price is None:
-            self._best_price = price
-        elif curr_side ==  1 and price > self._best_price:
-            self._best_price = price
-        elif curr_side == -1 and price < self._best_price:
-            self._best_price = price
+        close_sig = -float(curr_side)
 
+        # ── 1. TP/SL (ROI%) ──────────────────────────────────────────
         pnl_pct = (price - ts.entry_price) / ts.entry_price * curr_side
-        # ROI on margin = price_pnl_pct × leverage
         roi = pnl_pct * max(1, ts.entry_leverage)
 
-        # ── Range mean-reversion exits ─────────────────────────────────
-        if getattr(ts, "entry_alpha_type", "trend") == "range":
-            # 0) 回到均值（EMA_slow）就收割：震荡策略不靠“追趋势”
-            if not np.isnan(ema_slow):
-                if curr_side == 1 and price >= ema_slow:
-                    return -float(curr_side)
-                if curr_side == -1 and price <= ema_slow:
-                    return -float(curr_side)
+        alpha = getattr(ts, "entry_alpha_type", "trend")
+        if alpha == "range":
+            tp = float(c.range_tp_roi_pct) / 100.0
+            sl = float(c.range_sl_roi_pct) / 100.0
+        elif alpha == "chase":
+            tp = float(c.chase_tp_roi_pct) / 100.0
+            sl = float(c.chase_sl_roi_pct) / 100.0
+        else:
+            tp = float(c.tp_roi_pct) / 100.0
+            sl = float(c.sl_roi_pct) / 100.0
 
-            # 1) Hard TP / SL（震荡用更小更快的 ROI%）
-            if roi >= float(c.range_tp_roi_pct) / 100.0:
-                return -float(curr_side)
-            if roi <= -float(c.range_sl_roi_pct) / 100.0:
-                return -float(curr_side)
+        if roi >= tp:
+            return close_sig
+        if roi <= -sl:
+            return close_sig
 
-            # 震荡单不启用结构止损/追踪止损（避免被噪声反复扫）
-            return None
+        if alpha == "chase" and ts.hold_bars >= int(c.chase_max_hold_bars):
+            return close_sig
 
-        # ── Fast chase exits ───────────────────────────────────────────
-        if getattr(ts, "entry_alpha_type", "trend") == "chase":
-            # 1) Hard TP/SL（更快更紧）
-            if roi >= float(c.chase_tp_roi_pct) / 100.0:
-                return -float(curr_side)
-            if roi <= -float(c.chase_sl_roi_pct) / 100.0:
-                return -float(curr_side)
-            # 2) 时间止损：不延续就走（快速反应）
-            if ts.hold_bars >= int(c.chase_max_hold_bars):
-                return -float(curr_side)
-            return None
 
-        # ── Trend-follow exits ─────────────────────────────────────────
-        # 1. Hard TP / SL（无 min_hold 约束，均基于保证金 ROI %）
-        if roi >= float(c.tp_roi_pct) / 100.0:
-            return -float(curr_side)
-        if roi <= -float(c.sl_roi_pct) / 100.0:
-            return -float(curr_side)
-
-        # min_hold 保护：以下两道出场等待最小 bar 数
-        if ts.hold_bars < int(c.min_hold_bars):
-            return None
-
-        # 2. EMA Structural Reversal
-        if not np.isnan(ema_slow) and not np.isnan(atr) and atr > 0:
-            buf = atr * float(c.exit_ema_atr_mult)
-            if curr_side ==  1 and price < ema_slow - buf:
-                return -float(curr_side)
-            if curr_side == -1 and price > ema_slow + buf:
-                return -float(curr_side)
-
-        # 3. ATR Trailing Stop
-        if not np.isnan(atr) and atr > 0 and self._best_price is not None:
-            best_profit = (
-                (self._best_price - ts.entry_price) if curr_side == 1
-                else (ts.entry_price - self._best_price)
-            )
-            if best_profit >= atr * float(c.trail_activate_atr):
-                trail_dist = atr * float(c.exit_trail_atr)
-                if curr_side ==  1 and price < self._best_price - trail_dist:
-                    return -float(curr_side)
-                if curr_side == -1 and price > self._best_price + trail_dist:
-                    return -float(curr_side)
+        # ── 3. ATR 波动率飙升 ─────────────────────────────────────────
+        if (ts.entry_atr > 0 and not np.isnan(atr)
+                and float(c.vol_spike_atr_mult) > 0):
+            if atr > ts.entry_atr * float(c.vol_spike_atr_mult):
+                return close_sig
 
         return None
 
@@ -628,6 +591,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
     adx_period:         int   = Field(default=14)
     adx_threshold:      float = Field(default=40.0, description="ADX 最低趋势强度阈值，40+ 才是真正强趋势")
     adx_gate_min:       float = Field(default=25.0, description="ADX gate 最低门槛；低于此值趋势太弱，直接禁止开仓")
+    adx_rsi_bypass_min: float = Field(default=60.0, description="ADX 超过该值时旁路 RSI 过滤；极端趋势中 RSI 超买/超卖不再有反转含义")
     adx_score_span:     float = Field(default=20.0, description="ADX 评分跨度；(adx-adx_threshold)/span 映射到 0~1")
     rsi_period:         int   = Field(default=14)
     atr_period:         int   = Field(default=14)
@@ -637,7 +601,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
     max_ema_dist_atr:         float = Field(default=3.0, description="开仓时 price 与 EMA_slow 最大允许距离(ATR倍数)；过度延伸(>3ATR)禁止追单")
     chop_period:             int   = Field(default=14,  description="CHOP 周期；通常用 14")
     chop_threshold:          float = Field(default=50.0, description="(兼容) 旧的 CHOP 阈值；当前实际使用 chop_trend_max")
-    chop_trend_max:          float = Field(default=52.0, description="制度切换：trend 条件 chop<=该值（调高→趋势段更宽→交易更多）")
+    chop_trend_max:          float = Field(default=46.0, description="制度切换：trend 条件 chop<=该值（调高→趋势段更宽→交易更多）")
     chop_range_min:          float = Field(default=60.0, description="制度切换：range 条件 chop>=该值（调低→震荡段更宽→交易更多）")
     supertrend_period:       int   = Field(default=10,  description="Supertrend ATR 周期")
     supertrend_mult:         float = Field(default=3.0, description="Supertrend ATR 倍数（Binance/TV 常用 3）；越大翻转越少")
@@ -653,7 +617,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
     rsi_short_max:  float = Field(default=58.0, description="做空 RSI 上限（需有下行动能）")
 
     # ── Gate + Score 入场评分 ───────────────────────────────────────────
-    entry_score_threshold: float = Field(default=0.68, description="入场评分阈值；越高越保守，交易次数越少")
+    entry_score_threshold: float = Field(default=0.75, description="入场评分阈值；越高越保守，交易次数越少")
     score_w_adx:           float = Field(default=0.45, description="评分权重：ADX 趋势强度")
     score_w_dist:          float = Field(default=0.35, description="评分权重：距离 EMA 的延伸程度(ATR归一化)")
     score_w_rsi:           float = Field(default=0.20, description="评分权重：RSI 动能健康度")
@@ -688,8 +652,10 @@ class AdaptiveTrendFusionStrategy(Strategy):
     chase_down_1m_min_pct:  float = Field(default=0.0035, description="触发门槛：low/prev_close 下破幅度 ≥ 该值（崩盘插针）")
     chase_up_1m_min_pct:    float = Field(default=0.0035, description="触发门槛：high/prev_close 上破幅度 ≥ 该值（拉升插针）")
     chase_1m_span:          float = Field(default=0.01,   description="1m 插针幅度评分跨度")
-    chase_use_adx:          bool  = Field(default=False,  description="追单是否使用 ADX 作为硬 gate（默认 False，因为 ADX 滞后）")
+    chase_use_adx:          bool  = Field(default=True,   description="追单是否使用 ADX 作为硬 gate；防止弱趋势时追单")
     chase_adx_min:          float = Field(default=25.0, description="追单时 ADX 最低门槛（chase_use_adx=True 时生效）")
+    chase_rsi_long_max:     float = Field(default=75.0, description="追多 RSI 上限；超买极值禁止追涨")
+    chase_rsi_short_min:    float = Field(default=25.0, description="追空 RSI 下限；超卖极值禁止追跌")
     chase_score_threshold:  float = Field(default=0.60, description="追单评分阈值（越高越少做）")
     chase_tp_roi_pct:       float = Field(default=12.0, description="追单硬止盈：保证金 ROI %（快进快出）")
     chase_sl_roi_pct:       float = Field(default=4.0,  description="追单硬止损：保证金 ROI %（更紧）")
@@ -699,18 +665,14 @@ class AdaptiveTrendFusionStrategy(Strategy):
     tp_roi_pct:         float = Field(default=20.0,
         description="硬性止盈：保证金 ROI 上限 %（UPnL/margin × 100）；无 min_hold 约束；价格距离 = tp_roi_pct/100/leverage")
     sl_roi_pct:         float = Field(default=10.0,
-        description="硬性止损：保证金 ROI 下限 %（UPnL/margin × 100）；无 min_hold 约束；价格距离 = sl_roi_pct/100/leverage")
-    exit_ema_atr_mult:  float = Field(default=3.0,
-        description="EMA 结构止损缓冲（ATR 倍数）；1m BTC 均值 ATR≈43 USDT → 3× ≈ 129 USDT")
-    trail_activate_atr: float = Field(default=3.0,
-        description="ATR trailing 激活门槛；浮盈 ≥ 3×ATR ≈ 129 USDT(0.19%) 后开始追踪")
-    exit_trail_atr:     float = Field(default=4.0,
-        description="ATR trailing 距离；从峰值回撤 4×ATR ≈ 173 USDT(0.26%) 触发平仓")
+        description="硬性止损：保证金 ROI 下限 %（UPnL/margin × 100）；价格距离 = sl_roi_pct/100/leverage")
+
+    # ── 波动率控制出场 ──────────────────────────────────────────────────
+    vol_spike_atr_mult: float = Field(default=3.5,
+        description="ATR 波动率飙升退出：当前 ATR > 入场 ATR × 该倍数时平仓（市场失控）；0=禁用")
 
     # ── 风控 ────────────────────────────────────────────────────────────
-    min_hold_bars: int = Field(default=60,
-        description="最小持仓 bar 数；EMA 结构止损和 trailing stop 在此之前不触发")
-    cooldown_bars: int = Field(default=60,
+    cooldown_bars: int = Field(default=120,
         description="平仓后冷却 bar 数（1m bar）；调低→更频繁进出（注意手续费）")
 
     # ── 兼容字段（_empty_result 依赖）──────────────────────────────────
@@ -724,7 +686,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
         super().__init__(**kwargs)
         self._trade_state     = TradeState()
         self._feature_engine  = FeatureEngine(self)
-        self._signal_engine   = SignalEngine(self)
+        self._enter_controller = EnterController(self)
         self._exit_controller = ExitController(self)
         self._position_sizer  = PositionSizer(self)
 
@@ -812,10 +774,11 @@ class AdaptiveTrendFusionStrategy(Strategy):
         else:
             if ts.last_side != 0:
                 # 刚平仓 → 触发冷却，重置 exit 追踪
-                self._signal_engine.set_cooldown(self.cooldown_bars)
+                self._enter_controller.set_cooldown(self.cooldown_bars)
                 self._exit_controller.reset()
                 ts.entry_alpha_type = "none"
                 ts.entry_regime = "n/a"
+                ts.entry_atr = 0.0
             ts.hold_bars = 0
             ts.last_side = 0
 
@@ -824,7 +787,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
         exit_sig = info.get("exit_signal")
 
         # ── Step 5: 入场信号（无持仓时）─────────────────────────────
-        df, info = self._signal_engine(df, info)
+        df, info = self._enter_controller(df, info)
         new_sig  = int(info.get("signal_direction", 0))
 
         # ── Step 6: 信号合并 + 构建订单 ─────────────────────────────
@@ -857,6 +820,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
             alpha_type = str(info.get("alpha_type") or "trend")
             ts.entry_alpha_type = alpha_type
             ts.entry_regime = str(info.get("regime") or "n/a")
+            ts.entry_atr = float(ft["atr"]) if not np.isnan(ft["atr"]) else 0.0
 
             order = {
                 "symbol":        self.symbol,
@@ -915,7 +879,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
         ]
         factors_json = build_factors_json(df, factor_cols, extra={
             "hold_bars":          ts.hold_bars,
-            "cooldown_remaining": self._signal_engine._cooldown,
+            "cooldown_remaining": self._enter_controller._cooldown,
             "signal_dir":         final_signal,
             "entry_score":        info.get("entry_score"),
             "dist_atr":           info.get("dist_atr"),
@@ -941,7 +905,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
             "meta":         meta,
             "factors_json": factors_json,
             "risk": {
-                "cooldown_remaining": self._signal_engine._cooldown,
+                "cooldown_remaining": self._enter_controller._cooldown,
                 "consecutive_losses": 0,
                 "loss_pause_bars":    0,
                 "hold_bars":          ts.hold_bars,
@@ -953,7 +917,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 "active":        False,
                 "should_update": False,
                 "sl_price":      None,
-                "best_price":    self._exit_controller._best_price,
+                "best_price":    None,
                 "entry_price":   ts.entry_price,
             },
             "decision_trace": [],
@@ -979,7 +943,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
             "meta":     {},
             "factors_json": factors_json if factors_json is not None else "{}",
             "risk": {
-                "cooldown_remaining": self._signal_engine._cooldown,
+                "cooldown_remaining": self._enter_controller._cooldown,
                 "consecutive_losses": 0,
                 "loss_pause_bars":    0,
                 "hold_bars":          ts.hold_bars,
