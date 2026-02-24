@@ -399,7 +399,7 @@ async function stopSession() {
   const btn = document.getElementById('btnStop');
   btn.disabled = true; btn.textContent = '...';
   try {
-    const resp = await fetch(`${API_BASE}/api/sessions/${SESSION_ID}/stop`, { method: 'POST' });
+    const resp = await fetch(`${API_BASE}/api/sessions/${SESSION_ID}/stop`, { method: 'POST', headers: SESSION_HEADERS });
     if (resp.ok) {
       sessionPaused = true;
       updateSessionUI();
@@ -417,7 +417,7 @@ async function restartSession() {
   const btn = document.getElementById('btnRestart');
   btn.disabled = true; btn.textContent = '...';
   try {
-    const resp = await fetch(`${API_BASE}/api/sessions/${SESSION_ID}/start`, { method: 'POST' });
+    const resp = await fetch(`${API_BASE}/api/sessions/${SESSION_ID}/start`, { method: 'POST', headers: SESSION_HEADERS });
     if (resp.ok) {
       sessionPaused = false;
       updateSessionUI();
@@ -457,7 +457,7 @@ function updateSessionUI() {
 async function pollSessionStatus() {
   if (!SESSION_ID) return;
   try {
-    const resp = await fetch(`${API_BASE}/api/sessions/${SESSION_ID}/status`);
+    const resp = await fetch(`${API_BASE}/api/sessions/${SESSION_ID}/status`, { headers: SESSION_HEADERS });
     if (resp.ok) {
       const data = await resp.json();
       sessionPaused = !!data.paused;

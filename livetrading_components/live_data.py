@@ -99,16 +99,14 @@ class LiveDataComponent(Component):
     inputs = [
         StrInput(
             name="custom_session_id",
-            display_name="Session ID（多账号必填）",
+            display_name="Session ID（可选）",
             info=(
                 "会话标识，用于隔离不同账号的交易数据。"
-                "⚠️ 如果你在同一个 Langflow 用户下运行多个 flow（对应不同 Binance 账号），"
-                "必须为每个 flow 填写不同的唯一 ID（如 account_a / account_b），"
-                "否则多个 flow 会共用同一个 session，导致账号互相覆盖！"
-                "留空则由系统自动生成（仅单账号场景下安全）。"
+                "留空则自动基于 flow_id 生成 — 不同 flow 天然隔离，无需手动填写。"
+                "仅在需要跨重启保持固定 ID 或自定义名称时才手动指定。"
             ),
             value="",
-            advanced=False,
+            advanced=True,
         ),
         DropdownInput(
             name="mode",
@@ -170,6 +168,8 @@ class LiveDataComponent(Component):
 
     # Class-level: {port: {"thread": t, "app": app, "server": srv}}
     _running_servers: dict = {}
+    # Track which (port, session_id) pairs have been registered
+    _registered_sessions: dict = {}
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
