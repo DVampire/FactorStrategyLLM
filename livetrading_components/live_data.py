@@ -49,11 +49,16 @@ from langflow.io import (
 from langflow.schema import Data
 
 
-def _get_flow_key(component: Component) -> str:
-    """获取当前 flow 的稳定唯一标识（user_id + flow_id 的 hash）。
+def _derive_session_id(component: Component) -> str:
+    """从 Langflow 组件上下文中派生 session_id。
 
-    同一用户的同一 flow 始终返回相同的 key，不同 flow 返回不同 key。
-    用于追踪"上一次 run 留下的 session"以便清理。
+    session_id = "ses_" + md5(user_id + ":" + flow_id)[:12]
+
+    规则:
+      - 同一 flow 每次 run 都得到相同 session_id（稳定 — DB 数据持续积累）
+      - 不同 flow（不同账号）得到不同 session_id（隔离）
+      - 不同 Langflow 用户的同名 flow 也不会冲突（user_id 不同）
+      - 完全取不到任何标识时 fallback 到 "default_session"
     """
     parts = []
     try:
@@ -70,8 +75,8 @@ def _get_flow_key(component: Component) -> str:
     except Exception:
         pass
     if parts:
-        return "flow_" + hashlib.md5(":".join(parts).encode()).hexdigest()[:16]
-    return "flow_default"
+        return "ses_" + hashlib.md5(":".join(parts).encode()).hexdigest()[:12]
+    return "default_session"
 
 
 # ---------------------------------------------------------------------------
@@ -163,15 +168,8 @@ class LiveDataComponent(Component):
         Output(display_name="Server Status", name="server_status", method="get_server_status"),
     ]
 
-    # Class-level tracking of running servers to avoid double-start
+    # Class-level: {port: {"thread": t, "app": app, "server": srv}}
     _running_servers: dict = {}
-    # Class-level tracking of registered sessions per port
-    _registered_sessions: dict = {}  # {(port, session_id): True}
-    # 每次 Run Flow 生成新 UUID，通过 (flow_key, langflow_run_id) 缓存，
-    # 保证同一次运行内多个组件调用拿到相同的 session_id。
-    _run_session_cache: dict = {}  # {cache_key: trading_session_id}
-    # 记录每个 flow_key 最近一次活跃的 trading_session_id，用于新 run 时清理旧 session。
-    _flow_last_session: dict = {}  # {flow_key: trading_session_id}
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -182,67 +180,15 @@ class LiveDataComponent(Component):
         """解析最终使用的 session_id。
 
         优先级:
-          1. custom_session_id（手动固定 ID，适合多账号明确区分的场景）
-          2. 自动生成：每次 Run Flow 产生新 UUID，同一次运行内复用同一 ID
-             → 不同 run / 不同 flow / 不同用户 均互相隔离
+          1. custom_session_id（手动固定，适合调试或指定名称）
+          2. 自动派生：ses_ + md5(user_id + flow_id)[:12]
+             → 同一 flow 始终相同（数据持续积累）
+             → 不同 flow / 不同用户 均互相隔离
         """
         custom = getattr(self, "custom_session_id", "")
         if custom and custom.strip():
             return custom.strip()
-        return self._get_or_create_run_session()
-
-    def _get_or_create_run_session(self) -> str:
-        """每次 Run Flow 生成新的 UUID session_id，同一次运行内保持稳定。
-
-        Langflow 每次点击 Run Flow 会产生新的 _session_id（run 级唯一标识）。
-        以 (flow_key, langflow_run_id) 为 cache key：
-          - 相同 run 内多次调用 → 命中缓存 → 返回同一 session_id
-          - 新 run → cache miss → 生成新 UUID → 返回新 session_id
-        """
-        import uuid
-
-        flow_key = _get_flow_key(self)
-
-        # Langflow 的 run-level session ID（每次 Run Flow 不同）
-        langflow_run_id = getattr(self, "_session_id", None)
-
-        if langflow_run_id:
-            cache_key = f"{flow_key}:{langflow_run_id}"
-        else:
-            # 无法区分 run（非 playground 触发）→ 使用 flow_key 作为 stable session
-            cache_key = flow_key
-
-        if cache_key in LiveDataComponent._run_session_cache:
-            return LiveDataComponent._run_session_cache[cache_key]
-
-        # 新 run → 生成新 UUID session
-        new_sid = "ses_" + uuid.uuid4().hex[:12]
-        LiveDataComponent._run_session_cache[cache_key] = new_sid
-
-        # 记录旧 session（供 _cleanup_prev_session 使用），再更新为新 session
-        old_sid = LiveDataComponent._flow_last_session.get(flow_key)
-        LiveDataComponent._flow_last_session[flow_key] = new_sid
-
-        # 将旧 session_id 附到实例，供 get_api_url 调用时清理
-        self._prev_session_id = old_sid if old_sid != new_sid else None
-
-        return new_sid
-
-    def _cleanup_prev_session(self, base_url: str):
-        """向后端 API 删除上一次 run 遗留的旧 session（如有）。
-
-        旧 session 删除后，其对应的 StrategyRunner 会在下一次心跳时
-        检测到 404 → 自动停止循环，避免多个 runner 并发运行同一账号。
-        """
-        import requests as req_lib
-        old_sid = getattr(self, "_prev_session_id", None)
-        if not old_sid:
-            return
-        try:
-            req_lib.delete(f"{base_url}/api/sessions/{old_sid}", timeout=5)
-        except Exception:
-            pass
-        self._prev_session_id = None
+        return _derive_session_id(self)
 
     def _start_server(self):
         """在后台线程启动 Binance API 服务。"""
@@ -379,10 +325,6 @@ class LiveDataComponent(Component):
         session_id = self._resolve_session_id()
         mode = getattr(self, "mode", "online")
 
-        # 清理上一次 run 留下的旧 session（新 run 才会有 _prev_session_id）
-        self._cleanup_prev_session(base_url)
-
-        # 注册当前 session
         self._register_session(base_url, session_id)
 
         symbols = [s.strip().upper() for s in self.symbols.split(",") if s.strip()]
@@ -402,7 +344,6 @@ class LiveDataComponent(Component):
         session_id = self._resolve_session_id()
         mode = getattr(self, "mode", "online")
 
-        # 注册 session（get_api_url 已做了清理，这里直接注册）
         self._register_session(base_url, session_id)
 
         symbols = [s.strip().upper() for s in self.symbols.split(",") if s.strip()]

@@ -192,10 +192,9 @@ class LiveDashboardComponent(Component):
         )
         backend_base = api_internal_url.rstrip("/")
 
-        def _load_html() -> str:
-            """从磁盘重新读取 DASHBOARD_HTML（开发时热重载）。
-            __SESSION_ID__ 替换为空字符串——JS 从 URL query param 动态读取，
-            __API_BASE__ 替换为空字符串——使用相对路径走反向代理。
+        def _load_html(session_id: str = "") -> str:
+            """从磁盘重新读取 DASHBOARD_HTML（开发时热重载），
+            并将 session_id 直接嵌入为 JS 常量（server-side 注入，比 JS URL 解析更可靠）。
             """
             import re as _re
             raw = DASHBOARD_HTML
@@ -208,15 +207,18 @@ class LiveDashboardComponent(Component):
             except Exception:
                 pass
             h = raw.replace("__API_BASE__", "")
-            # SESSION_ID 留空 — JS 侧从 URL search param 读取
-            h = h.replace("__SESSION_ID__", "")
+            # server-side 注入真实 session_id，JS 直接用常量，不依赖 URL 解析
+            h = h.replace("__SESSION_ID__", session_id)
             return h
 
         @app.get("/", response_class=HTMLResponse)
         @app.get("/dashboard", response_class=HTMLResponse)
-        async def serve_dashboard():
-            """返回 Dashboard HTML。session_id 由 JS 从 URL ?session_id= 读取。"""
-            return HTMLResponse(content=_load_html())
+        async def serve_dashboard(session_id: str = ""):
+            """返回注入了 session_id 的 Dashboard HTML。
+            session_id 从 URL query param 读取并直接嵌入 HTML，
+            不依赖浏览器端 JS 解析 URL，在 iframe / ngrok 场景下均可靠。
+            """
+            return HTMLResponse(content=_load_html(session_id))
 
         # 反向代理: /api/* → localhost:8000/api/*
         # session_id 注入优先级：
