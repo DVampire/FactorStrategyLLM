@@ -11,13 +11,17 @@ from src.api.binance.types import Database
 # ======================================================================
 
 class OHLCVDatabase(Database):
-    """K 线数据：存储 + Spot WebSocket 实时采集 + REST 回填。
+    """K 线数据：存储 + WebSocket 实时采集 + REST 回填。
 
-    WS stream: <symbol>@kline_<interval>  (Spot)
+    支持两种数据源（market）：
+      - spot   : 现货 K 线 (api.binance.com + stream.binance.com)
+      - futures: USDT-M 永续 K 线 (fapi.binance.com + fstream.binance.com)
+
+    WS stream: <symbol>@kline_<interval>
     仅处理已收盘 bar（k.x == true）。
     """
 
-    WS_TYPE = "spot"
+    WS_TYPE = "spot"  # "spot" | "futures"
 
     _INTERVAL_MS = {
         "1m": 60_000, "3m": 180_000, "5m": 300_000,
@@ -26,10 +30,21 @@ class OHLCVDatabase(Database):
         "8h": 28_800_000, "12h": 43_200_000, "1d": 86_400_000,
     }
 
-    def __init__(self, connect, interval: str = "1m"):
+    def __init__(self, connect, interval: str = "1m", market: str = "futures"):
         super().__init__(connect)
         self.interval = interval
         self._interval_ms = self._INTERVAL_MS.get(interval, 60_000)
+        mk = (market or "spot").strip().lower()
+        if mk not in ("spot", "futures"):
+            mk = "spot"
+        # override instance WS_TYPE so manager can route WS correctly
+        self.WS_TYPE = mk
+
+    def _klines_base_url(self) -> str:
+        """Return REST base URL for klines based on market."""
+        if getattr(self, "WS_TYPE", "spot") == "futures":
+            return "https://fapi.binance.com/fapi/v1/klines"
+        return "https://api.binance.com/api/v3/klines"
 
     def create_table(self, conn: sqlite3.Connection):
         conn.execute("""
@@ -112,27 +127,24 @@ class OHLCVDatabase(Database):
 
     def download(self, symbol: str, start: datetime, end: datetime,
                  interval: str = "1m", batch_size: int = 1000) -> int:
-        """从 Binance Spot REST API 下载 K 线并写入 DB。"""
-        try:
-            from binance.spot import Spot
-        except ImportError:
-            raise ImportError("需要 binance-connector，请执行: pip install binance-connector")
-
-        client = Spot()
+        """从 Binance REST API 下载 K 线并写入 DB。"""
         start_ms = int(start.timestamp() * 1000)
         end_ms = int(end.timestamp() * 1000)
         current_start = start_ms
         total = 0
+        ival_ms = self._INTERVAL_MS.get(interval, self._interval_ms)
 
         logger.info("[OHLCV] 下载 %s %s: %s → %s", symbol, interval,
                      start.isoformat(), end.isoformat())
 
         while current_start < end_ms:
             try:
-                raw = client.klines(
-                    symbol=symbol, interval=interval,
-                    startTime=current_start, endTime=end_ms, limit=batch_size,
+                url = (
+                    f"{self._klines_base_url()}"
+                    f"?symbol={symbol.upper()}&interval={interval}"
+                    f"&startTime={current_start}&endTime={end_ms}&limit={int(batch_size)}"
                 )
+                raw = Database._http_get(url, timeout=30)
             except Exception as e:
                 logger.error("[OHLCV] K 线请求失败 %s: %s", symbol, e)
                 break
@@ -154,7 +166,7 @@ class OHLCVDatabase(Database):
             last_open_ms = raw[-1][0]
             if last_open_ms <= current_start:
                 break
-            current_start = last_open_ms + 60_000
+            current_start = last_open_ms + int(ival_ms)
             if len(raw) < batch_size:
                 break
             time.sleep(0.1)
@@ -189,24 +201,22 @@ class OHLCVDatabase(Database):
                      symbol, bar["timestamp"], bar["close"], bar["volume"])
 
     def backfill(self, symbols: List[str]):
-        try:
-            from binance.spot import Spot
-        except ImportError:
-            logger.warning("[OHLCV] binance-connector 未安装，跳过回填")
-            return
-        client = Spot()
         for symbol in symbols:
             try:
-                self._backfill_symbol(client, symbol.upper())
+                self._backfill_symbol(symbol.upper())
             except Exception as e:
                 logger.error("[OHLCV] %s 回填失败: %s", symbol, e)
 
-    def _backfill_symbol(self, client, symbol: str):
+    def _backfill_symbol(self, symbol: str):
         latest_ts = self.get_latest_timestamp(symbol)
         now = datetime.now(tz=timezone.utc)
 
         if latest_ts is None:
-            raw = client.klines(symbol=symbol, interval=self.interval, limit=1000)
+            url = (
+                f"{self._klines_base_url()}"
+                f"?symbol={symbol.upper()}&interval={self.interval}&limit=1000"
+            )
+            raw = Database._http_get(url, timeout=20)
             if raw:
                 self.upsert(symbol, self._parse_klines(raw))
                 logger.info("[OHLCV] %s: 首次回填 %d 条", symbol, len(raw))
@@ -226,10 +236,12 @@ class OHLCVDatabase(Database):
         all_bars: list = []
         current = start_ms
         while current < end_ms:
-            raw = client.klines(
-                symbol=symbol, interval=self.interval,
-                startTime=current, endTime=end_ms, limit=1000,
+            url = (
+                f"{self._klines_base_url()}"
+                f"?symbol={symbol.upper()}&interval={self.interval}"
+                f"&startTime={current}&endTime={end_ms}&limit=1000"
             )
+            raw = Database._http_get(url, timeout=20)
             if not raw:
                 break
             all_bars.extend(self._parse_klines(raw))

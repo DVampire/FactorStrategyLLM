@@ -47,6 +47,7 @@ def create_app(
     poll_interval: int = 60,
     shared_db_path: Optional[str] = None,
     interval: str = "1m",
+    ohlcv_market: str = "futures",
     enable_ws: bool = True,
 ) -> FastAPI:
     """Build and return the FastAPI application instance.
@@ -92,6 +93,7 @@ def create_app(
         db_path=_shared_db_path,
         symbols=symbols,
         interval=interval,
+        ohlcv_market=ohlcv_market,
         live=enable_ws,
     )
     session_manager = SessionManager(shared_db, sessions_dir, symbols=symbols)

@@ -768,7 +768,7 @@ class LiveTradingStrategyComponent(Component):
             name="ohlcv_window",
             display_name="OHLCV Window (min)",
             info="获取最近 N 分钟的 K 线数据",
-            value=200,
+            value=400,
         ),
         FloatInput(
             name="equity",

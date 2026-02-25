@@ -74,6 +74,7 @@ class MarketDatabaseManager:
         end: Optional[datetime] = None,
         interval: str = "1m",
         api_key: Optional[str] = None,
+        ohlcv_market: str = "futures",
         live: bool = False,
     ):
         self.db_path = db_path
@@ -82,7 +83,7 @@ class MarketDatabaseManager:
         self._local = threading.local()
 
         # 初始化各数据库
-        self.ohlcv = OHLCVDatabase(self._connect, interval=interval)
+        self.ohlcv = OHLCVDatabase(self._connect, interval=interval, market=ohlcv_market)
         self.funding = FundingRateDatabase(self._connect)
         self.oi = OpenInterestDatabase(self._connect)
         self.ls_ratio = LongShortRatioDatabase(self._connect)
@@ -205,19 +206,27 @@ class MarketDatabaseManager:
                 logger.error("[MarketData] %s 回填失败: %s",
                              db.__class__.__name__, e)
 
-        # 2. Spot WS — K 线
-        spot_streams = self.ohlcv.streams(syms)
-        if spot_streams and _ws_module:
-            self._start_thread(
-                self._run_ws,
-                args=("wss://stream.binance.com:9443/stream",
-                      spot_streams, [self.ohlcv], "Spot"),
-                name="spot-ws",
-            )
-
-        # 3. Futures WS — 资金费率 + 爆仓
-        futures_dbs = [self.funding, self.liquidation]
+        spot_streams: list = []
         futures_streams: list = []
+
+        ohlcv_ws_type = getattr(self.ohlcv, "WS_TYPE", "spot")
+
+        # 2/3. WS：OHLCV 走 spot 或 futures（永续）取决于 ohlcv_market
+        if ohlcv_ws_type == "spot":
+            # Spot WS — K 线
+            spot_streams = self.ohlcv.streams(syms)
+            if spot_streams and _ws_module:
+                self._start_thread(
+                    self._run_ws,
+                    args=("wss://stream.binance.com:9443/stream",
+                          spot_streams, [self.ohlcv], "Spot"),
+                    name="spot-ws",
+                )
+            futures_dbs = [self.funding, self.liquidation]
+        else:
+            # Futures WS — K 线 + 资金费率 + 爆仓
+            futures_dbs = [self.ohlcv, self.funding, self.liquidation]
+
         for db in futures_dbs:
             futures_streams.extend(db.streams(syms))
         if futures_streams and _ws_module:
