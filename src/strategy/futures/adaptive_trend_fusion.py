@@ -1,21 +1,66 @@
 """
-Adaptive Trend Fusion Strategy — Simplified v3
-Binance USDT-M Perpetual Futures (BTCUSDT)
+自适应趋势融合策略 (Adaptive Trend Fusion) — v3
+适用市场：Binance USDT-M 永续合约（默认 BTCUSDT）
 
-Core pipeline:
+═══════════════════════════════════════════════════════════════════════
+整体流水线
+═══════════════════════════════════════════════════════════════════════
   FeatureEngine → EnterController → ExitController → PositionSizer → OrderRouter
 
-Entry（三重过滤，假信号大幅减少）:
-  LONG  : Supertrend_dir == +1 (1m)
-          AND  MTF 5m EMA 方向 == +1
-          AND  MTF 15m EMA 方向 == +1
-          AND  ADX ≥ threshold
-          AND  rsi_long_min ≤ RSI ≤ rsi_long_max
-  SHORT : 反向
+  · FeatureEngine    提取 Supertrend / EMA / RSI / ADX / ATR / CHOP / ROC 等指标
+  · EnterController  多因子连续评分系统，输出入场方向 + 评分
+  · ExitController   TP/SL 硬止盈止损 + ATR 波动率飙升退出
+  · PositionSizer    按净值 × 保证金比例 × 杠杆计算下单数量
+  · OrderRouter      信号合并、附加 TP/SL 条件单、构建最终订单
 
-Exit:
-  Pure TP/SL — ROI ≥ tp_roi_pct → take profit / ROI ≤ -sl_roi_pct → stop loss
-  (trend / range / chase 各用各的 TP/SL 参数)
+═══════════════════════════════════════════════════════════════════════
+入场逻辑（三条路径）
+═══════════════════════════════════════════════════════════════════════
+
+1) Trend-Follow（趋势跟踪）
+   · 方向锚定：Supertrend(1m) 确定方向（+1 做多 / -1 做空）
+   · 7 个因子各输出 0~1 连续分（无硬 gate，弱信号不清零，只降分）：
+       - ADX  趋势强度分（adx_gate_min → threshold → 满分的分段映射）
+       - ATR  波动充裕分（覆盖手续费的最低波动要求）
+       - CHOP 趋势纯净分（CHOP 越低→单向趋势越干净→分越高）
+       - MTF  多时间框架一致分（5m + 15m EMA 方向与入场方向对齐程度）
+       - EMA 位置分（价格相对 EMA_entry 的方向偏离程度）
+       - EMA 距离甜点分（偏离 0.3~max ATR 的理想区间最高分）
+       - RSI  动能健康分（偏离中心值越远越低；ADX 极强时旁路）
+   · 加权归一化后总分 ≥ entry_score_threshold 方可入场
+   · 追空末端保护：RSI 极端超卖 + 宏观 EMA 斜率不够陡时禁止追空
+   · 低位追空禁入：近期出现超卖且价格仍处于 2h 区间底部时禁止做空
+
+2) Range / 均值回归（震荡回归）
+   · 触发条件：CHOP ≥ chop_range_min（判定为震荡行情）
+   · 独立评分因子：ADX低位分 + ATR充裕分 + EMA距离分 + RSI极端分 + EMA位置分
+   · 宏观趋势过滤：EMA_entry 斜率强下行时禁止做多，强上行时禁止做空
+
+3) Chase / 极端动量追单
+   · 触发前提：价格大幅偏离 EMA（dist_atr ≥ 6）+ 单根 1m 插针或 5-bar 动量突破
+   · 独立评分：1m 插针幅度(45%) + 5-bar 动量(35%) + EMA 距离(20%)
+   · 使用独立的更紧 TP/SL 和最大持仓 bar 数限制
+
+═══════════════════════════════════════════════════════════════════════
+出场逻辑（两层保护）
+═══════════════════════════════════════════════════════════════════════
+
+1) 策略层 ExitController（每根 bar 的 close 检查）
+   · TP/SL：保证金 ROI% 达到 tp_roi_pct / sl_roi_pct 时触发 MARKET 平仓
+   · trend / range / chase 三种 alpha 类型各有独立的 TP/SL 参数
+   · ATR 波动率飙升：当前 ATR > 入场时 ATR × vol_spike_atr_mult → 平仓
+
+2) 交易所层条件单（STOP_MARKET / TAKE_PROFIT_MARKET）
+   · 开仓时附加 TP/SL 条件单，基于当前价格计算触发价
+   · 能在 bar 内极端价格（high/low）触发，比策略层更及时
+   · 触发后仓位直接平到 0，策略在下一 bar 检测到并标记 CLOSE 信号
+
+═══════════════════════════════════════════════════════════════════════
+风控
+═══════════════════════════════════════════════════════════════════════
+  · 平仓后强制冷却 cooldown_bars 根 bar（默认 30 根 = 30 分钟）
+  · transition 制度（CHOP 介于趋势/震荡之间）直接跳过，不交易
+  · 仓位管理：margin_pct × equity × leverage，带最小数量和精度控制
 """
 
 from __future__ import annotations
@@ -987,6 +1032,9 @@ class AdaptiveTrendFusionStrategy(Strategy):
         info["regime"] = regime
 
         # ── Step 3: 更新 hold_bars / last_side ──────────────────────
+        # _tpsl_closed: 检测到仓位被交易所 TP/SL 外部平掉（上一 bar 有仓，本 bar 无仓，
+        # 但策略自身没有发出 CLOSE 信号），用于在 Step 6 补标 CLOSE 信号到日志/画图。
+        _tpsl_closed = False
         if curr_side != 0:
             if ts.last_side == curr_side:
                 ts.hold_bars += 1
@@ -997,6 +1045,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
                 self._exit_controller.reset()
         else:
             if ts.last_side != 0:
+                _tpsl_closed = True
                 # 刚平仓 → 触发冷却，重置 exit 追踪
                 self._enter_controller.set_cooldown(self.cooldown_bars)
                 self._exit_controller.reset()
@@ -1015,7 +1064,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
         new_sig  = int(info.get("signal_direction", 0))
 
         # ── Step 6: 信号合并 + 构建订单 ─────────────────────────────
-        signal_name  = "HOLD"
+        signal_name  = "CLOSE" if _tpsl_closed else "HOLD"
         order: Optional[Dict] = None
         meta:  Dict[str, Any] = {}
         final_signal = 0

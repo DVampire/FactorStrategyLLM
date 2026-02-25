@@ -622,6 +622,7 @@ def generate_report(
                 "SHORT": ("v", C["short_mk"], 120),
                 "CLOSE": ("o", C["close_mk"], 60),
             }
+            decision_counter = 0
             for sig, (mk, clr, sz) in MARKER_CFG.items():
                 sub = log_df[log_df["signal"] == sig]
                 if sub.empty:
@@ -639,6 +640,22 @@ def generate_report(
                         fontsize=7.5, color=clr, fontweight="bold",
                         ha="center", va="bottom" if above else "top", zorder=6,
                     )
+
+            all_decisions = log_df[log_df["signal"].isin(["LONG", "SHORT", "CLOSE"])].copy()
+            all_decisions = all_decisions.sort_values("timestamp").reset_index(drop=True)
+            for seq, (_, row) in enumerate(all_decisions.iterrows(), 1):
+                sig = row["signal"]
+                clr = MARKER_CFG[sig][1]
+                above = sig != "SHORT"
+                y_off = 20 if above else -20
+                ax_p.annotate(
+                    f"#{seq}",
+                    xy=(row["timestamp"], row["close"]),
+                    xytext=(0, y_off),
+                    textcoords="offset points",
+                    fontsize=6.5, color=clr, fontweight="bold",
+                    ha="center", va="bottom" if above else "top", zorder=7,
+                )
 
             date_range = (
                 f"{log_df['timestamp'].iloc[0].strftime('%Y-%m-%d')} "
