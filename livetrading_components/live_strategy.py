@@ -69,11 +69,13 @@ from langflow.schema.message import Message
 # 可用因子列表
 # ---------------------------------------------------------------------------
 AVAILABLE_FACTOR_NAMES = [
-    'adx', 'atr', 'atr_percentile', 'bb', 'bb_width', 'beta', 'cci', 'chop', 'cnt', 'cord',
-    'corr', 'ema', 'er', 'funding_percentile', 'funding_volatility', 'hurst', 'imax', 'imin',
-    'imxd', 'kc', 'kdj', 'klen', 'klow', 'kmid', 'ksft', 'kup', 'logvol', 'ma', 'macd', 'max',
-    'mfi', 'min', 'obv', 'price_acceleration', 'qtld', 'qtlu', 'rank', 'roc', 'rsi', 'rsv',
-    'sma', 'std', 'stoch_rsi', 'sum', 'supertrend', 'ttm_squeeze', 'vma', 'vstd', 'vsum', 'vwap', 'wvma', 'zscore_price',
+    'adx', 'atr', 'atr_percentile', 'bb', 'bb_width', 'beta', 'candle_shape',
+    'cci', 'chop', 'cnt', 'cord', 'corr', 'ema', 'er', 'funding_percentile',
+    'funding_volatility', 'hurst', 'imax', 'imin', 'imxd', 'kc', 'kdj',
+    'klen', 'klow', 'kmid', 'ksft', 'kup', 'logvol', 'ma', 'macd', 'max',
+    'mfi', 'min', 'obv', 'price_acceleration', 'qtld', 'qtlu', 'rank', 'roc',
+    'rsi', 'rsv', 'sma', 'std', 'stoch_rsi', 'sum', 'ttm_squeeze', 'vma',
+    'vstd', 'vsum', 'vwap', 'wvma', 'zscore_price', 'kama', 'hma', 'supertrend',
 ]
 # ---------------------------------------------------------------------------
 # 可用策略列表（与 src/strategy/futures/ 中的 name 字段一致）
@@ -238,11 +240,11 @@ class _StrategyRunner:
             )
             if resp.ok:
                 data = resp.json()
-                return float(data.get("lastFundingRate", 0.0))
+                return float(data.get("lastFundingRate", 0.0001))
         except Exception:
             pass
 
-        return 0.0
+        return 0.0001
 
     # ------------------------------------------------------------------
     # 主循环
