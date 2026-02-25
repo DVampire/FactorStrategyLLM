@@ -136,6 +136,7 @@ class _StrategyRunner:
         self._total_orders = 0
         self._errors = 0
         self._running = False
+        self._last_exit_price: Optional[float] = None
 
     def start(self):
         """启动策略循环线程。"""
@@ -307,7 +308,7 @@ class _StrategyRunner:
                 # ── 1. 获取 OHLCV 数据 (shared, 不需要 session header) ──
                 ohlcv_resp = requests.get(
                     f"{self.api_url}/api/ohlcv/{self.symbol}",
-                    params={"window": self.ohlcv_window},
+                    params={"limit": self.ohlcv_window, "window": self.ohlcv_window},
                     timeout=10,
                 )
                 ohlcv_resp.raise_for_status()
@@ -357,7 +358,9 @@ class _StrategyRunner:
                             balances = bal_resp.json()
                             for b in balances:
                                 if b.get("asset", "").upper() == "USDT":
-                                    equity = float(b.get("balance", 0))
+                                    equity = float(
+                                        b.get("availableBalance", b.get("balance", 0)) or 0
+                                    )
                                     break
                     except Exception:
                         pass
@@ -374,6 +377,8 @@ class _StrategyRunner:
                     "current_pos": current_pos,
                     "equity": equity,
                 }
+                if self._last_exit_price is not None:
+                    call_kwargs["last_exit_price"] = float(self._last_exit_price)
 
                 # 资金费率策略需要额外的 funding_rate 参数
                 if needs_funding_rate:
@@ -451,6 +456,30 @@ class _StrategyRunner:
                             entry["order_id"] = order_result.get("main_order", {}).get("orderId")
                             entry["trade_log_id"] = order_result.get("trade_log_id")
                             self._total_orders += 1
+
+                            # Align with backtest: if this is an open (non-reduce) fill,
+                            # update strategy internal trade_state with actual fill price.
+                            try:
+                                main_o = order_result.get("main_order", {}) or {}
+                                fill_price = float(order_result.get("entry_price") or 0.0)
+                                if fill_price <= 0:
+                                    fill_price = float(main_o.get("avgPrice", 0) or 0)
+                                if fill_price <= 0:
+                                    cum_quote = float(main_o.get("cumQuote", 0) or 0)
+                                    exec_qty = float(main_o.get("executedQty", 0) or 0)
+                                    if cum_quote > 0 and exec_qty > 0:
+                                        fill_price = cum_quote / exec_qty
+                                if fill_price <= 0:
+                                    fill_price = float(main_o.get("price", 0) or 0)
+
+                                is_reduce = bool(order.get("reduce_only")) if isinstance(order, dict) else False
+                                if fill_price > 0:
+                                    if is_reduce or str(signal).upper() == "CLOSE":
+                                        self._last_exit_price = float(fill_price)
+                                    if (not is_reduce) and hasattr(self._strategy, "_trade_state"):
+                                        self._strategy._trade_state.update_from_fill(fill_price, leverage)
+                            except Exception:
+                                pass
 
                         except Exception as e:
                             entry["status"] = "ORDER_ERROR"
@@ -766,8 +795,8 @@ class LiveTradingStrategyComponent(Component):
         ),
         IntInput(
             name="ohlcv_window",
-            display_name="OHLCV Window (min)",
-            info="获取最近 N 分钟的 K 线数据",
+            display_name="OHLCV Window (bars)",
+            info="获取最新 N 根 K 线（count-based，尽量对齐回测滑窗逻辑；1m=400约6.7小时）",
             value=400,
         ),
         FloatInput(

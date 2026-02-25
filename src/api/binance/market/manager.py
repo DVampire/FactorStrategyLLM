@@ -171,6 +171,11 @@ class MarketDatabaseManager:
         bars = self.ohlcv.query_latest(symbol, window)
         return self._enrich(symbol, bars)
 
+    def query_last(self, symbol: str, limit: int = 400) -> List[dict]:
+        """按条数返回最新 N 根 bar，附带全部辅助数据（对齐回测滑窗）。"""
+        bars = self.ohlcv.query_last(symbol, limit)
+        return self._enrich(symbol, bars)
+
     def query_range(self, symbol: str, start: str, end: str) -> List[dict]:
         """查询 [start, end] 范围内的 bar，附带全部辅助数据。"""
         bars = self.ohlcv.query_range(symbol, start, end)

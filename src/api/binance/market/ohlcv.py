@@ -104,6 +104,19 @@ class OHLCVDatabase(Database):
                 rows = list(reversed([dict(zip(cols, row)) for row in cur.fetchall()]))
         return rows
 
+    def query_last(self, symbol: str, limit: int = 400) -> List[dict]:
+        """按条数返回最新 N 根 bar（严格 count-based，对齐回测滑窗逻辑）。"""
+        n = max(1, int(limit))
+        with self._connect() as conn:
+            cur = conn.execute(
+                "SELECT symbol, timestamp, open, high, low, close, volume "
+                "FROM ohlcv WHERE symbol = ? ORDER BY timestamp DESC LIMIT ?",
+                (symbol, n),
+            )
+            cols = [d[0] for d in cur.description]
+            rows = [dict(zip(cols, row)) for row in cur.fetchall()]
+        return list(reversed(rows))
+
     def query_range(self, symbol: str, start: str, end: str) -> List[dict]:
         """查询 [start, end] 范围内的 bar。"""
         with self._connect() as conn:

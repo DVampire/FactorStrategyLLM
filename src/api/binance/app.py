@@ -289,9 +289,18 @@ def create_app(
     async def get_ohlcv(
         symbol: str,
         window: int = Query(60, ge=1, le=43200, description="Past N minutes of data to return"),
+        limit: Optional[int] = Query(
+            None,
+            ge=1,
+            le=5000,
+            description="Return latest N bars (count-based). If set, overrides window.",
+        ),
     ):
-        """Return the most recent OHLCV bars within the requested window (minutes)."""
-        rows = shared_db.query_latest(symbol.upper(), window=window)
+        """Return the most recent OHLCV bars (window minutes or latest N bars)."""
+        if limit is not None:
+            rows = shared_db.query_last(symbol.upper(), limit=int(limit))
+        else:
+            rows = shared_db.query_latest(symbol.upper(), window=window)
         return OHLCVResponse(
             symbol=symbol.upper(),
             interval="1m",
