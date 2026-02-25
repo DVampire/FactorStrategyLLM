@@ -346,6 +346,10 @@ class _StrategyRunner:
                     pass  # 使用默认 0
 
                 # ── 3. 获取权益 ──────────────────────────────────
+                # Backtest equity = wallet_balance + unrealized_pnl.
+                # Compute the same way: balance + crossUnPnl.
+                # (online_client maps user_db equity → availableBalance, but
+                #  REST fallback returns Binance's availableBalance = equity − margin.)
                 equity = self.initial_equity
                 if equity <= 0:
                     try:
@@ -358,9 +362,9 @@ class _StrategyRunner:
                             balances = bal_resp.json()
                             for b in balances:
                                 if b.get("asset", "").upper() == "USDT":
-                                    equity = float(
-                                        b.get("availableBalance", b.get("balance", 0)) or 0
-                                    )
+                                    wb = float(b.get("balance", 0) or 0)
+                                    upnl = float(b.get("crossUnPnl", 0) or 0)
+                                    equity = wb + upnl
                                     break
                     except Exception:
                         pass
@@ -376,9 +380,10 @@ class _StrategyRunner:
                 call_kwargs: Dict[str, Any] = {
                     "current_pos": current_pos,
                     "equity": equity,
+                    "last_exit_price": self._last_exit_price,
                 }
-                if self._last_exit_price is not None:
-                    call_kwargs["last_exit_price"] = float(self._last_exit_price)
+                # Backtest resets last_exit_price per bar; consume it once here.
+                self._last_exit_price = None
 
                 # 资金费率策略需要额外的 funding_rate 参数
                 if needs_funding_rate:
@@ -489,6 +494,8 @@ class _StrategyRunner:
                     entry["status"] = "HOLD"
 
                 # ── 7. 追踪止损更新 ──────────────────────────────
+                # Uses /api/order/conditional (cancel old + place new STOP_MARKET)
+                # to mirror the backtest's _cancel_existing_tpsl + place_conditional_order flow.
                 trailing = result.get("trailing_stop", {})
                 if (
                     trailing.get("should_update")
@@ -497,24 +504,16 @@ class _StrategyRunner:
                     and current_pos != 0
                 ):
                     try:
-                        # 追踪止损用 STOP_MARKET + reduce_only
                         ts_side = "SELL" if current_pos > 0 else "BUY"
-                        ts_order = {
-                            "symbol": self.symbol,
-                            "side": ts_side,
-                            "type": "STOP_MARKET",
-                            "quantity": abs(current_pos),
-                            "stop_loss": trailing["sl_price"],
-                            "tp_sl_mode": "PRICE",
-                            "reduce_only": True,
-                            "position_side": "BOTH",
-                        }
                         ts_resp = requests.post(
-                            f"{self.api_url}/api/order/tpsl",
-                            json=ts_order,
+                            f"{self.api_url}/api/order/conditional",
                             params={
-                                "strategy_name": self.strategy_name,
-                                "signal": "TRAILING_STOP_UPDATE",
+                                "symbol": self.symbol,
+                                "side": ts_side,
+                                "order_type": "STOP_MARKET",
+                                "stop_price": trailing["sl_price"],
+                                "close_position": True,
+                                "cancel_existing": True,
                             },
                             headers=self._headers,
                             timeout=10,

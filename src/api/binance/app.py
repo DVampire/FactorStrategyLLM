@@ -761,6 +761,43 @@ def create_app(
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Binance API error: {e}")
 
+    @app.post("/api/order/conditional", tags=["Order"])
+    async def place_conditional_order(
+        symbol: str = Query(..., description="Trading pair, e.g. BTCUSDT"),
+        side: str = Query(..., description="BUY or SELL"),
+        order_type: str = Query("STOP_MARKET", description="STOP_MARKET or TAKE_PROFIT_MARKET"),
+        stop_price: float = Query(..., description="Trigger price"),
+        quantity: Optional[float] = Query(None, description="Order quantity (omit for closePosition)"),
+        close_position: bool = Query(False, description="Close entire position"),
+        cancel_existing: bool = Query(True, description="Cancel existing TP/SL on this side first"),
+        session: TradingSession = Depends(get_session),
+    ):
+        """Place a conditional (algo) order — STOP_MARKET / TAKE_PROFIT_MARKET.
+
+        Mirrors the backtest's ``place_conditional_order`` path so trailing-stop
+        updates work identically in live and simulation.
+        """
+        fc = session.client
+        sym = symbol.upper()
+        try:
+            cancelled = []
+            if cancel_existing:
+                cancelled = fc._cancel_existing_tpsl(sym, side.upper())
+            result = fc.place_conditional_order(
+                symbol=sym,
+                side=side.upper(),
+                order_type=order_type,
+                stop_price=stop_price,
+                quantity=quantity,
+                close_position=close_position,
+            )
+            return {
+                "order": result,
+                "cancelled_old_orders": cancelled,
+            }
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Binance API error: {e}")
+
     # =======================================================================
     # Trade Log endpoints (per-session)
     # =======================================================================
