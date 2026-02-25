@@ -589,7 +589,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
     ema_entry_period:   int   = Field(default=100, description="入场确认 EMA（更敏感，用于更早确认趋势反转）")
     ema_slow_period:    int   = Field(default=200, description="EMA慢线，用于结构止损判断（更稳）")
     adx_period:         int   = Field(default=14)
-    adx_threshold:      float = Field(default=40.0, description="ADX 最低趋势强度阈值，40+ 才是真正强趋势")
+    adx_threshold:      float = Field(default=30.0, description="ADX 最低趋势强度阈值，30+ 即可入场评分（原40太高导致做多score永远不够）")
     adx_gate_min:       float = Field(default=25.0, description="ADX gate 最低门槛；低于此值趋势太弱，直接禁止开仓")
     adx_rsi_bypass_min: float = Field(default=60.0, description="ADX 超过该值时旁路 RSI 过滤；极端趋势中 RSI 超买/超卖不再有反转含义")
     adx_score_span:     float = Field(default=20.0, description="ADX 评分跨度；(adx-adx_threshold)/span 映射到 0~1")
@@ -617,10 +617,10 @@ class AdaptiveTrendFusionStrategy(Strategy):
     rsi_short_max:  float = Field(default=58.0, description="做空 RSI 上限（需有下行动能）")
 
     # ── Gate + Score 入场评分 ───────────────────────────────────────────
-    entry_score_threshold: float = Field(default=0.75, description="入场评分阈值；越高越保守，交易次数越少")
-    score_w_adx:           float = Field(default=0.45, description="评分权重：ADX 趋势强度")
+    entry_score_threshold: float = Field(default=0.65, description="入场评分阈值（原0.75配合旧权重导致做多不可能达标）")
+    score_w_adx:           float = Field(default=0.35, description="评分权重：ADX 趋势强度（原0.45太高，ADX<阈值时score天花板过低）")
     score_w_dist:          float = Field(default=0.35, description="评分权重：距离 EMA 的延伸程度(ATR归一化)")
-    score_w_rsi:           float = Field(default=0.20, description="评分权重：RSI 动能健康度")
+    score_w_rsi:           float = Field(default=0.30, description="评分权重：RSI 动能健康度（原0.20太低，提高让多空更均衡）")
     rsi_score_center_long: float = Field(default=52.0, description="RSI 评分中心（做多）")
     rsi_score_center_short:float = Field(default=48.0, description="RSI 评分中心（做空）")
     rsi_score_span:        float = Field(default=18.0, description="RSI 评分跨度；|rsi-center|/span 映射到 0~1")
