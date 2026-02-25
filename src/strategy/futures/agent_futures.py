@@ -71,10 +71,29 @@ _STRATEGY_PROFILES: Dict[str, Dict[str, str]] = {
     "adaptive_trend_fusion": {
         "style": "保守",
         "leverage": "5-10x",
-        "description": "多因子趋势跟踪策略。使用 EMA 趋势过滤 + 交叉、RSI、ADX、ATR、成交量放大等评分系统，追踪止损让盈利奔跑。",
-        "best_for": "明确的单向趋势行情（ADX > 20，EMA 排列清晰）。趋势越强、越持久，收益越好。",
-        "fails_when": "震荡横盘市（ADX < 15），会被反复假突破止损。急涨急跌的 V 形反转也容易吃满止损。",
-        "signal_pattern": "大部分时间 HOLD，等待条件严格满足才开仓。交易频率极低，HOLD 占比 95%+ 是正常的。",
+        "description": (
+            "自适应趋势融合策略，包含三条入场路径：\n"
+            "1) Trend-Follow：Supertrend(1m) 定方向，7 个因子（ADX/ATR/CHOP/MTF/EMA位置/EMA距离/RSI）"
+            "连续评分加权，总分超阈值才入场；内置追空末端保护（RSI 极端超卖 + 宏观 EMA 斜率不够陡时禁止追空）"
+            "和低位追空禁入（近期超卖且价格处于 2h 区间底部时禁止做空）。\n"
+            "2) Range/均值回归：CHOP ≥ 60 判定为震荡行情，独立评分（ADX低位 + ATR + EMA距离 + RSI极端 + EMA位置），"
+            "带宏观趋势过滤（EMA 斜率强下行时禁止抄底做多）。\n"
+            "3) Chase/极端动量追单：价格大幅偏离 EMA（≥6 ATR）+ 1m 插针或 5-bar 动量突破时快速追入，"
+            "使用独立的更紧 TP/SL 和最大持仓 bar 数限制。\n"
+            "出场：策略层 TP/SL（ROI%）+ ATR 波动率飙升退出 + 交易所层 STOP_MARKET/TAKE_PROFIT_MARKET 条件单双重保护。"
+        ),
+        "best_for": (
+            "明确的单向趋势行情（ADX > 25，Supertrend + MTF EMA 方向一致）。"
+            "趋势越强、越持久，收益越好。震荡行情下自动切换为均值回归子策略。"
+        ),
+        "fails_when": (
+            "长期窄幅横盘（CHOP 长时间处于 transition 区间 46~60），策略会频繁跳过不交易。"
+            "V 形急反转中可能因指标滞后而在末端追入被止损。"
+        ),
+        "signal_pattern": (
+            "大部分时间 HOLD，等待多因子评分严格满足才开仓。交易频率极低，HOLD 占比 95%+ 是正常的。"
+            "transition 制度期间（CHOP 介于趋势/震荡之间）完全不交易也是设计如此。"
+        ),
     },
     "mean_reversion": {
         "style": "平衡",
@@ -88,7 +107,7 @@ _STRATEGY_PROFILES: Dict[str, Dict[str, str]] = {
         "style": "超保守",
         "leverage": "2-3x",
         "description": "当资金费率绝对值超阈值时反向开仓收取费率。依赖 funding_rate 参数。",
-        "best_for": "资金费率极端时期（|funding_rate| > 0.01%），尤其是费率持续偏离时。",
+        "best_for": "资金费率极端时期（|funding_rate| > 0.0001），尤其是费率持续偏离时。",
         "fails_when": "费率极端但价格剧烈反向运动时（费率收入不足以覆盖价格损失）。费率快速回归正常时持仓无意义。",
         "signal_pattern": "交易非常稀少，大部分时间 HOLD 等待极端费率出现。",
     },
