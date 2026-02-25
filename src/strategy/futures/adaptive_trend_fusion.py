@@ -158,8 +158,20 @@ class FeatureEngine:
 
 class EnterController:
     """
-    Supertrend(1m) + MTF EMA(5m/15m) 方向一致 + ADX 强度 + RSI 区间四重确认。
-    内部维护平仓后的冷却计数器，避免同一价位反复进出。
+    多因子连续评分入场系统。
+
+    所有条件（ATR / CHOP / MTF / EMA位置 / dist / ADX / RSI）均转化为 0~1 连续分，
+    加权归一化后与阈值比较。没有硬 gate——弱信号不被直接拒绝，而是拉低总分；
+    只有总分不达标时才不开仓，赋予策略更均衡的多空机会。
+
+    流程：
+      § 1  守卫检查   — 冷却 / 已持仓（唯二硬条件，不参与评分）
+      § 2  特征解包   — 基础量计算、数据完整性检查
+      § 3  Chase 路径 — 极端动量快速追单（独立评分，绕过 §5-7）
+      § 4  Regime     — transition 期跳过（不明确方向不交易）
+      § 5  因子评分   — 7 个因子各自输出 0~1 连续分
+      § 6  加权合并   — 自动归一化，输出最终入场得分
+      § 7  方向确认   — Supertrend 定方向 + 得分阈值准入
     """
 
     def __init__(self, cfg: Any) -> None:
@@ -172,264 +184,422 @@ class EnterController:
         ts: TradeState = info["trade_state"]
 
         info["signal_direction"] = 0
-        info["entry_score"] = None
-        info["alpha_type"] = "none"
+        info["entry_score"]      = None
+        info["alpha_type"]       = "none"
 
-        # 冷却中
+        # ══════════════════════════════════════════════════════════════════
+        # § 1  守卫检查
+        #      冷却期 / 已持仓 → 直接跳过，不参与任何评分逻辑
+        # ══════════════════════════════════════════════════════════════════
         if self._cooldown > 0:
             self._cooldown -= 1
             return df, info
 
-        # 已持仓 → 不新开
         if ts.last_side != 0:
             return df, info
 
-        st_dir   = ft["supertrend_dir"]   # +1 / -1 / nan
-        adx      = ft["adx"]
-        rsi      = ft["rsi"]
-        atr      = ft["atr"]
-        chop     = ft["chop"]
-        roc_inv  = ft.get("roc", float("nan"))
-        ema_entry= ft.get("ema_entry", float("nan"))
-        ema_slow = ft["ema_slow"]
-        price    = ft["price"]
+        # ══════════════════════════════════════════════════════════════════
+        # § 2  特征解包 & 基础量计算
+        # ══════════════════════════════════════════════════════════════════
+        st_dir    = ft["supertrend_dir"]   # +1 / -1 / nan（Supertrend 方向锚）
+        adx       = ft["adx"]
+        rsi       = ft["rsi"]
+        atr       = ft["atr"]
+        chop      = ft["chop"]
+        roc_inv   = ft.get("roc", float("nan"))
+        ema_entry = ft.get("ema_entry", float("nan"))
+        ema_slow  = ft["ema_slow"]
+        price     = ft["price"]
 
+        # 任一核心指标未 warm-up → 不可交易
         if any(np.isnan(v) for v in [st_dir, adx, rsi, atr, chop, ema_entry, ema_slow]):
             return df, info
 
-        regime = str(info.get("regime") or "n/a")
+        regime  = str(info.get("regime") or "n/a")
+        mtf_5m  = int(info.get("mtf_5m_dir",  0))
+        mtf_15m = int(info.get("mtf_15m_dir", 0))
+
+        _atr     = float(atr) if float(atr) > 1e-12 else 1e-12
+        dist_atr = abs(float(price) - float(ema_entry)) / _atr
+        ema_gap  = float(price) - float(ema_entry)  # 正值 = 价格在 EMA 上方
+
+        # EMA 斜率（宏观趋势强弱）：用 ema_entry 作为“更敏感”的趋势代理
+        #  - 用于 Range 模式防止强下行里抄底做多（#4）
+        #  - 用于 Trend 模式防止极端超卖时继续追空（#5）
+        macro_lb = max(1, int(getattr(c, "macro_slope_lookback_bars", 60)))
+        macro_slope = float("nan")
+        try:
+            ema_col = f"ema_{c.ema_entry_period}"
+            if ema_col in df.columns and len(df) > macro_lb:
+                ema_prev = float(df[ema_col].iloc[-1 - macro_lb])
+                if not np.isnan(ema_prev):
+                    macro_slope = float(ema_entry) - ema_prev
+        except Exception:
+            pass
+        info["ema_entry_slope"] = float(macro_slope) if not np.isnan(macro_slope) else float("nan")
+
+        # 1m 即时涨跌幅（Chase 路径 & dist 分析用）
+        ret_1m = down_1m = up_1m = float("nan")
+        try:
+            c0, c1 = float(df["close"].iloc[-1]), float(df["close"].iloc[-2])
+            if c1 > 1e-12:
+                ret_1m  = c0 / c1 - 1.0
+                down_1m = float(df["low"].iloc[-1])  / c1 - 1.0
+                up_1m   = float(df["high"].iloc[-1]) / c1 - 1.0
+        except Exception:
+            pass
+        info["ret_1m"]  = ret_1m
+        info["down_1m"] = down_1m
+        info["up_1m"]   = up_1m
+        info["dist_atr"] = float(dist_atr)
+
+        # ROC → 5-bar 动量（chase 路径使用）
+        mom = float("nan")
+        if roc_inv and not np.isnan(float(roc_inv)) and abs(float(roc_inv)) > 1e-12:
+            mom = 1.0 / float(roc_inv) - 1.0
+        info["momentum"] = mom
 
         def _clip01(x: float) -> float:
             return 0.0 if x <= 0.0 else (1.0 if x >= 1.0 else x)
 
-        def _rsi_score(r: float, center: float, span: float) -> float:
-            return _clip01(1.0 - (abs(float(r) - float(center)) / max(1e-9, float(span))))
+        # ══════════════════════════════════════════════════════════════════
+        # § 3  Chase 快速追单（极端动量专属路径）
+        #
+        #   触发前提（硬性，保证只在真正极端行情时才进）：
+        #     · dist_atr >= chase_dist_atr_min   价格已大幅偏离 EMA
+        #     · down_1m / up_1m / |mom| 超过各自门槛（强烈单根动量）
+        #   满足前提后，用独立 chase_score 判断强度，通过即返回，
+        #   不走 §5-7 的常规多因子评分。
+        # ══════════════════════════════════════════════════════════════════
+        chase_enabled  = bool(getattr(c, "chase_enabled", True))
+        chase_dist_min = float(getattr(c, "chase_dist_atr_min", 6.0))
+        chase_dist_ok  = float(dist_atr) >= chase_dist_min
 
-        # ── Gate（制度/方向/风险闸门）──────────────────────────────────
-        # 1) ATR 够大（市场波动必须能覆盖手续费，否则不进场）
-        atr_ok = atr >= float(c.atr_min_usdt)
+        chase_down_ok = (not np.isnan(down_1m)) and down_1m <= -float(getattr(c, "chase_down_1m_min_pct", 0.0035))
+        chase_up_ok   = (not np.isnan(up_1m))   and up_1m   >=  float(getattr(c, "chase_up_1m_min_pct",   0.0035))
+        chase_mom_ok  = (not np.isnan(mom))      and abs(mom) >= float(getattr(c, "chase_mom_min_pct",     0.006))
+        chase_adx_ok  = (not bool(getattr(c, "chase_use_adx", False))
+                         or float(adx) >= float(getattr(c, "chase_adx_min", 25.0)))
 
-        # 2) 趋势闸门：CHOP 必须足够低（越小越趋势）
-        chop_ok = chop < float(c.chop_trend_max)
-
-        # 3) MTF 方向严格一致（0=数据不足，视为不通过）
-        mtf_5m  = int(info.get("mtf_5m_dir",  0))
-        mtf_15m = int(info.get("mtf_15m_dir", 0))
-
-        def _mtf_ok(direction: int) -> bool:
-            # strict: 5m & 15m 必须都同向
-            if bool(getattr(c, "mtf_strict", True)):
-                return mtf_5m == direction and mtf_15m == direction
-            # relaxed: 5m 必须同向；15m 不能反向（允许 0=数据不足 或同向）
-            return mtf_5m == direction and mtf_15m != -direction
-
-        # 4) 反转确认：价格必须站在 EMA_entry 同侧（更敏感，用于更早确认反转）
-        price_above_ema = price > ema_entry
-        price_below_ema = price < ema_entry
-
-        # 5) 不追极端：价格相对 EMA_slow 的距离不能过大（避免追涨杀跌被反打）
-        #    dist_atr = |price-ema_entry|/ATR
-        _atr = float(atr)
-        dist_atr = abs(float(price) - float(ema_entry)) / (_atr if _atr > 1e-12 else 1e-12)
-        ema_dist_ok = dist_atr <= float(c.max_ema_dist_atr)
-
-        # 6) ADX 最低门槛：太弱的趋势直接不交易（评分只负责“强弱排序”）
-        adx_gate_ok = adx >= float(c.adx_gate_min)
-
-        # ── Score（强弱连续评分）───────────────────────────────────────
-        # ADX：超过 adx_threshold 越多分越高（span 控制“上满分”的宽度）
-        adx_span = max(1e-9, float(c.adx_score_span))
-        s_adx = _clip01((float(adx) - float(c.adx_threshold)) / adx_span)
-
-        # dist_atr：越接近 EMA 越好，超过 max_ema_dist_atr 记 0 分
-        s_dist = _clip01(1.0 - (float(dist_atr) / max(1e-9, float(c.max_ema_dist_atr))))
-
-        s_rsi_long  = _rsi_score(rsi, float(c.rsi_score_center_long),  float(c.rsi_score_span))
-        s_rsi_short = _rsi_score(rsi, float(c.rsi_score_center_short), float(c.rsi_score_span))
-
-        w_adx  = float(c.score_w_adx)
-        w_dist = float(c.score_w_dist)
-        w_rsi  = float(c.score_w_rsi)
-        w_sum  = max(1e-9, (w_adx + w_dist + w_rsi))
-
-        score_long  = (w_adx * s_adx + w_dist * s_dist + w_rsi * s_rsi_long)  / w_sum
-        score_short = (w_adx * s_adx + w_dist * s_dist + w_rsi * s_rsi_short) / w_sum
-
-        # ── Fast Chase（快速追涨/追跌）：只在极端动量时允许追单 ─────────────
-        # roc_inv = close.shift(w) / close  → return_w = close/close.shift(w) - 1 = (1/roc_inv) - 1
-        mom = float("nan")
-        if roc_inv and not np.isnan(float(roc_inv)) and abs(float(roc_inv)) > 1e-12:
-            mom = (1.0 / float(roc_inv)) - 1.0
-        info["momentum"] = mom
-        info["dist_atr"] = float(dist_atr)
+        # Chase 评分 = 1m 插针幅度(45%) + 5-bar 动量(35%) + EMA 距离(20%)
+        s_c_1m  = _clip01(
+            (max(abs(down_1m) if not np.isnan(down_1m) else 0.0,
+                 abs(up_1m)   if not np.isnan(up_1m)   else 0.0)
+             - float(getattr(c, "chase_down_1m_min_pct", 0.0035)))
+            / max(1e-9, float(getattr(c, "chase_1m_span", 0.01)))
+        )
+        s_c_mom = (_clip01((abs(mom) - float(getattr(c, "chase_mom_min_pct", 0.006)))
+                           / max(1e-9, float(getattr(c, "chase_mom_span", 0.015))))
+                   if not np.isnan(mom) else 0.0)
+        s_c_dst = _clip01((float(dist_atr) - chase_dist_min)
+                          / max(1e-9, float(getattr(c, "chase_dist_span", 6.0))))
+        chase_score = 0.45 * s_c_1m + 0.35 * s_c_mom + 0.20 * s_c_dst
 
         def _mtf_relaxed_ok(direction: int) -> bool:
             return mtf_5m == direction and mtf_15m != -direction
 
-        # 计算 1m 即时涨跌幅（比 ADX/ROC 更及时，适合追单）
-        ret_1m = float("nan")
-        down_1m = float("nan")
-        up_1m = float("nan")
-        try:
-            c0 = float(df["close"].iloc[-1])
-            c1 = float(df["close"].iloc[-2])
-            if c1 > 1e-12:
-                ret_1m = (c0 / c1) - 1.0
-                lo = float(df["low"].iloc[-1])
-                hi = float(df["high"].iloc[-1])
-                down_1m = (lo / c1) - 1.0
-                up_1m = (hi / c1) - 1.0
-        except Exception:
-            pass
-        info["ret_1m"] = ret_1m
-        info["down_1m"] = down_1m
-        info["up_1m"] = up_1m
-
-        chase_enabled = bool(getattr(c, "chase_enabled", True))
-        chase_dist_min = float(getattr(c, "chase_dist_atr_min", 4.5))
-        chase_dist_ok = float(dist_atr) >= chase_dist_min
-
-        # 动量门槛：满足任一即可（1m 突发 或 5m 走势）
-        # 用 high/low 相对前收的幅度捕捉“插针式崩盘/拉升”（close-to-close 会漏掉）
-        chase_down_ok = (not np.isnan(down_1m)) and (down_1m <= -float(getattr(c, "chase_down_1m_min_pct", 0.0035)))
-        chase_up_ok = (not np.isnan(up_1m)) and (up_1m >= float(getattr(c, "chase_up_1m_min_pct", 0.0035)))
-        chase_mom_ok = (not np.isnan(mom)) and (abs(mom) >= float(getattr(c, "chase_mom_min_pct", 0.006)))
-
-        # ADX 可选：默认不作为硬 gate（崩盘初期 ADX 往往滞后偏低）
-        if bool(getattr(c, "chase_use_adx", False)):
-            chase_adx_ok = float(adx) >= float(getattr(c, "chase_adx_min", 25.0))
-        else:
-            chase_adx_ok = True
-
-        # chase 评分：ret_1m + mom + dist 越大越高（0~1）
-        if not np.isnan(down_1m) and down_1m < 0:
-            s_down = _clip01((abs(down_1m) - float(getattr(c, "chase_down_1m_min_pct", 0.0035))) / max(1e-9, float(getattr(c, "chase_1m_span", 0.01))))
-        else:
-            s_down = 0.0
-        if not np.isnan(up_1m) and up_1m > 0:
-            s_up = _clip01((abs(up_1m) - float(getattr(c, "chase_up_1m_min_pct", 0.0035))) / max(1e-9, float(getattr(c, "chase_1m_span", 0.01))))
-        else:
-            s_up = 0.0
-        s_mom = _clip01((abs(mom) - float(getattr(c, "chase_mom_min_pct", 0.006))) / max(1e-9, float(getattr(c, "chase_mom_span", 0.015)))) if not np.isnan(mom) else 0.0
-        s_dist = _clip01((float(dist_atr) - chase_dist_min) / max(1e-9, float(getattr(c, "chase_dist_span", 6.0))))
-        chase_score = (0.45 * max(s_down, s_up) + 0.35 * s_mom + 0.20 * s_dist)
-
-        chase_rsi_long_ok = rsi <= float(getattr(c, "chase_rsi_long_max", 75.0))
-        chase_rsi_short_ok = rsi >= float(getattr(c, "chase_rsi_short_min", 25.0))
-
         if chase_enabled and chase_dist_ok and (chase_down_ok or chase_up_ok or chase_mom_ok) and chase_adx_ok:
-            if (chase_down_ok or (not np.isnan(mom) and mom < 0.0 and chase_mom_ok)):
-                chase_short_gate = (
-                    (not bool(c.long_only))
-                    and st_dir == -1.0
-                    and _mtf_relaxed_ok(-1)
-                    and chase_rsi_short_ok
-                )
-                if chase_short_gate and chase_score >= float(getattr(c, "chase_score_threshold", 0.60)):
-                    info["signal_direction"] = -1
-                    info["entry_score"] = float(chase_score)
-                    info["alpha_type"] = "chase"
-                    return df, info
-            if (chase_up_ok or (not np.isnan(mom) and mom > 0.0 and chase_mom_ok)):
-                chase_long_gate = (
-                    st_dir == 1.0
-                    and _mtf_relaxed_ok(1)
-                    and chase_rsi_long_ok
-                )
-                if chase_long_gate and chase_score >= float(getattr(c, "chase_score_threshold", 0.60)):
-                    info["signal_direction"] = 1
-                    info["entry_score"] = float(chase_score)
-                    info["alpha_type"] = "chase"
-                    return df, info
+            rsi_ok_long  = rsi <= float(getattr(c, "chase_rsi_long_max",  75.0))
+            rsi_ok_short = rsi >= float(getattr(c, "chase_rsi_short_min", 25.0))
+            thr_chase    = float(getattr(c, "chase_score_threshold", 0.60))
 
-        # 如果是 transition，直接不交易（避免制度不明时反复进出）
+            if (chase_down_ok or (not np.isnan(mom) and mom < 0.0 and chase_mom_ok)):
+                if (not bool(c.long_only)) and st_dir == -1.0 and _mtf_relaxed_ok(-1) and rsi_ok_short:
+                    if chase_score >= thr_chase:
+                        info["signal_direction"] = -1
+                        info["entry_score"]      = float(chase_score)
+                        info["alpha_type"]       = "chase"
+                        return df, info
+            if (chase_up_ok or (not np.isnan(mom) and mom > 0.0 and chase_mom_ok)):
+                if st_dir == 1.0 and _mtf_relaxed_ok(1) and rsi_ok_long:
+                    if chase_score >= thr_chase:
+                        info["signal_direction"] = 1
+                        info["entry_score"]      = float(chase_score)
+                        info["alpha_type"]       = "chase"
+                        return df, info
+
+        # ══════════════════════════════════════════════════════════════════
+        # § 4  Regime 过滤
+        #      transition 区间：CHOP 介于趋势/震荡之间，指标互相矛盾，放弃
+        # ══════════════════════════════════════════════════════════════════
         if regime == "transition":
             return df, info
 
-        # ── Regime switch: trend-follow vs mean-reversion ───────────────
+        # ══════════════════════════════════════════════════════════════════
+        # § 5  多因子连续评分（0 ~ 1，无硬 gate）
+        #
+        #   设计原则：
+        #     · 弱信号不清零，只是降低分值；
+        #     · 单一因子偏弱可被其余因子补偿；
+        #     · 只有加权总分不达阈值时才拒绝入场。
+        # ══════════════════════════════════════════════════════════════════
+
+        # ── 5a. ADX 趋势强度分 ─────────────────────────────────────────
+        #   < adx_gate_min       : 0.0（趋势太弱，完全不支持）
+        #   gate_min ~ threshold : 0.0 → 0.5 线性（弱趋势小分，但不清零）
+        #   threshold ~ +span    : 0.5 → 1.0 线性（强趋势满分）
+        adx_gate = float(c.adx_gate_min)
+        adx_thr  = float(c.adx_threshold)
+        adx_span = max(1e-9, float(c.adx_score_span))
+        if float(adx) < adx_gate:
+            s_adx = 0.0
+        elif float(adx) < adx_thr:
+            s_adx = 0.5 * (float(adx) - adx_gate) / max(1e-9, adx_thr - adx_gate)
+        else:
+            s_adx = _clip01(0.5 + 0.5 * (float(adx) - adx_thr) / adx_span)
+
+        # ── 5b. ATR 波动充裕分 ────────────────────────────────────────
+        #   < 0.5×atr_min : 0.0（波动极小，手续费都覆盖不了）
+        #   0.5× ~ 1.0×   : 0.0 → 0.5 线性（偏弱，仍给低分）
+        #   1.0× ~ 2.0×   : 0.5 → 1.0 线性（理想波动区间）
+        atr_min = float(c.atr_min_usdt)
+        if float(atr) < atr_min * 0.5:
+            s_atr = 0.0
+        elif float(atr) < atr_min:
+            s_atr = 0.5 * (float(atr) - atr_min * 0.5) / max(1e-9, atr_min * 0.5)
+        else:
+            s_atr = _clip01(0.5 + 0.5 * (float(atr) - atr_min) / max(1e-9, atr_min))
+
+        # ── 5c. CHOP 趋势纯净分 ───────────────────────────────────────
+        #   <= chop_trend_max (46) : 1.0（干净单向趋势）
+        #   >= chop_range_min (60) : 0.0（纯震荡，趋势跟踪失效）
+        #   中间过渡区              : 线性插值（不是 0/1 切换）
+        chop_lo, chop_hi = float(c.chop_trend_max), float(c.chop_range_min)
+        if float(chop) <= chop_lo:
+            s_chop = 1.0
+        elif float(chop) >= chop_hi:
+            s_chop = 0.0
+        else:
+            s_chop = _clip01(1.0 - (float(chop) - chop_lo) / max(1e-9, chop_hi - chop_lo))
+
+        # ── 5d. MTF 方向一致分 ────────────────────────────────────────
+        #   5m + 15m 均同向  : 1.0（多框架共振，最强确认）
+        #   5m 同向，15m 中立: 0.6（数据不足，给较高分）
+        #   5m 同向，15m 反向: 0.3（低框架顺势但高框架反对，给低分但不清零）
+        #   5m 反向          : 0.0（短周期已逆势，无支持）
+        def _s_mtf(direction: int) -> float:
+            if mtf_5m != direction:
+                return 0.0
+            if mtf_15m == direction:
+                return 1.0
+            if mtf_15m == 0:
+                return 0.6
+            return 0.3  # mtf_15m == -direction
+
+        # ── 5e. EMA 方向位置分 ────────────────────────────────────────
+        #   价格在正确方向偏离 > 0.1 ATR : 0.5 → 1.0（偏离越大越确认趋势）
+        #   价格在 EMA ±0.1 ATR 内       : 0.5（刚穿越，给中性分）
+        #   价格在错误方向               : 0.0（方向性否定）
+        def _s_ema_pos(direction: int) -> float:
+            signed = (ema_gap / _atr) * direction  # > 0 = 价格在期望方向
+            if signed > 0.1:
+                return _clip01(0.5 + 0.5 * signed / max(1e-9, float(c.max_ema_dist_atr)))
+            if signed >= -0.1:
+                return 0.5
+            return 0.0
+
+        # ── 5f. EMA 距离甜点分 ────────────────────────────────────────
+        #   过近 (< 0.3 ATR)     : 0.3（偏离不足，追踪空间小）
+        #   上升段 0.3 → mid ATR : 0.3 → 1.0 线性
+        #   甜点 mid ~ max_dist  : 1.0（最佳入场偏离区间）
+        #   过远 > max_dist      : 1.0 → 0.0 线性（追单反打风险上升）
+        dist_lo  = 0.3
+        dist_max = float(c.max_ema_dist_atr)
+        dist_mid = dist_max * 0.5
+        if float(dist_atr) < dist_lo:
+            s_dist = 0.3
+        elif float(dist_atr) <= dist_mid:
+            s_dist = _clip01(0.3 + 0.7 * (float(dist_atr) - dist_lo) / max(1e-9, dist_mid - dist_lo))
+        elif float(dist_atr) <= dist_max:
+            s_dist = 1.0
+        else:
+            s_dist = _clip01(1.0 - (float(dist_atr) - dist_max) / max(1e-9, dist_max))
+
+        # ── 5g. RSI 动能健康分 ────────────────────────────────────────
+        #   偏离中心值（多=52 / 空=48）越远分越低；
+        #   ADX 极强时旁路（极端趋势中 RSI 超买/超卖无反转含义，给固定 0.8）
+        adx_bypass_rsi = adx >= float(c.adx_rsi_bypass_min)
+
+        def _s_rsi(center: float) -> float:
+            if adx_bypass_rsi:
+                return 0.8  # 极强趋势中 RSI 不再主导，给偏高固定分
+            return _clip01(1.0 - abs(float(rsi) - center) / max(1e-9, float(c.rsi_score_span)))
+
+        # ══════════════════════════════════════════════════════════════════
+        # § 6  加权合并 → 最终入场得分
+        #
+        #   权重从配置读取，运行时自动归一化（无需保证配置里加和=1）。
+        #   可通过调整权重改变各因子重要性，不影响阈值语义。
+        # ══════════════════════════════════════════════════════════════════
+        w_adx     = float(c.score_w_adx)
+        w_atr     = float(getattr(c, "score_w_atr",     0.10))
+        w_chop    = float(getattr(c, "score_w_chop",    0.15))
+        w_mtf     = float(getattr(c, "score_w_mtf",     0.20))
+        w_ema_pos = float(getattr(c, "score_w_ema_pos", 0.15))
+        w_dist    = float(c.score_w_dist)
+        w_rsi     = float(c.score_w_rsi)
+        w_total   = max(1e-9, w_adx + w_atr + w_chop + w_mtf + w_ema_pos + w_dist + w_rsi)
+
+        # ══════════════════════════════════════════════════════════════════
+        # § 7  方向确认 & 阈值准入（按 Regime 分流）
+        #
+        #   Trend 路径：Supertrend 方向锚定 → 对该方向计算 §5 各因子分 → 合并
+        #   Range 路径：均值回归专用评分（ADX 低 + EMA 偏离 + RSI 极端）
+        # ══════════════════════════════════════════════════════════════════
+
         if regime == "range":
-            # mean-reversion：只在 ADX 低的震荡里做（避免逆势抄底抄顶）
-            mr_adx_ok = float(adx) <= float(c.mr_adx_max)
-            mr_atr_ok = float(atr) >= float(c.mr_atr_min_usdt)
-            # 距离均值必须足够大才入场（否则没利润空间覆盖手续费）
-            mr_dist_ok = float(dist_atr) >= float(c.mr_entry_dist_atr)
+            # ── Range 子策略：均值回归多因子评分 ─────────────────────
+            #   做多：价格显著低于 EMA_slow（超卖 → 期待回归均值）
+            #   做空：价格显著高于 EMA_slow（超买 → 期待回归均值）
 
-            # 震荡做多：价格显著低于 EMA_slow 且 RSI 偏低（超卖）
-            mr_long_gate = (
-                mr_adx_ok
-                and mr_atr_ok
-                and mr_dist_ok
-                and price < ema_slow
-                and float(c.mr_rsi_long_max) >= float(rsi)
-            )
-            # 震荡做空：价格显著高于 EMA_slow 且 RSI 偏高（超买）
-            mr_short_gate = (
-                (not bool(c.long_only))
-                and mr_adx_ok
-                and mr_atr_ok
-                and mr_dist_ok
-                and price > ema_slow
-                and float(rsi) >= float(c.mr_rsi_short_min)
+            # MR-a. ADX 低位分（震荡做法要求 ADX 不能过高）
+            #   <= mr_adx_max (25) : 1.0（ADX 低，纯震荡最理想）
+            #   > mr_adx_max       : 线性衰减至 0（趋势化风险增加）
+            s_mr_adx = (_clip01(1.0 - (float(adx) - float(c.mr_adx_max)) / max(1e-9, 10.0))
+                        if float(adx) > float(c.mr_adx_max) else 1.0)
+
+            # MR-b. ATR 充裕分（防止波动太小无利润空间，逻辑同 5b）
+            mr_atr_min = float(c.mr_atr_min_usdt)
+            if float(atr) < mr_atr_min * 0.5:
+                s_mr_atr = 0.0
+            elif float(atr) < mr_atr_min:
+                s_mr_atr = 0.5 * (float(atr) - mr_atr_min * 0.5) / max(1e-9, mr_atr_min * 0.5)
+            else:
+                s_mr_atr = _clip01(0.5 + 0.5 * (float(atr) - mr_atr_min) / max(1e-9, mr_atr_min))
+
+            # MR-c. EMA 距离分（偏离 EMA_slow 越大，回归空间越充足）
+            s_mr_dist = _clip01(
+                (float(dist_atr) - float(c.mr_entry_dist_atr))
+                / max(1e-9, float(c.mr_dist_span))
             )
 
-            # 震荡评分：距离越大分越高（更有回归空间），RSI 越极端分越高
-            s_mr_dist = _clip01((float(dist_atr) - float(c.mr_entry_dist_atr)) / max(1e-9, float(c.mr_dist_span)))
-            # RSI 极端：long 想更低、short 想更高
-            s_mr_rsi_long = _clip01((float(c.mr_rsi_long_max) - float(rsi)) / max(1e-9, float(c.mr_rsi_span)))
+            # MR-d. RSI 极端分（越超卖/超买，回归概率越高）
+            s_mr_rsi_long  = _clip01((float(c.mr_rsi_long_max)  - float(rsi)) / max(1e-9, float(c.mr_rsi_span)))
             s_mr_rsi_short = _clip01((float(rsi) - float(c.mr_rsi_short_min)) / max(1e-9, float(c.mr_rsi_span)))
 
-            w_d = float(c.mr_score_w_dist)
-            w_r = float(c.mr_score_w_rsi)
-            w_s = max(1e-9, w_d + w_r)
-            mr_score_long = (w_d * s_mr_dist + w_r * s_mr_rsi_long) / w_s
-            mr_score_short = (w_d * s_mr_dist + w_r * s_mr_rsi_short) / w_s
+            # MR-e. EMA 方向位置分（做多期望价格低于 EMA_slow；做空期望高于）
+            ema_slow_gap   = float(price) - float(ema_slow)
+            s_mr_pos_long  = _clip01((-ema_slow_gap) / max(1e-9, _atr))
+            s_mr_pos_short = _clip01(  ema_slow_gap  / max(1e-9, _atr))
 
-            if mr_long_gate and mr_score_long >= float(c.mr_entry_score_threshold):
+            w_d  = float(c.mr_score_w_dist)
+            w_r  = float(c.mr_score_w_rsi)
+            w_ma = float(getattr(c, "mr_score_w_adx", 0.15))
+            w_mt = float(getattr(c, "mr_score_w_atr", 0.10))
+            w_mp = float(getattr(c, "mr_score_w_pos", 0.20))
+            w_mr = max(1e-9, w_d + w_r + w_ma + w_mt + w_mp)
+
+            mr_score_long  = (w_d * s_mr_dist + w_r * s_mr_rsi_long
+                              + w_ma * s_mr_adx + w_mt * s_mr_atr + w_mp * s_mr_pos_long)  / w_mr
+            mr_score_short = (w_d * s_mr_dist + w_r * s_mr_rsi_short
+                              + w_ma * s_mr_adx + w_mt * s_mr_atr + w_mp * s_mr_pos_short) / w_mr
+
+            # 宏观趋势过滤（仅作用于 Range/MR）：强下行不抄底做多；强上行不逆势做空
+            mr_macro_block = float(getattr(c, "mr_macro_slope_block_usdt", 150.0))
+            if (mr_macro_block > 0) and (not np.isnan(macro_slope)):
+                if float(macro_slope) <= -mr_macro_block:
+                    mr_score_long = -1.0
+                elif float(macro_slope) >= mr_macro_block:
+                    mr_score_short = -1.0
+
+            thr_mr = float(c.mr_entry_score_threshold)
+            if mr_score_long >= thr_mr:
                 info["signal_direction"] = 1
-                info["entry_score"] = float(mr_score_long)
-                info["alpha_type"] = "range"
-            elif mr_short_gate and mr_score_short >= float(c.mr_entry_score_threshold):
+                info["entry_score"]      = float(mr_score_long)
+                info["alpha_type"]       = "range"
+            elif (not bool(c.long_only)) and mr_score_short >= thr_mr:
                 info["signal_direction"] = -1
-                info["entry_score"] = float(mr_score_short)
-                info["alpha_type"] = "range"
+                info["entry_score"]      = float(mr_score_short)
+                info["alpha_type"]       = "range"
 
         else:
-            # trend-follow：原 gate + score
-            # ADX 极强时旁路 RSI（极端趋势中 RSI 超买/超卖失去反转含义）
-            adx_bypass_rsi = adx >= float(c.adx_rsi_bypass_min)
-            rsi_long_ok = adx_bypass_rsi or (float(c.rsi_long_min) <= rsi <= float(c.rsi_long_max))
-            rsi_short_ok = adx_bypass_rsi or (float(c.rsi_short_min) <= rsi <= float(c.rsi_short_max))
+            # ── Trend-Follow 多因子评分 ───────────────────────────────
+            #   Supertrend 作为方向锚：+1 → 考虑做多，-1 → 考虑做空。
+            #   方向相关因子（MTF / EMA位置 / RSI中心）按方向参数化后统一计算。
+            #   选分值更高的方向（通常每 bar Supertrend 只有一个方向）。
 
-            long_gate = (
-                st_dir == 1.0
-                and _mtf_ok(1)
-                and atr_ok
-                and chop_ok
-                and ema_dist_ok
-                and adx_gate_ok
-                and price_above_ema
-                and rsi_long_ok
-            )
-            short_gate = (
-                (not bool(c.long_only))
-                and st_dir == -1.0
-                and _mtf_ok(-1)
-                and atr_ok
-                and chop_ok
-                and ema_dist_ok
-                and adx_gate_ok
-                and price_below_ema
-                and rsi_short_ok
-            )
+            # 追空末端保护（仅影响 Trend 做空）：极端超卖 + 宏观下行不足时禁止追空（#5）
+            if float(st_dir) == -1.0:
+                # 反弹追空保护：RSI 从超卖急反弹、且 1m/动量转正时，禁止“回抽一脚”追空
+                # 目的：过滤 2/24 03:53 这类先跌后弹、指标一致但位置很差的追空单
+                rb_win = max(1, int(getattr(c, "tf_short_rebound_window_bars", 20)))
+                rb_min_rsi = float(getattr(c, "tf_short_rebound_min_rsi", 30.0))
+                rb_curr_rsi = float(getattr(c, "tf_short_rebound_curr_rsi_min", 42.0))
+                rb_ret_1m = float(getattr(c, "tf_short_rebound_ret_1m_min", 0.0005))
+                rb_mom = float(getattr(c, "tf_short_rebound_mom_min", 0.0))
 
-            if long_gate and score_long >= float(c.entry_score_threshold):
-                info["signal_direction"] = 1
-                info["entry_score"] = float(score_long)
-                info["alpha_type"] = "trend"
-            elif short_gate and score_short >= float(c.entry_score_threshold):
-                info["signal_direction"] = -1
-                info["entry_score"] = float(score_short)
-                info["alpha_type"] = "trend"
+                rsi_col = f"rsi_{c.rsi_period}"
+                rsi_min_recent = float("nan")
+                try:
+                    if rsi_col in df.columns and len(df) >= rb_win:
+                        recent = df[rsi_col].iloc[-rb_win:]
+                        rsi_min_recent = float(np.nanmin(recent.values))
+                except Exception:
+                    pass
+
+                # 低位追空禁入：最近窗口出现过超卖（min RSI 低），且价格仍处于近 2 小时区间的低位
+                # 目的：过滤 2/24 03:54、2/25 03:25 这类“接近局部低点还继续追空”的单子
+                low_lb = max(1, int(getattr(c, "tf_short_lowpos_lookback_bars", 120)))
+                low_pos_max = float(getattr(c, "tf_short_lowpos_max", 0.28))
+                low_rsi_min = float(getattr(c, "tf_short_lowpos_min_rsi_recent", 30.0))
+                try:
+                    if (not np.isnan(rsi_min_recent)) and float(rsi_min_recent) <= low_rsi_min and len(df) >= low_lb:
+                        lo = float(np.nanmin(df["low"].iloc[-low_lb:].values))
+                        hi = float(np.nanmax(df["high"].iloc[-low_lb:].values))
+                        if hi > lo:
+                            pos_in_range = (float(price) - lo) / (hi - lo)
+                            if pos_in_range <= low_pos_max:
+                                return df, info
+                except Exception:
+                    pass
+
+                if (
+                    (not np.isnan(rsi_min_recent))
+                    and float(rsi_min_recent) <= rb_min_rsi
+                    and float(rsi) >= rb_curr_rsi
+                    and (not np.isnan(ret_1m)) and float(ret_1m) >= rb_ret_1m
+                    and (not np.isnan(mom)) and float(mom) >= rb_mom
+                ):
+                    return df, info
+
+                ex_rsi_max = float(getattr(c, "tf_exhaust_rsi_short_max", 25.0))
+                ex_slope_weak_down = float(getattr(c, "tf_exhaust_slope_weak_down_usdt", 150.0))
+                if (float(rsi) <= ex_rsi_max) and (np.isnan(macro_slope) or float(macro_slope) > -ex_slope_weak_down):
+                    return df, info
+
+            best_dir   = 0
+            best_score = float(c.entry_score_threshold) - 1e-9
+
+            for direction in (1, -1):
+                if direction == -1 and bool(c.long_only):
+                    continue
+                if float(st_dir) != float(direction):
+                    continue  # Supertrend 方向不符，该方向不评分
+
+                s_mtf_val     = _s_mtf(direction)
+                s_ema_pos_val = _s_ema_pos(direction)
+                rsi_center    = (float(c.rsi_score_center_long) if direction == 1
+                                 else float(c.rsi_score_center_short))
+                s_rsi_val     = _s_rsi(rsi_center)
+
+                total_score = (
+                    w_adx     * s_adx          +
+                    w_atr     * s_atr           +
+                    w_chop    * s_chop          +
+                    w_mtf     * s_mtf_val       +
+                    w_ema_pos * s_ema_pos_val   +
+                    w_dist    * s_dist          +
+                    w_rsi     * s_rsi_val
+                ) / w_total
+
+                if total_score > best_score:
+                    best_dir   = direction
+                    best_score = total_score
+
+            if best_dir != 0:
+                info["signal_direction"] = best_dir
+                info["entry_score"]      = float(best_score)
+                info["alpha_type"]       = "trend"
 
         return df, info
 
@@ -618,12 +788,59 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
     # ── Gate + Score 入场评分 ───────────────────────────────────────────
     entry_score_threshold: float = Field(default=0.65, description="入场评分阈值（原0.75配合旧权重导致做多不可能达标）")
-    score_w_adx:           float = Field(default=0.35, description="评分权重：ADX 趋势强度（原0.45太高，ADX<阈值时score天花板过低）")
-    score_w_dist:          float = Field(default=0.35, description="评分权重：距离 EMA 的延伸程度(ATR归一化)")
-    score_w_rsi:           float = Field(default=0.30, description="评分权重：RSI 动能健康度（原0.20太低，提高让多空更均衡）")
+    score_w_adx:           float = Field(default=0.35, description="评分权重：ADX 趋势强度")
+    score_w_atr:           float = Field(default=0.10, description="评分权重：ATR 波动充裕度（新增）")
+    score_w_chop:          float = Field(default=0.15, description="评分权重：CHOP 趋势纯净度（新增，替代原 chop 硬 gate）")
+    score_w_mtf:           float = Field(default=0.20, description="评分权重：MTF 方向一致性（新增，替代原 _mtf_ok 硬 gate）")
+    score_w_ema_pos:       float = Field(default=0.15, description="评分权重：EMA 方向位置分（新增，替代原 price_above/below_ema 硬 gate）")
+    score_w_dist:          float = Field(default=0.35, description="评分权重：EMA 距离甜点分")
+    score_w_rsi:           float = Field(default=0.30, description="评分权重：RSI 动能健康度")
     rsi_score_center_long: float = Field(default=52.0, description="RSI 评分中心（做多）")
     rsi_score_center_short:float = Field(default=48.0, description="RSI 评分中心（做空）")
     rsi_score_span:        float = Field(default=18.0, description="RSI 评分跨度；|rsi-center|/span 映射到 0~1")
+
+    # ── 宏观趋势/末端追单保护（定点修补 #4/#5）──────────────────────────
+    macro_slope_lookback_bars: int = Field(default=60, description="EMA_entry 斜率回看 bars（宏观趋势强弱代理）")
+    tf_exhaust_rsi_short_max: float = Field(
+        default=25.0,
+        description="趋势跟踪追空末端保护：RSI 低于该值视为极端超卖（配合宏观斜率过滤）",
+    )
+    tf_exhaust_slope_weak_down_usdt: float = Field(
+        default=150.0,
+        description="趋势跟踪追空末端保护：当 EMA_entry 在 lookback 内下行不足(斜率 > -该值) 时，禁止在极端超卖继续追空",
+    )
+    tf_short_rebound_window_bars: int = Field(
+        default=20,
+        description="趋势跟踪追空反弹保护：回看 RSI 最近 N 根的最小值，用于识别“超卖急反弹后追空”",
+    )
+    tf_short_rebound_min_rsi: float = Field(
+        default=30.0,
+        description="趋势跟踪追空反弹保护：若最近窗口内 RSI 低于该值，视为出现过超卖",
+    )
+    tf_short_rebound_curr_rsi_min: float = Field(
+        default=42.0,
+        description="趋势跟踪追空反弹保护：当前 RSI 高于该值，视为从超卖明显反弹",
+    )
+    tf_short_rebound_ret_1m_min: float = Field(
+        default=0.0005,
+        description="趋势跟踪追空反弹保护：1m 收盘回升幅度阈值（避免在反弹回抽中追空）",
+    )
+    tf_short_rebound_mom_min: float = Field(
+        default=0.0,
+        description="趋势跟踪追空反弹保护：动量(roc)为正的最小阈值；动量转正时更易出现反弹延续",
+    )
+    tf_short_lowpos_lookback_bars: int = Field(
+        default=120,
+        description="低位追空禁入：用于计算近 N 根(bar)的价格区间位置（默认 120=近2小时）",
+    )
+    tf_short_lowpos_max: float = Field(
+        default=0.28,
+        description="低位追空禁入：若价格处于近 N 根区间的底部 x 分位（<=该值），且近期出现过超卖，则禁止追空",
+    )
+    tf_short_lowpos_min_rsi_recent: float = Field(
+        default=30.0,
+        description="低位追空禁入：最近 rebound_window 内 RSI 最小值 <= 该阈值，视为出现过超卖",
+    )
 
     # ── Range(震荡) 子策略参数：Mean-Reversion ─────────────────────────
     mr_adx_max:             float = Field(default=25.0, description="震荡子策略：ADX 上限；高于此值认为可能趋势化，禁止逆势均值回归")
@@ -634,8 +851,15 @@ class AdaptiveTrendFusionStrategy(Strategy):
     mr_rsi_long_max:        float = Field(default=38.0, description="震荡做多：RSI 必须 <= 该值（超卖）")
     mr_rsi_short_min:       float = Field(default=62.0, description="震荡做空：RSI 必须 >= 该值（超买）")
     mr_rsi_span:            float = Field(default=12.0, description="震荡 RSI 评分跨度")
-    mr_score_w_dist:        float = Field(default=0.65, description="震荡评分权重：距离")
-    mr_score_w_rsi:         float = Field(default=0.35, description="震荡评分权重：RSI 极端程度")
+    mr_macro_slope_block_usdt: float = Field(
+        default=150.0,
+        description="震荡子策略宏观过滤：EMA_entry 斜率绝对值超过该值时，仅允许顺宏观方向的 MR（强下行不抄底做多）",
+    )
+    mr_score_w_dist:        float = Field(default=0.40, description="震荡评分权重：EMA 距离（回归空间）")
+    mr_score_w_rsi:         float = Field(default=0.25, description="震荡评分权重：RSI 极端程度")
+    mr_score_w_adx:         float = Field(default=0.15, description="震荡评分权重：ADX 低位分（新增，震荡要求 ADX 低）")
+    mr_score_w_atr:         float = Field(default=0.10, description="震荡评分权重：ATR 充裕分（新增）")
+    mr_score_w_pos:         float = Field(default=0.20, description="震荡评分权重：EMA_slow 方向位置分（新增，替代原 price>/<ema_slow 硬 gate）")
 
     # 震荡子策略出场 ROI（更小更快）
     range_tp_roi_pct:       float = Field(default=6.0, description="震荡子策略硬止盈：保证金 ROI %")
