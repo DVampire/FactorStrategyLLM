@@ -140,7 +140,7 @@ class FuturesOrderWithTPSLRequest(BaseModel):
     position_side: PositionSide = Field(PositionSide.BOTH, description="Position side for hedge mode")
     reduce_only: Optional[bool] = Field(None, description="Reduce-only flag")
     leverage: Optional[int] = Field(None, ge=1, le=125, description="Leverage (1-125), auto-set before order")
-    margin_type: Optional[str] = Field("ISOLATED", description="ISOLATED or CROSSED, auto-set before order")
+    margin_type: Optional[str] = Field(None, description="ISOLATED or CROSSED, auto-set before order")
     tp_sl_mode: TPSLMode = Field(TPSLMode.PRICE, description="PRICE / ROI / PNL")
     take_profit: Optional[float] = Field(None, description="TP value")
     stop_loss: Optional[float] = Field(None, description="SL value")

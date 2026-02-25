@@ -166,9 +166,9 @@ def main():
                 "side": "BUY",
                 "quantity": 0.002,
                 "leverage": 5,
-                "take_profit": 2.0,
-                "stop_loss": -1.0,
-                "tp_sl_mode": "ROI",
+                "take_profit": 68000.0,
+                "stop_loss": 64000.0,
+                "tp_sl_mode": "PRICE",
             },
             expect_keys=["main_order"],
         ):
