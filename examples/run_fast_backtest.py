@@ -887,7 +887,7 @@ def generate_report(
 
 def parse_args():
     p = argparse.ArgumentParser(description="快速回测 (FastSimClient, 全内存)")
-    p.add_argument("--strategy", "-s", default="adaptive_trend_fusion",
+    p.add_argument("--strategy", "-s", default="momentum_breakout",
                     choices=list(STRATEGIES.keys()))
     p.add_argument("--start", default="2026-02-16T00:00:00")
     p.add_argument("--end", default="2026-02-25T12:00:00")

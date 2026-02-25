@@ -1,5 +1,5 @@
 """
-动量突破策略 (Momentum Breakout) — v3
+动量突破策略 (Momentum Breakout) — v5 简化版
 适用市场：Binance USDT-M 永续合约（默认 BTCUSDT）
 
 ═══════════════════════════════════════════════════════════════════════
@@ -7,66 +7,55 @@
 ═══════════════════════════════════════════════════════════════════════
   FeatureEngine → EnterController → ExitController → PositionSizer → OrderRouter
 
-  · FeatureEngine    提取 BB / MACD / ADX / ATR / EMA / OBV / RSI / MFI / ROC 等指标，
-                     计算 Keltner Channel Squeeze 状态
-  · EnterController  前置硬性门控（BB 突破 + KC Squeeze + ATR + EMA 趋势）+
-                     多因子评分系统（≥ 3.5 分方可入场）
-  · ExitController   两阶段退出（追踪止损 / 固定 TP+SL）+ 最大持仓时间 + 风控状态管理
-  · PositionSizer    按 risk_per_trade / ATR 止损距离计算下单数量
+  · FeatureEngine    提取 BB / ADX / ATR / EMA / TTM Squeeze / BBWidth / ROC 等指标
+  · EnterController  前置门控（ATR 活跃度 + TTM Squeeze + BBWidth 分位压缩 + BB 突破 + 放量）+
+                     4 因子评分系统（≥ 2.5 分方可入场）+ EMA 趋势过滤
+  · ExitController   保证金 ROI% 止盈止损 + ATR 波动率飙升退出 + 最大持仓时间
+  · PositionSizer    保证金百分比仓位计算: notional = equity × margin_pct × leverage
   · OrderRouter      信号合并、附加 TP/SL 条件单、构建最终订单
 
 ═══════════════════════════════════════════════════════════════════════
 入场逻辑
 ═══════════════════════════════════════════════════════════════════════
 
-  前置硬性条件（必须全部通过）:
-    1. BB 外轨突破（price > BB_upper 或 price < BB_lower）
-    2. KC-BB Squeeze 在最近 3 bar 内发生过
-    3. ATR ≥ ATR_MA × 0.85 且 ATR 正在扩张（squeeze 释放阶段）
-    4. ATR 绝对值在 [atr_entry_min, atr_entry_max] 区间内
-    5. BB 突破新鲜度（最近 N bar 内价格曾在 BB 内部）
-    6. BB 超涨/超跌过滤（偏离 BB 外轨 ≤ bb_extension_max × ATR）
-    7. 不追价过滤（偏离 EMA50 ≤ max_chase_pct）
-    8. EMA50/200 双均线方向与入场方向一致
+  前置门控（必须全部通过）:
+    1. ATR ≥ ATR_MA × 0.85 且 ATR 正在扩张（squeeze 释放阶段）
+    2. TTM Squeeze 在最近 5 bar 内发生过（波动率压缩期）
+    3. BBWidth 落在近 N bar 的低分位（例如 20% 分位）→ 只做“真压缩”
+    4. BB 外轨突破（price > BB_upper 或 price < BB_lower）
+    5. 成交量 ≥ 1.5× 均值（无量突破不入场）
 
-  评分（需 ≥ 3.5 分，满分 5.0）:
+  评分（需 ≥ 2.5 分，满分 3.0）:
     - BB 突破确认                             → 1.0 分
     - 成交量 > 1.5× 均值                      → 0.5 分
-    - OBV 斜率方向一致                         → 0.5 分
-    - MACD 柱状图方向一致且递增               → 1.0 分
-    - RSI > 55 (做多) / < 45 (做空)           → 0.5 分
-    - ROC(5) > 0.4%（p93-p95 级别动量）       → 0.5 分
-    - MFI > 50 (做多) / < 50 (做空)           → 0.5 分
-    - ADX > 20 + DI 方向一致                  → 0.5 分
+    - ROC 动量方向一致且增强                  → 1.0 分
+    - ADX > 25 + DI 方向一致                  → 0.5 分
+
+  方向过滤:
+    - EMA200 价格位置过滤（做多需 price > EMA200）
+    - EMA50/200 双均线趋势一致性过滤
 
 ═══════════════════════════════════════════════════════════════════════
-出场逻辑（两种模式可选）
+出场逻辑
 ═══════════════════════════════════════════════════════════════════════
 
-  模式 A — 固定 TP+SL（默认，use_trailing_stop_mode=False）:
-    · SL = 1.5× ATR，TP = 3.0× ATR → R:R = 2.0
-    · 由交易所条件单（STOP_MARKET / TAKE_PROFIT_MARKET）执行
-
-  模式 B — 策略层追踪止损（use_trailing_stop_mode=True）:
-    · Phase 1: 等待盈利 ≥ 2.0× ATR 激活追踪
-    · Phase 2: 追踪最高/最低价，回撤 1.2× ATR 即止盈
-    · 保底 TP: 4× ATR（极端跳空保护）
-
-  通用:
-    · 最大持仓 120 bar（2 小时）→ 强制平仓
+  三条退出规则（任一触发即 CLOSE）:
+    1. TP/SL — 保证金 ROI% 硬止盈止损（默认 TP=6%，SL=3%）
+    2. ATR 波动率飙升 — 当前 ATR > 入场 ATR × 2.5，市场失控强制退出
+    3. 最大持仓 120 bar（2 小时）→ 强制平仓
 
 ═══════════════════════════════════════════════════════════════════════
 风控
 ═══════════════════════════════════════════════════════════════════════
-  · 亏损冷却 20 bar / 盈利冷却 8 bar
+  · 亏损冷却 60 bar / 盈利冷却 30 bar
   · 连续 2 次亏损 → 暂停 200 bar（3.3 小时）
   · close_then_wait 反向冷却 60 bar
-  · long_only 模式（默认开启）：禁用所有空头信号
+  · 双向交易（long_only 默认关闭）
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -77,7 +66,7 @@ from src.strategy.types import Strategy
 from src.factor import factor_manager
 from src.strategy.futures._utils import (
     PRICE_COL, VOL_COL, DEFAULT_TAKER_FEE, safe_float,
-    calc_position_size, build_order, compute_trailing_stop, build_factors_json,
+    build_factors_json,
 )
 
 
@@ -95,10 +84,17 @@ class TradeState:
     loss_pause_bars:   int             = 0
     last_position:     float           = 0.0
     entry_price:       Optional[float] = None
-    best_price:        Optional[float] = None
-    trailing_active:   bool            = False
+    entry_leverage:    int             = 1
+    entry_atr:         float           = 0.0
     reverse_cooldown:  int             = 0
+    pending_fill:      bool            = False
     tpsl_closed:       bool            = False
+
+    def update_from_fill(self, fill_price: float, leverage: int) -> None:
+        """成交回报到达后由 caller 调用。"""
+        self.entry_price = float(fill_price)
+        self.entry_leverage = max(1, int(leverage))
+        self.pending_fill = False
 
 
 # ===========================================================================
@@ -106,7 +102,7 @@ class TradeState:
 # ===========================================================================
 
 class FeatureEngine:
-    """从 DataFrame 提取 BB / MACD / ADX / ATR / EMA / OBV / RSI / MFI / ROC，
+    """从 DataFrame 提取 BB / MACD / ADX / ATR / EMA / Volume，
     并计算 Keltner Channel Squeeze 状态。"""
 
     def __init__(self, cfg: Any) -> None:
@@ -136,52 +132,41 @@ class FeatureEngine:
         price = float(df[PRICE_COL].iloc[-1])
         atr = _last(f"atr_{c.atr_period}")
 
-        # OBV 斜率方向（比 SMA 均值更灵敏）
-        obv_bull = obv_bear = False
-        if "obv" in df.columns and len(df) > c.obv_slope_period:
-            obv_now = _last("obv", 0.0)
-            n = min(c.obv_slope_period, len(df) - 1)
-            obv_prev = safe_float(df["obv"].iloc[-n - 1])
-            obv_bull = obv_now > obv_prev
-            obv_bear = obv_now < obv_prev
+        # TTM Squeeze + BBWidth + ROC
+        squeeze_on_col = f"squeeze_on_{c.squeeze_period}"
+        squeeze_mom_col = f"squeeze_mom_{c.squeeze_period}"
+        bb_width_col = f"bb_width_{c.bb_width_period}"
+        roc_col = f"roc_{c.roc_window}"
 
-        # KC-BB Squeeze 状态序列
-        bb_mid_col = f"bb_middle_{c.bb_period}"
         had_recent_squeeze = False
-        if bb_mid_col in df.columns and len(df) >= c.squeeze_recent_bars + 1:
-            bb_upper_s = df[f"bb_upper_{c.bb_period}"]
-            bb_lower_s = df[f"bb_lower_{c.bb_period}"]
-            bb_mid_s = df[bb_mid_col]
-            atr_s = df[f"atr_{c.atr_period}"]
-            kc_upper_s = bb_mid_s + c.kc_atr_mult * atr_s
-            kc_lower_s = bb_mid_s - c.kc_atr_mult * atr_s
-            squeeze_s = (bb_upper_s < kc_upper_s) & (bb_lower_s > kc_lower_s)
-            recent_n = min(c.squeeze_recent_bars, len(squeeze_s))
-            had_recent_squeeze = bool(squeeze_s.iloc[-recent_n:].any())
+        if squeeze_on_col in df.columns and len(df) >= c.squeeze_recent_bars + 1:
+            squeeze_on_s = df[squeeze_on_col].astype(float)
+            recent_n = min(int(c.squeeze_recent_bars), len(squeeze_on_s))
+            had_recent_squeeze = bool((squeeze_on_s.iloc[-recent_n:] > 0.0).any())
 
-        # ROC → price_change_pct
-        roc_val = _last(f"roc_{c.roc_period}", 1.0)
-        price_change_pct = (1.0 - roc_val) * 100 if roc_val > 0 else 0.0
+        roc_ratio = _last(roc_col, float("nan"))
+        roc_ratio_prev = _prev(roc_col, float("nan"))
+        eps = 1e-12
+        roc_mom = (1.0 / (roc_ratio + eps) - 1.0) if not np.isnan(roc_ratio) else 0.0
+        roc_mom_prev = (1.0 / (roc_ratio_prev + eps) - 1.0) if not np.isnan(roc_ratio_prev) else 0.0
 
         info["features"] = {
-            "price":           price,
-            "atr":             atr,
-            "atr_prev":        _prev(f"atr_{c.atr_period}"),
-            "bb_upper":        _last(f"bb_upper_{c.bb_period}"),
-            "bb_lower":        _last(f"bb_lower_{c.bb_period}"),
-            "macd_hist":       _last("macd_hist", 0.0),
-            "macd_hist_prev":  _prev("macd_hist", 0.0),
-            "adx":             _last(f"adx_{c.adx_period}", 15.0),
-            "plus_di":         _last(f"plus_di_{c.adx_period}", 0.0),
-            "minus_di":        _last(f"minus_di_{c.adx_period}", 0.0),
-            "rsi":             _last(f"rsi_{c.rsi_period}", 50.0),
-            "mfi":             _last(f"mfi_{c.mfi_period}", 50.0),
-            "obv_bull":        obv_bull,
-            "obv_bear":        obv_bear,
-            "ema_slow":        _last(f"ema_{c.ema_trend_period}", 0.0),
-            "ema_fast":        _last(f"ema_{c.ema_fast_period}", 0.0),
-            "price_change_pct": price_change_pct,
+            "price":              price,
+            "atr":                atr,
+            "atr_prev":           _prev(f"atr_{c.atr_period}"),
+            "bb_upper":           _last(f"bb_upper_{c.bb_period}"),
+            "bb_lower":           _last(f"bb_lower_{c.bb_period}"),
+            "adx":                _last(f"adx_{c.adx_period}", 15.0),
+            "plus_di":            _last(f"plus_di_{c.adx_period}", 0.0),
+            "minus_di":           _last(f"minus_di_{c.adx_period}", 0.0),
+            "ema_slow":           _last(f"ema_{c.ema_trend_period}", 0.0),
+            "ema_fast":           _last(f"ema_{c.ema_fast_period}", 0.0),
             "had_recent_squeeze": had_recent_squeeze,
+            "squeeze_on":         _last(squeeze_on_col, 0.0),
+            "squeeze_mom":        _last(squeeze_mom_col, 0.0),
+            "bb_width":           _last(bb_width_col, float("nan")),
+            "roc_mom":            float(roc_mom),
+            "roc_mom_prev":       float(roc_mom_prev),
         }
         return df, info
 
@@ -196,9 +181,8 @@ class EnterController:
 
     流程：
       § 1  守卫检查   — 冷却 / 暂停 / 已持仓 / 反向冷却
-      § 2  门控检查   — ATR 活跃度 / ATR 绝对值窗口 / KC-BB Squeeze / BB 突破 /
-                        BB 新鲜度 / BB 超涨超跌 / 不追价
-      § 3  多因子评分 — 8 项因子累加（满分 5.0）
+      § 2  门控检查   — ATR 活跃度 / TTM Squeeze / BBWidth 分位压缩 / BB 突破 / 放量
+      § 3  多因子评分 — 4 项因子累加（满分 3.0）
       § 4  EMA 趋势过滤 + 方向确认
     """
 
@@ -245,7 +229,7 @@ class EnterController:
         # § 2  门控检查
         # ══════════════════════════════════════════════════════════════
 
-        # ── ATR 活跃度门控 ────────────────────────────────────────
+        # ── ATR 活跃度（ATR expanding + above floor）──────────────
         if c.atr_filter_enabled and len(df) >= c.atr_filter_period + 1:
             atr_series = df[f"atr_{c.atr_period}"]
             atr_ma = float(atr_series.iloc[-c.atr_filter_period:].mean())
@@ -255,17 +239,30 @@ class EnterController:
             if not (atr_above_floor and atr_expanding):
                 return df, info
 
-        # ── ATR 绝对值窗口 ───────────────────────────────────────
-        if c.atr_entry_min > 0 and atr < c.atr_entry_min:
-            return df, info
-        if c.atr_entry_max > 0 and atr > c.atr_entry_max:
-            return df, info
-
-        # ── KC-BB Squeeze ────────────────────────────────────────
+        # ── TTM Squeeze（压缩期）────────────────────────────────
         if not ft["had_recent_squeeze"]:
             return df, info
 
-        # ── BB 突破前置条件 ──────────────────────────────────────
+        # ── BBWidth 分位压缩门控（只做“真压缩”）──────────────────
+        if c.bb_width_gate_enabled:
+            bw = float(ft.get("bb_width", float("nan")))
+            if np.isnan(bw):
+                return df, info
+
+            bw_col = f"bb_width_{c.bb_width_period}"
+            lookback = int(c.bb_width_lookback)
+            if bw_col not in df.columns or lookback <= 0 or len(df) < lookback + 2:
+                return df, info
+
+            hist = df[bw_col].astype(float).iloc[-lookback - 1:-1].dropna()
+            if len(hist) < max(20, int(lookback * 0.5)):
+                return df, info
+
+            thr = float(hist.quantile(float(c.bb_width_quantile)))
+            if bw > thr:
+                return df, info
+
+        # ── BB 突破 ──────────────────────────────────────────────
         bb_upper = ft["bb_upper"]
         bb_lower = ft["bb_lower"]
         bb_bull_break = price > bb_upper
@@ -273,93 +270,52 @@ class EnterController:
         if not bb_bull_break and not bb_bear_break:
             return df, info
 
-        # ── BB 突破新鲜度 ────────────────────────────────────────
-        if c.bb_freshness_bars > 0 and len(df) > c.bb_freshness_bars + 1:
-            n = min(c.bb_freshness_bars, len(df) - 1)
-            prev_close = df[PRICE_COL].iloc[-n - 1:-1]
-            prev_upper = df[f"bb_upper_{c.bb_period}"].iloc[-n - 1:-1]
-            prev_lower = df[f"bb_lower_{c.bb_period}"].iloc[-n - 1:-1]
-            was_inside = ((prev_close <= prev_upper) & (prev_close >= prev_lower)).any()
-            if not was_inside:
+        # ── squeeze_mom 方向过滤（可选，用于减少假突破）───────────
+        if c.squeeze_mom_filter_enabled:
+            sm = float(ft.get("squeeze_mom", 0.0))
+            if bb_bull_break and sm <= 0:
+                return df, info
+            if bb_bear_break and sm >= 0:
                 return df, info
 
-        # ── BB 超涨/超跌过滤 ────────────────────────────────────
-        if c.bb_extension_max > 0 and atr > 0:
-            if bb_bull_break and price > bb_upper + c.bb_extension_max * atr:
-                return df, info
-            if bb_bear_break and price < bb_lower - c.bb_extension_max * atr:
-                return df, info
+        # ── 成交量放大门控 ─────────────────────────────────────
+        vol_surging = False
+        if VOL_COL in df.columns and len(df) > c.vol_lookback + 1:
+            volumes = df[VOL_COL].astype(float)
+            curr_vol = safe_float(volumes.iloc[-1])
+            vol_avg = float(volumes.iloc[-c.vol_lookback - 1:-1].mean())
+            vol_surging = vol_avg > 0 and curr_vol >= vol_avg * c.vol_surge_mult
 
-        # ── 不追价过滤 ──────────────────────────────────────────
-        ema_fast = ft["ema_fast"]
-        if c.use_no_chase_filter and ema_fast > 0:
-            if bb_bull_break:
-                chase = (price - ema_fast) / ema_fast
-                if chase > c.max_chase_pct:
-                    return df, info
-            if bb_bear_break:
-                chase = (ema_fast - price) / ema_fast
-                if chase > c.max_chase_pct:
-                    return df, info
+        if c.vol_gate_enabled and not vol_surging:
+            return df, info
 
         # ══════════════════════════════════════════════════════════════
-        # § 3  多因子评分（满分 5.0，阈值 min_entry_score）
+        # § 3  多因子评分（满分 3.0，阈值 min_entry_score）
         # ══════════════════════════════════════════════════════════════
 
         bull_score = 0.0
         bear_score = 0.0
 
-        # [1] BB 突破（已确认通过前置条件）
+        # [1] BB 突破确认（1.0 分）
         if bb_bull_break:
             bull_score += 1.0
         if bb_bear_break:
             bear_score += 1.0
 
         # [2] 成交量放大（0.5 分）
-        if VOL_COL in df.columns and len(df) > c.vol_lookback + 1:
-            volumes = df[VOL_COL].astype(float)
-            curr_vol = safe_float(volumes.iloc[-1])
-            vol_avg = float(volumes.iloc[-c.vol_lookback - 1:-1].mean())
-            if vol_avg > 0 and curr_vol >= vol_avg * c.vol_surge_mult:
-                bull_score += 0.5
-                bear_score += 0.5
-
-        # [3] OBV 趋势（0.5 分）
-        if ft["obv_bull"]:
+        if vol_surging:
             bull_score += 0.5
-        if ft["obv_bear"]:
             bear_score += 0.5
 
-        # [4] MACD 方向一致且递增（1.0 分）
-        macd_hist = ft["macd_hist"]
-        macd_hist_prev = ft["macd_hist_prev"]
-        if macd_hist > 0 and macd_hist > macd_hist_prev:
+        # [3] ROC 动量方向一致且增强（1.0 分）
+        roc_mom = float(ft.get("roc_mom", 0.0))
+        roc_mom_prev = float(ft.get("roc_mom_prev", 0.0))
+        if roc_mom > 0 and roc_mom > roc_mom_prev:
             bull_score += 1.0
-        if macd_hist < 0 and macd_hist < macd_hist_prev:
+        if roc_mom < 0 and roc_mom < roc_mom_prev:
             bear_score += 1.0
 
-        # [5] RSI 动量（0.5 分）
-        rsi = ft["rsi"]
-        if rsi > c.rsi_long_threshold:
-            bull_score += 0.5
-        if rsi < c.rsi_short_threshold:
-            bear_score += 0.5
-
-        # [6] ROC 加速（0.5 分）
-        pcp = ft["price_change_pct"]
-        if pcp > c.roc_threshold:
-            bull_score += 0.5
-        if pcp < -c.roc_threshold:
-            bear_score += 0.5
-
-        # [7] MFI 资金流向（0.5 分）
-        mfi = ft["mfi"]
-        if mfi > c.mfi_long_threshold:
-            bull_score += 0.5
-        if mfi < c.mfi_short_threshold:
-            bear_score += 0.5
-
-        # [8] ADX 趋势强度 + DI 方向（0.5 分）
+        # [4] ADX 趋势强度 + DI 方向（0.5 分）
         adx = ft["adx"]
         if adx > c.adx_threshold:
             plus_di = ft["plus_di"]
@@ -374,6 +330,7 @@ class EnterController:
         # § 4  EMA 趋势过滤 + 方向确认
         # ══════════════════════════════════════════════════════════════
 
+        ema_fast = ft["ema_fast"]
         ema_slow = ft["ema_slow"]
         htf_bull = ema_fast > 0 and ema_slow > 0 and ema_fast > ema_slow
         htf_bear = ema_fast > 0 and ema_slow > 0 and ema_fast < ema_slow
@@ -407,11 +364,10 @@ class EnterController:
 
 class ExitController:
     """
-    持仓管理 & 风控:
-      1. 最大持仓时间 → 强制平仓
-      2. 两阶段追踪止损（use_trailing_stop_mode=True 时）
-      3. 保底 TP（跳空等极端情况）
-      4. 盈亏推断 → 冷却/暂停状态更新
+    出场信号（任一条件触发即 CLOSE）：
+      1. TP/SL — 保证金 ROI% 硬止盈止损（安全网）
+      2. ATR 波动率飙升 — 当前 ATR > N × 入场 ATR，市场失控
+      3. 最大持仓 bar 数 → 强制平仓
     """
 
     def __init__(self, cfg: Any) -> None:
@@ -445,20 +401,14 @@ class ExitController:
                 ts.loss_pause_bars = 0
                 ts.cooldown_remaining = c.win_cooldown_bars
 
-        if current_pos != 0 and ts.last_position == 0:
-            ts.best_price = None
-            ts.trailing_active = False
-        elif old_exited:
-            ts.best_price = None
+        if old_exited:
             ts.entry_price = None
-            ts.trailing_active = False
+            ts.entry_atr = 0.0
 
-        # 检测 TP/SL 外部平仓
         ts.tpsl_closed = old_exited and ts.last_position != 0.0
         ts.last_position = current_pos
 
     def __call__(self, df: pd.DataFrame, info: Dict) -> Tuple[pd.DataFrame, Dict]:
-        c = self._c
         ts: TradeState = info["trade_state"]
         curr_side = int(info["curr_side"])
 
@@ -468,45 +418,41 @@ class ExitController:
             return df, info
 
         ft = info["features"]
-        price = ft["price"]
-        atr = ft["atr"]
-
-        # ── 最大持仓 → 平仓 ──────────────────────────────────
-        if ts.hold_bars >= c.max_hold_bars:
-            info["exit_signal"] = float(-curr_side)
-            return df, info
-
-        # ── 两阶段追踪止损（仅 use_trailing_stop_mode=True 时由策略层管理）──
-        if c.use_trailing_stop_mode and ts.entry_price is not None and atr > 0:
-            if curr_side == 1:
-                unrealized = price - ts.entry_price
-            else:
-                unrealized = ts.entry_price - price
-
-            if not ts.trailing_active:
-                if unrealized >= c.trailing_activation * atr:
-                    ts.trailing_active = True
-                    if ts.best_price is None:
-                        ts.best_price = price
-                elif unrealized >= c.atr_tp_multiplier * atr:
-                    info["exit_signal"] = float(-curr_side)
-                    return df, info
-
-            if ts.trailing_active:
-                if curr_side == 1:
-                    if ts.best_price is None or price > ts.best_price:
-                        ts.best_price = price
-                    trail_sl = ts.best_price - c.trailing_atr_mult * atr
-                    if price <= trail_sl and ts.hold_bars >= c.min_hold_bars:
-                        info["exit_signal"] = float(-curr_side)
-                else:
-                    if ts.best_price is None or price < ts.best_price:
-                        ts.best_price = price
-                    trail_sl = ts.best_price + c.trailing_atr_mult * atr
-                    if price >= trail_sl and ts.hold_bars >= c.min_hold_bars:
-                        info["exit_signal"] = float(-curr_side)
-
+        info["exit_signal"] = self._check(
+            self._c, ts, curr_side, ft["price"], ft["atr"],
+        )
         return df, info
+
+    def _check(self, c, ts: TradeState, curr_side: int,
+               price: float, atr: float) -> Optional[float]:
+        if ts.entry_price is None or ts.entry_price <= 0:
+            return None
+
+        close_sig = -float(curr_side)
+
+        # ── 1. TP/SL (ROI%) ───────────────────────────────────────
+        pnl_pct = (price - ts.entry_price) / ts.entry_price * curr_side
+        roi = pnl_pct * max(1, ts.entry_leverage)
+
+        tp = float(c.tp_roi_pct) / 100.0
+        sl = float(c.sl_roi_pct) / 100.0
+
+        if roi >= tp:
+            return close_sig
+        if roi <= -sl:
+            return close_sig
+
+        # ── 2. 最大持仓 → 强制平仓 ───────────────────────────────
+        if ts.hold_bars >= c.max_hold_bars:
+            return close_sig
+
+        # ── 3. ATR 波动率飙升 ─────────────────────────────────────
+        if (ts.entry_atr > 0 and not np.isnan(atr)
+                and float(c.vol_spike_atr_mult) > 0):
+            if atr > ts.entry_atr * float(c.vol_spike_atr_mult):
+                return close_sig
+
+        return None
 
 
 # ===========================================================================
@@ -514,25 +460,42 @@ class ExitController:
 # ===========================================================================
 
 class PositionSizer:
-    """按 risk_per_trade / ATR 止损距离计算下单数量。"""
+    """
+    保证金百分比仓位计算
+      notional = equity × margin_pct × leverage
+      quantity = notional / price
+    """
 
     def __init__(self, cfg: Any) -> None:
         self._c = cfg
 
     def __call__(self, df: pd.DataFrame, info: Dict) -> Tuple[pd.DataFrame, Dict]:
-        c = self._c
+        c      = self._c
         equity = float(info.get("equity") or 0.0)
-        price = info["features"]["price"]
-        atr = info["features"]["atr"]
+        price  = info["features"]["price"]
 
-        sizing = calc_position_size(
-            equity=equity, price=price, atr=atr,
-            risk_pct=c.risk_per_trade, atr_sl_mult=c.atr_sl_multiplier,
-            min_leverage=c.min_leverage, max_leverage=c.max_leverage,
-            min_notional_pct=c.min_notional_pct, max_notional_pct=c.max_notional_pct,
-            min_quantity=c.min_quantity, quantity_precision=c.quantity_precision,
-        )
-        info["sizing"] = sizing
+        lev = max(1, min(int(c.leverage or 1), int(c.max_leverage)))
+
+        if equity <= 0 or price <= 0:
+            info["sizing"] = {
+                "quantity": 0.0, "leverage": lev,
+                "notional": 0.0, "margin_usdt": 0.0,
+            }
+            return df, info
+
+        pct      = max(0.0, float(c.margin_pct or 0.0))
+        notional = equity * pct * float(lev)
+        quantity = notional / price
+        quantity = max(quantity, float(c.min_quantity))
+        quantity = round(quantity, int(c.quantity_precision))
+        notional = quantity * price
+
+        info["sizing"] = {
+            "quantity":    float(quantity),
+            "leverage":    lev,
+            "notional":    float(notional),
+            "margin_usdt": float(notional / lev if lev > 0 else 0.0),
+        }
         return df, info
 
 
@@ -541,15 +504,15 @@ class PositionSizer:
 # ===========================================================================
 
 class MomentumBreakoutStrategy(Strategy):
-    """动量突破策略 — 波动率压缩突破 + 策略层追踪止损。"""
+    """动量突破策略 — 波动率压缩突破 + 4 因子评分 + ROI% TP/SL + ATR 波动率退出。"""
 
     # ── 策略元信息 ────────────────────────────────────────────
     name: str = Field(default="momentum_breakout", description="策略名称")
     description: str = Field(
-        default="动量突破策略 — 波动率压缩突破、策略层追踪止损",
+        default="动量突破策略 v6 — TTM Squeeze + BBWidth 分位压缩 + ROC 动量确认 + ROI% TP/SL",
     )
     factor_names: List[str] = Field(
-        default=["bb", "macd", "roc", "atr", "adx", "ema", "rsi", "obv", "mfi"],
+        default=["bb", "ttm_squeeze", "bb_width", "roc", "atr", "adx", "ema"],
     )
 
     # ── 交易参数 ──────────────────────────────────────────────
@@ -558,90 +521,66 @@ class MomentumBreakoutStrategy(Strategy):
     min_quantity: float = Field(default=0.02)
 
     # ── 仓位管理 ──────────────────────────────────────────────
-    risk_per_trade: float = Field(default=0.02, description="每笔风险 2% 权益")
-    atr_sl_multiplier: float = Field(default=1.5, description="止损 = 1.5× ATR")
-    atr_tp_multiplier: float = Field(default=3.0, description="固定 TP = 3.0× ATR")
-    use_trailing_stop_mode: bool = Field(
-        default=False,
-        description="False = 固定 TP+SL（R:R=2.0）；True = 策略内追踪止损管理退出",
+    leverage: int = Field(default=5, description="杠杆倍数")
+    max_leverage: int = Field(default=10, description="杠杆上限")
+    margin_pct: float = Field(
+        default=0.5,
+        description="每笔保证金占净值比例；notional = equity × margin_pct × leverage",
     )
-    trailing_activation: float = Field(default=2.0, description="盈利 ≥ 2.0× ATR 后激活追踪")
-    trailing_atr_mult: float = Field(default=1.2, description="追踪止损间距 = 1.2× ATR")
-    min_leverage: int = Field(default=5)
-    max_leverage: int = Field(default=10)
-    min_notional_pct: float = Field(default=1.0)
-    max_notional_pct: float = Field(default=1.0)
     fee_rate: float = Field(default=DEFAULT_TAKER_FEE)
 
-    # ── Squeeze / Keltner Channel ─────────────────────────────
+    # ── 止盈止损（保证金 ROI%）+ 波动率 ──────────────────────
+    tp_roi_pct: float = Field(default=20.0, description="止盈: 保证金 ROI 达到 20%（5x杠杆≈价格变动4%）")
+    sl_roi_pct: float = Field(default=10.0, description="止损: 保证金 ROI 亏损 10%（5x杠杆≈价格变动2%）")
+    vol_spike_atr_mult: float = Field(default=3.5, description="ATR 飙升退出: 当前ATR > 入场ATR × 3.5")
+
+    # ── 压缩/蓄势（TTM Squeeze + BBWidth 分位）─────────────────
     bb_period: int = Field(default=20)
-    kc_atr_mult: float = Field(default=1.5, description="KC = BB_middle ± kc_atr_mult × ATR")
-    squeeze_recent_bars: int = Field(default=3, description="最近 3 bar 内发生过 squeeze 即可")
-    bb_freshness_bars: int = Field(default=2, description="BB 突破新鲜度窗口")
+    squeeze_period: int = Field(default=20, description="TTM Squeeze 周期")
+    squeeze_recent_bars: int = Field(default=5, description="最近 N bar 内出现过 squeeze_on 即可")
+    squeeze_mom_filter_enabled: bool = Field(default=True, description="使用 squeeze_mom 做突破方向过滤")
 
-    # ── MACD ──────────────────────────────────────────────────
-    macd_fast: int = Field(default=12)
-    macd_slow: int = Field(default=26)
-    macd_signal: int = Field(default=9)
+    bb_width_period: int = Field(default=20, description="BBWidth 周期")
+    bb_width_gate_enabled: bool = Field(default=True, description="BBWidth 分位压缩作为前置门控")
+    bb_width_lookback: int = Field(default=240, description="BBWidth 分位统计回看窗口（bar）")
+    bb_width_quantile: float = Field(default=0.2, description="低分位阈值（例如 0.2 表示 20% 分位）")
 
-    # ── ROC ───────────────────────────────────────────────────
-    roc_period: int = Field(default=5)
-    roc_threshold: float = Field(default=0.4, description="ROC 阈值 (%)，5-bar > 0.4% ≈ p93-p95")
+    # ── ROC 动量确认 ───────────────────────────────────────────
+    roc_window: int = Field(default=10, description="ROC 窗口（bar）")
 
     # ── ATR & 活跃度 ─────────────────────────────────────────
     atr_period: int = Field(default=14)
     atr_filter_enabled: bool = Field(default=True)
     atr_filter_period: int = Field(default=20)
     atr_filter_slack: float = Field(default=0.85, description="ATR ≥ ATR_MA × 0.85")
-    atr_entry_min: float = Field(default=70.0, description="ATR 绝对值下限(USD)")
-    atr_entry_max: float = Field(default=120.0, description="ATR 绝对值上限(USD)")
 
     # ── ADX ───────────────────────────────────────────────────
     adx_period: int = Field(default=14)
-    adx_threshold: float = Field(default=20.0)
+    adx_threshold: float = Field(default=25.0)
 
     # ── 成交量 ────────────────────────────────────────────────
     vol_lookback: int = Field(default=20)
     vol_surge_mult: float = Field(default=1.5)
-
-    # ── OBV ───────────────────────────────────────────────────
-    obv_ma_period: int = Field(default=21)
-    obv_slope_period: int = Field(default=5, description="OBV 斜率回看周期")
-
-    # ── RSI ───────────────────────────────────────────────────
-    rsi_period: int = Field(default=14)
-    rsi_long_threshold: float = Field(default=55.0, description="做多需 RSI > 55")
-    rsi_short_threshold: float = Field(default=45.0, description="做空需 RSI < 45")
-
-    # ── MFI ───────────────────────────────────────────────────
-    mfi_period: int = Field(default=14)
-    mfi_long_threshold: float = Field(default=50.0, description="做多需 MFI > 50")
-    mfi_short_threshold: float = Field(default=50.0, description="做空需 MFI < 50")
+    vol_gate_enabled: bool = Field(default=True, description="成交量放大作为前置门控")
 
     # ── 评分 & EMA 趋势 ──────────────────────────────────────
-    min_entry_score: float = Field(default=3.5, description="最低入场分数（满分 5.0）")
+    min_entry_score: float = Field(default=2.5, description="最低入场分数（满分 3.0）")
     ema_trend_period: int = Field(default=200, description="EMA 宏观趋势周期")
     ema_trend_filter: bool = Field(default=True)
     ema_fast_period: int = Field(default=50, description="短期 EMA 周期")
     ema_crossover_filter: bool = Field(default=True, description="EMA50/200 双均线趋势过滤")
-    long_only: bool = Field(default=True, description="只做多模式")
-    bb_extension_max: float = Field(default=0.5, description="BB 突破后最大超涨/超跌(ATR 倍数)")
+    long_only: bool = Field(default=False, description="只做多模式（默认关闭，双向交易）")
 
     # ── 风控 ──────────────────────────────────────────────────
-    min_hold_bars: int = Field(default=5)
-    max_hold_bars: int = Field(default=120)
-    cooldown_bars: int = Field(default=20)
-    win_cooldown_bars: int = Field(default=8)
+    max_hold_bars: int = Field(default=720, description="最大持仓 bar 数（720=12小时），给趋势充分发展空间")
+    cooldown_bars: int = Field(default=60)
+    win_cooldown_bars: int = Field(default=30)
     max_consecutive_losses: int = Field(default=2)
     loss_pause_timeout: int = Field(default=200)
 
     # ── 反向处理 ──────────────────────────────────────────────
     flip_mode: str = Field(default="close_then_wait")
     reverse_cooldown_bars: int = Field(default=60)
-
-    # ── 反追价 ────────────────────────────────────────────────
-    use_no_chase_filter: bool = Field(default=True)
-    max_chase_pct: float = Field(default=0.008, description="相对 EMA50 最大追价偏离 0.8%")
 
     # ==================================================================
     # 初始化
@@ -670,14 +609,12 @@ class MomentumBreakoutStrategy(Strategy):
 
         # ── Step 0: 因子计算 ───────────────────────────────────
         await factor_manager("bb", df)
-        await factor_manager("macd", df)
-        await factor_manager("roc", df)
+        await factor_manager("ttm_squeeze", df, periods=[self.squeeze_period])
+        await factor_manager("bb_width", df, periods=[self.bb_width_period])
+        await factor_manager("roc", df, windows=[self.roc_window])
         await factor_manager("atr", df)
         await factor_manager("adx", df)
         await factor_manager("ema", df, periods=[self.ema_trend_period, self.ema_fast_period])
-        await factor_manager("obv", df)
-        await factor_manager("rsi", df)
-        await factor_manager("mfi", df)
 
         # ── Step 1: 特征提取 ──────────────────────────────────
         ts = self._trade_state
@@ -724,84 +661,79 @@ class MomentumBreakoutStrategy(Strategy):
         # ── Step 7: 信号合并 + 构建订单 ──────────────────────
         signal_name = "CLOSE" if ts.tpsl_closed else "HOLD"
         order: Optional[Dict] = None
-        result: Optional[Dict] = None
+        meta: Dict[str, Any] = {}
 
         if curr_side != 0 and exit_sig is not None:
-            sig_int = int(np.sign(exit_sig))
-            result = build_order(
-                symbol=self.symbol, signal=sig_int, current_pos=current_pos,
-                sizing=sizing, price=price, atr=atr,
-                atr_sl_multiplier=self.atr_sl_multiplier,
-                atr_tp_multiplier=self.atr_tp_multiplier,
-                use_trailing_stop=self.use_trailing_stop_mode,
-                flip_mode=self.flip_mode,
-                tp_sl_mode=("PRICE" if self.use_trailing_stop_mode else "ROI"),
-                fee_rate=self.fee_rate,
-                quantity_precision=self.quantity_precision,
-            )
-            signal_name = result["signal"]
-            order = result["order"]
+            signal_name = "CLOSE"
+            qty = abs(current_pos)
+            order = {
+                "symbol":        self.symbol,
+                "side":          "BUY" if curr_side == -1 else "SELL",
+                "type":          "MARKET",
+                "quantity":      qty,
+                "position_side": "BOTH",
+                "reduce_only":   True,
+            }
 
         elif curr_side == 0 and new_sig != 0:
-            result = build_order(
-                symbol=self.symbol, signal=new_sig, current_pos=current_pos,
-                sizing=sizing, price=price, atr=atr,
-                atr_sl_multiplier=self.atr_sl_multiplier,
-                atr_tp_multiplier=self.atr_tp_multiplier,
-                use_trailing_stop=self.use_trailing_stop_mode,
-                flip_mode=self.flip_mode,
-                tp_sl_mode=("PRICE" if self.use_trailing_stop_mode else "ROI"),
-                fee_rate=self.fee_rate,
-                quantity_precision=self.quantity_precision,
-            )
-            signal_name = result["signal"]
-            order = result["order"]
+            signal_name = "LONG" if new_sig == 1 else "SHORT"
+            qty = sizing["quantity"]
 
-            if signal_name in ("LONG", "SHORT"):
-                ts.entry_price = price
-                ts.best_price = price
+            ts.entry_price = price
+            ts.entry_atr = float(atr) if not np.isnan(atr) else 0.0
+
+            order = {
+                "symbol":        self.symbol,
+                "side":          "BUY" if new_sig == 1 else "SELL",
+                "type":          "MARKET",
+                "quantity":      qty,
+                "position_side": "BOTH",
+            }
+
+            _lev = max(1, int(self.leverage))
+            _sl  = float(self.sl_roi_pct)
+            _tp  = float(self.tp_roi_pct)
+            sl_dist  = price * _sl / 100.0 / _lev
+            tp_dist  = price * _tp / 100.0 / _lev
+            sl_price = round(price - sl_dist if new_sig == 1 else price + sl_dist, 2)
+            tp_price = round(price + tp_dist if new_sig == 1 else price - tp_dist, 2)
+            order["tp_sl_mode"]  = "PRICE"
+            order["stop_loss"]   = sl_price
+            order["take_profit"] = tp_price
+            meta.update({
+                "sl_price": sl_price, "tp_price": tp_price,
+                "sl_distance": round(sl_dist, 2),
+                "tp_distance": round(tp_dist, 2),
+            })
 
         if signal_name == "CLOSE" and self.flip_mode == "close_then_wait":
             ts.reverse_cooldown = int(self.reverse_cooldown_bars)
 
-        # ── Step 8: 追踪止损信息 ─────────────────────────────
-        effective_pos = current_pos
-        if signal_name == "LONG":
-            effective_pos = sizing["quantity"]
-        elif signal_name == "SHORT":
-            effective_pos = -sizing["quantity"]
-
-        trailing_info, ts.best_price = compute_trailing_stop(
-            effective_pos, price, atr, self.trailing_atr_mult,
-            ts.entry_price, ts.best_price,
-        )
-        trailing_info["trailing_active"] = ts.trailing_active
-
-        # ── Step 9: 日志字段 ─────────────────────────────────
+        # ── Step 8: 日志字段 ──────────────────────────────────
         factors_json = build_factors_json(df, [
-            f"rsi_{self.rsi_period}",
             f"adx_{self.adx_period}", f"plus_di_{self.adx_period}", f"minus_di_{self.adx_period}",
             f"atr_{self.atr_period}",
             f"bb_upper_{self.bb_period}", f"bb_lower_{self.bb_period}", f"bb_middle_{self.bb_period}",
-            "macd_hist",
-            f"roc_{self.roc_period}",
+            f"squeeze_on_{self.squeeze_period}", f"squeeze_mom_{self.squeeze_period}",
+            f"bb_width_{self.bb_width_period}",
+            f"roc_{self.roc_window}",
             f"ema_{self.ema_trend_period}", f"ema_{self.ema_fast_period}",
-            "obv",
-            f"mfi_{self.mfi_period}",
         ], extra={
             "hold_bars": ts.hold_bars,
             "consecutive_losses": ts.consecutive_losses,
             "cooldown_remaining": ts.cooldown_remaining,
             "entry_score": info.get("entry_score"),
+            "bb_width": info.get("features", {}).get("bb_width"),
+            "squeeze_on": info.get("features", {}).get("squeeze_on"),
+            "squeeze_mom": info.get("features", {}).get("squeeze_mom"),
+            "roc_mom": info.get("features", {}).get("roc_mom"),
         })
-
-        meta = result.get("meta", {}) if result is not None else {}
         meta["factors_json"] = factors_json
 
         return {
             "signal": signal_name,
             "order": order,
-            "leverage": sizing["leverage"],
+            "leverage": int(self.leverage),
             "sizing": sizing,
             "atr": atr,
             "meta": meta,
@@ -812,5 +744,4 @@ class MomentumBreakoutStrategy(Strategy):
                 "loss_pause_bars": ts.loss_pause_bars,
                 "hold_bars": ts.hold_bars,
             },
-            "trailing_stop": trailing_info,
         }

@@ -93,12 +93,20 @@ class TradeState:
     loss_pause_bars:      int             = 0
     last_position:        float           = 0.0
     entry_price:          Optional[float] = None
+    entry_leverage:       int             = 1
     best_price:           Optional[float] = None
     last_entry_score:     float           = 0.0
     reverse_cooldown:     int             = 0
     last_diag:            Dict[str, Any]  = field(default_factory=dict)
     breakeven_triggered:  bool            = False
+    pending_fill:         bool            = False
     tpsl_closed:          bool            = False
+
+    def update_from_fill(self, fill_price: float, leverage: int) -> None:
+        """成交回报到达后由 caller 调用。"""
+        self.entry_price = float(fill_price)
+        self.entry_leverage = max(1, int(leverage))
+        self.pending_fill = False
 
 
 # ===========================================================================
