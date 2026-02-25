@@ -873,7 +873,7 @@ def parse_args():
     p.add_argument("--strategy", "-s", default="adaptive_trend_fusion",
                     choices=list(STRATEGIES.keys()))
     p.add_argument("--start", default="2026-02-16T00:00:00")
-    p.add_argument("--end", default="2026-02-24T07:00:00")
+    p.add_argument("--end", default="2026-02-25T06:00:00")
     p.add_argument("--symbol", default="BTCUSDT")
     p.add_argument("--interval", default="1m",
                     choices=["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h"])
