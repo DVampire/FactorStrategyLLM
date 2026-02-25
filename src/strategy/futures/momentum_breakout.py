@@ -181,6 +181,14 @@ class FeatureEngine:
 
         price = float(df[PRICE_COL].iloc[-1])
         atr = _last(f"atr_{c.atr_period}")
+        ema_slow = _last(f"ema_{c.ema_trend_period}", 0.0)
+        dist_atr = float("nan")
+        try:
+            _atr = float(atr)
+            if (not np.isnan(_atr)) and _atr > 1e-12 and ema_slow > 0:
+                dist_atr = abs(float(price) - float(ema_slow)) / _atr
+        except Exception:
+            dist_atr = float("nan")
 
         # TTM Squeeze + BBWidth + ROC
         squeeze_on_col = f"squeeze_on_{c.squeeze_period}"
@@ -224,8 +232,9 @@ class FeatureEngine:
             "adx":                _last(f"adx_{c.adx_period}", 15.0),
             "plus_di":            _last(f"plus_di_{c.adx_period}", 0.0),
             "minus_di":           _last(f"minus_di_{c.adx_period}", 0.0),
-            "ema_slow":           _last(f"ema_{c.ema_trend_period}", 0.0),
+            "ema_slow":           ema_slow,
             "ema_fast":           _last(f"ema_{c.ema_fast_period}", 0.0),
+            "dist_atr":           dist_atr,
             "supertrend_dir":     stable_st_dir,
             "had_recent_squeeze": had_recent_squeeze,
             "squeeze_on":         _last(squeeze_on_col, 0.0),
@@ -299,6 +308,13 @@ class EnterController:
         atr = ft["atr"]
         if price <= 0 or np.isnan(atr):
             return df, info
+
+        # ── 过度延伸过滤（宁可少做也不追高/追低）：|price-EMA200|/ATR 过大直接不入场 ──
+        dist_atr = float(ft.get("dist_atr", float("nan")))
+        info["dist_atr"] = dist_atr
+        if c.entry_dist_filter_enabled and float(c.max_entry_dist_atr) > 0:
+            if np.isnan(dist_atr) or dist_atr > float(c.max_entry_dist_atr):
+                return df, info
 
         # ── ATR 最低门槛（参考 adaptive_trend_fusion：手续费覆盖/波动充裕）──
         if c.atr_min_gate_enabled and float(c.atr_min_usdt) > 0:
@@ -794,7 +810,7 @@ class MomentumBreakoutStrategy(Strategy):
     trend_adx_threshold: float = Field(default=25.0, description="趋势环境最低 ADX（稳健版）")
     mtf_5m_period: int = Field(default=20, description="5m 重采样 EMA 周期（方向一致性）")
     mtf_15m_period: int = Field(default=14, description="15m 重采样 EMA 周期（方向一致性）")
-    trend_breakout_allow_short: bool = Field(default=False, description="趋势突破放宽是否允许做空（默认关闭，保守）")
+    trend_breakout_allow_short: bool = Field(default=True, description="趋势突破放宽是否允许做空（默认开启，允许双向趋势突破）")
 
     # ── MTF 过滤强度（参考 adaptive_trend_fusion）────────────────────────
     mtf_strict: bool = Field(default=False, description="True=5m/15m必须同向；False=5m同向且15m不反向")
@@ -870,6 +886,16 @@ class MomentumBreakoutStrategy(Strategy):
     ema_fast_period: int = Field(default=50, description="短期 EMA 周期")
     ema_crossover_filter: bool = Field(default=True, description="EMA50/200 双均线趋势过滤")
     long_only: bool = Field(default=False, description="只做多模式（默认关闭，双向交易）")
+
+    # ── 过度延伸过滤（宁可少做也不追高/追低）───────────────────────────
+    entry_dist_filter_enabled: bool = Field(
+        default=True,
+        description="启用过度延伸过滤：|price-EMA200|/ATR 过大则拒绝入场",
+    )
+    max_entry_dist_atr: float = Field(
+        default=3.0,
+        description="允许入场的最大 dist_atr=|price-EMA200|/ATR；调小→更少追单",
+    )
 
     # ── 风控 ──────────────────────────────────────────────────
     max_hold_bars: int = Field(default=720, description="最大持仓 bar 数（720=12小时），给趋势充分发展空间")
@@ -1060,6 +1086,7 @@ class MomentumBreakoutStrategy(Strategy):
             "entry_score": info.get("entry_score"),
             "effective_min_entry_score": info.get("effective_min_entry_score"),
             "atr_gate_ok": info.get("atr_gate_ok"),
+            "dist_atr": info.get("dist_atr", info.get("features", {}).get("dist_atr")),
             "regime": info.get("regime"),
             "mtf_5m_dir": info.get("mtf_5m_dir", 0),
             "mtf_15m_dir": info.get("mtf_15m_dir", 0),
