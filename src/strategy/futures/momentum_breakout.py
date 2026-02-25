@@ -7,8 +7,9 @@
 ═══════════════════════════════════════════════════════════════════════
   FeatureEngine → EnterController → ExitController → PositionSizer → OrderRouter
 
-  · FeatureEngine    提取 BB / ADX / ATR / EMA / TTM Squeeze / BBWidth / ROC 等指标
+  · FeatureEngine    提取 BB / ADX / ATR / EMA / RSI / TTM Squeeze / BBWidth / ROC 等指标
   · EnterController  前置门控（ATR 活跃度 + TTM Squeeze + BBWidth 分位压缩 + BB 突破 + 放量）+
+                     追空/追多末端保护（RSI 耗竭 + 低位/高位禁入 + 反弹检测）+
                      4 因子评分系统（≥ 2.5 分方可入场）+ EMA 趋势过滤
   · ExitController   保证金 ROI% 止盈止损 + ATR 波动率飙升退出 + 最大持仓时间
   · PositionSizer    保证金百分比仓位计算: notional = equity × margin_pct × leverage
@@ -30,6 +31,13 @@
     - 成交量 > 1.5× 均值                      → 0.5 分
     - ROC 动量方向一致且增强                  → 1.0 分
     - ADX > 25 + DI 方向一致                  → 0.5 分
+
+  末端保护（防止在极端行情末端追单）:
+    - 追空：RSI 极端超卖 + 宏观斜率不足 → 禁止追空（趋势即将反转）
+    - 追空：近期超卖后 RSI 急反弹 + 1m 回升 → 禁止追空（反弹延续）
+    - 追空：近期出现超卖 + 价格处于 2h 区间底部 → 禁止做空（低位禁入）
+    - 追多：RSI 极端超买 + 宏观斜率不足 → 禁止追多
+    - 追多：近期出现超买 + 价格处于 2h 区间顶部 → 禁止做多（高位禁入）
 
   方向过滤:
     - EMA200 价格位置过滤（做多需 price > EMA200）
@@ -167,6 +175,7 @@ class FeatureEngine:
             "bb_width":           _last(bb_width_col, float("nan")),
             "roc_mom":            float(roc_mom),
             "roc_mom_prev":       float(roc_mom_prev),
+            "rsi":                _last(f"rsi_{c.rsi_period}", float("nan")),
         }
         return df, info
 
@@ -180,10 +189,11 @@ class EnterController:
     动量突破入场系统。
 
     流程：
-      § 1  守卫检查   — 冷却 / 暂停 / 已持仓 / 反向冷却
-      § 2  门控检查   — ATR 活跃度 / TTM Squeeze / BBWidth 分位压缩 / BB 突破 / 放量
-      § 3  多因子评分 — 4 项因子累加（满分 3.0）
-      § 4  EMA 趋势过滤 + 方向确认
+      § 1    守卫检查     — 冷却 / 暂停 / 已持仓 / 反向冷却
+      § 2    门控检查     — ATR 活跃度 / TTM Squeeze / BBWidth 分位压缩 / BB 突破 / 放量
+      § 2.5  末端保护     — RSI 超卖/超买 + 低位/高位 + 反弹检测 → 防止在极端行情末端追单
+      § 3    多因子评分   — 4 项因子累加（满分 3.0）
+      § 4    EMA 趋势过滤 + 方向确认
     """
 
     def __init__(self, cfg: Any) -> None:
@@ -288,6 +298,89 @@ class EnterController:
 
         if c.vol_gate_enabled and not vol_surging:
             return df, info
+
+        # ══════════════════════════════════════════════════════════════
+        # § 2.5  追空/追多末端保护
+        #
+        #   防止在趋势末端追单（例如暴跌底部追空、暴涨顶部追多）。
+        #   三层保护：(a) 低位/高位禁入  (b) RSI 极端耗竭  (c) 超卖/超买反弹
+        # ══════════════════════════════════════════════════════════════
+
+        rsi = ft["rsi"]
+        rsi_col = f"rsi_{c.rsi_period}"
+        ema_col = f"ema_{c.ema_trend_period}"
+
+        if bb_bear_break and c.short_protection_enabled and not np.isnan(rsi):
+            # 近期 RSI 最小值（用于判断是否出现过超卖）
+            rsi_min_recent = float("nan")
+            if rsi_col in df.columns and len(df) >= c.rebound_window:
+                rsi_min_recent = float(
+                    np.nanmin(df[rsi_col].iloc[-c.rebound_window:].values)
+                )
+
+            # (a) 低位追空禁入：近期出现过超卖 + 价格处于区间底部 → 禁止做空
+            if (not np.isnan(rsi_min_recent)
+                    and rsi_min_recent <= c.lowpos_min_rsi_recent
+                    and len(df) >= c.lowpos_lookback):
+                lo = float(np.nanmin(df["low"].iloc[-c.lowpos_lookback:].values))
+                hi = float(np.nanmax(df["high"].iloc[-c.lowpos_lookback:].values))
+                if hi > lo:
+                    pos_in_range = (price - lo) / (hi - lo)
+                    if pos_in_range <= c.lowpos_max:
+                        return df, info
+
+            # (b) RSI 极端超卖耗竭：RSI 极低 + 宏观下行斜率不足 → 趋势即将反转
+            if rsi <= c.exhaust_rsi_short_max:
+                macro_slope = float("nan")
+                if (ema_col in df.columns
+                        and len(df) > c.exhaust_slope_lookback):
+                    ema_now = float(df[ema_col].iloc[-1])
+                    ema_prev = float(df[ema_col].iloc[-1 - c.exhaust_slope_lookback])
+                    if not np.isnan(ema_now) and not np.isnan(ema_prev):
+                        macro_slope = ema_now - ema_prev
+                if np.isnan(macro_slope) or macro_slope > -c.exhaust_slope_weak_usdt:
+                    return df, info
+
+            # (c) 超卖反弹追空保护：近期超卖 → RSI 急反弹 + 1m 回升 → 禁止追空
+            if (not np.isnan(rsi_min_recent)
+                    and rsi_min_recent <= c.rebound_min_rsi
+                    and rsi >= c.rebound_curr_rsi_min
+                    and len(df) >= 2):
+                c0 = float(df["close"].iloc[-1])
+                c1 = float(df["close"].iloc[-2])
+                if c1 > 0 and (c0 / c1 - 1.0) >= c.rebound_ret_1m_min:
+                    return df, info
+
+        if bb_bull_break and c.long_protection_enabled and not np.isnan(rsi):
+            # 近期 RSI 最大值（用于判断是否出现过超买）
+            rsi_max_recent = float("nan")
+            if rsi_col in df.columns and len(df) >= c.rebound_window:
+                rsi_max_recent = float(
+                    np.nanmax(df[rsi_col].iloc[-c.rebound_window:].values)
+                )
+
+            # (a) 高位追多禁入：近期出现过超买 + 价格处于区间顶部 → 禁止做多
+            if (not np.isnan(rsi_max_recent)
+                    and rsi_max_recent >= c.highpos_max_rsi_recent
+                    and len(df) >= c.highpos_lookback):
+                lo = float(np.nanmin(df["low"].iloc[-c.highpos_lookback:].values))
+                hi = float(np.nanmax(df["high"].iloc[-c.highpos_lookback:].values))
+                if hi > lo:
+                    pos_in_range = (price - lo) / (hi - lo)
+                    if pos_in_range >= c.highpos_min:
+                        return df, info
+
+            # (b) RSI 极端超买耗竭：RSI 极高 + 宏观上行斜率不足 → 趋势即将反转
+            if rsi >= c.exhaust_rsi_long_min:
+                macro_slope = float("nan")
+                if (ema_col in df.columns
+                        and len(df) > c.exhaust_slope_lookback):
+                    ema_now = float(df[ema_col].iloc[-1])
+                    ema_prev = float(df[ema_col].iloc[-1 - c.exhaust_slope_lookback])
+                    if not np.isnan(ema_now) and not np.isnan(ema_prev):
+                        macro_slope = ema_now - ema_prev
+                if np.isnan(macro_slope) or macro_slope < c.exhaust_slope_weak_usdt:
+                    return df, info
 
         # ══════════════════════════════════════════════════════════════
         # § 3  多因子评分（满分 3.0，阈值 min_entry_score）
@@ -512,7 +605,7 @@ class MomentumBreakoutStrategy(Strategy):
         default="动量突破策略 v6 — TTM Squeeze + BBWidth 分位压缩 + ROC 动量确认 + ROI% TP/SL",
     )
     factor_names: List[str] = Field(
-        default=["bb", "ttm_squeeze", "bb_width", "roc", "atr", "adx", "ema"],
+        default=["bb", "ttm_squeeze", "bb_width", "roc", "atr", "adx", "ema", "rsi"],
     )
 
     # ── 交易参数 ──────────────────────────────────────────────
@@ -562,6 +655,29 @@ class MomentumBreakoutStrategy(Strategy):
     vol_lookback: int = Field(default=20)
     vol_surge_mult: float = Field(default=1.5)
     vol_gate_enabled: bool = Field(default=True, description="成交量放大作为前置门控")
+
+    # ── RSI ────────────────────────────────────────────────────
+    rsi_period: int = Field(default=14)
+
+    # ── 追空末端保护（防止在暴跌底部追空被反弹打脸）─────────
+    short_protection_enabled: bool = Field(default=True, description="启用追空末端/低位/反弹保护")
+    exhaust_rsi_short_max: float = Field(default=25.0, description="RSI ≤ 该值视为极端超卖")
+    exhaust_slope_lookback: int = Field(default=60, description="EMA 宏观斜率回看 bars")
+    exhaust_slope_weak_usdt: float = Field(default=150.0, description="EMA 下行斜率不足(> -该值)时禁止在超卖区追空")
+    rebound_window: int = Field(default=20, description="反弹检测：回看 RSI 窗口 bars")
+    rebound_min_rsi: float = Field(default=30.0, description="反弹检测：近期 RSI min ≤ 该值视为出现过超卖")
+    rebound_curr_rsi_min: float = Field(default=42.0, description="反弹检测：当前 RSI ≥ 该值视为明显反弹")
+    rebound_ret_1m_min: float = Field(default=0.0005, description="反弹检测：1m 回升幅度阈值")
+    lowpos_lookback: int = Field(default=120, description="低位保护：价格区间回看 bars（120=2小时）")
+    lowpos_max: float = Field(default=0.28, description="低位保护：处于区间底部该分位以下禁止做空")
+    lowpos_min_rsi_recent: float = Field(default=30.0, description="低位保护：需近期出现过 RSI ≤ 该值才触发")
+
+    # ── 追多末端保护（防止在暴涨顶部追多被回调打脸）─────────
+    long_protection_enabled: bool = Field(default=True, description="启用追多末端/高位保护")
+    exhaust_rsi_long_min: float = Field(default=75.0, description="RSI ≥ 该值视为极端超买")
+    highpos_lookback: int = Field(default=120, description="高位保护：价格区间回看 bars")
+    highpos_min: float = Field(default=0.72, description="高位保护：处于区间顶部该分位以上禁止做多")
+    highpos_max_rsi_recent: float = Field(default=70.0, description="高位保护：需近期出现过 RSI ≥ 该值才触发")
 
     # ── 评分 & EMA 趋势 ──────────────────────────────────────
     min_entry_score: float = Field(default=2.5, description="最低入场分数（满分 3.0）")
@@ -615,6 +731,7 @@ class MomentumBreakoutStrategy(Strategy):
         await factor_manager("atr", df)
         await factor_manager("adx", df)
         await factor_manager("ema", df, periods=[self.ema_trend_period, self.ema_fast_period])
+        await factor_manager("rsi", df)
 
         # ── Step 1: 特征提取 ──────────────────────────────────
         ts = self._trade_state
@@ -718,6 +835,7 @@ class MomentumBreakoutStrategy(Strategy):
             f"bb_width_{self.bb_width_period}",
             f"roc_{self.roc_window}",
             f"ema_{self.ema_trend_period}", f"ema_{self.ema_fast_period}",
+            f"rsi_{self.rsi_period}",
         ], extra={
             "hold_bars": ts.hold_bars,
             "consecutive_losses": ts.consecutive_losses,
