@@ -889,7 +889,7 @@ def parse_args():
     p = argparse.ArgumentParser(description="快速回测 (FastSimClient, 全内存)")
     p.add_argument("--strategy", "-s", default="adaptive_trend_fusion",
                     choices=list(STRATEGIES.keys()))
-    p.add_argument("--start", default="2026-02-16T00:00:00")
+    p.add_argument("--start", default="2026-02-21T00:00:00")
     p.add_argument("--end", default="2026-02-27T00:00:00")
     p.add_argument("--symbol", default="BTCUSDT")
     p.add_argument("--interval", default="1m",

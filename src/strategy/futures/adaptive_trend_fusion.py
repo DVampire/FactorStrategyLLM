@@ -1013,6 +1013,38 @@ class AdaptiveTrendFusionStrategy(Strategy):
         atr   = ft["atr"]
         chop  = ft.get("chop", float("nan"))
 
+        # ── Live 对账：用交易所仓位补全 TradeState（重启安全）────────────
+        # 目标：实盘进程重启后，策略内部 entry_price/entry_leverage 不至于丢失，
+        # 从而让 ROI TP/SL / 波动率退出等逻辑仍可正常工作。
+        try:
+            pos_entry_price = kwargs.get("position_entry_price")
+            if pos_entry_price is None:
+                pos_entry_price = (kwargs.get("position_info") or {}).get("entryPrice")
+            pos_lev = kwargs.get("position_leverage")
+            if pos_lev is None:
+                pos_lev = (kwargs.get("position_info") or {}).get("leverage")
+
+            if curr_side != 0:
+                # 若策略尚未记录 entry_price，但交易所已有持仓，则以交易所 entryPrice 为准补齐
+                if (ts.entry_price is None or ts.entry_price <= 0) and pos_entry_price is not None:
+                    try:
+                        ep = float(pos_entry_price)
+                        if ep > 0:
+                            ts.entry_price = ep
+                    except Exception:
+                        pass
+                if pos_lev is not None:
+                    try:
+                        lev = int(float(pos_lev))
+                        if lev > 0:
+                            ts.entry_leverage = lev
+                    except Exception:
+                        pass
+                # 若交易所已有持仓，则不应再处于“pending fill”
+                ts.pending_fill = False
+        except Exception:
+            pass
+
         # ── Regime: trend / range / transition ───────────────────────
         # 使用 CHOP 做制度切换：
         # - chop <= chop_trend_max   → 趋势（启用 trend-follow gate+score）

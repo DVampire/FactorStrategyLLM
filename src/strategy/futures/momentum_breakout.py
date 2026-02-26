@@ -991,6 +991,38 @@ class MomentumBreakoutStrategy(Strategy):
         price = ft["price"]
         atr = ft["atr"]
 
+        # ── Live 对账：用交易所仓位补全 TradeState（重启安全）────────────
+        # 目标：实盘进程重启后，策略内部 entry_price/entry_leverage 不至于丢失，
+        # 从而让 ROI TP/SL / 波动率退出等逻辑仍可正常工作。
+        try:
+            pos_entry_price = kwargs.get("position_entry_price")
+            if pos_entry_price is None:
+                pos_entry_price = (kwargs.get("position_info") or {}).get("entryPrice")
+            pos_lev = kwargs.get("position_leverage")
+            if pos_lev is None:
+                pos_lev = (kwargs.get("position_info") or {}).get("leverage")
+
+            if curr_side != 0:
+                if (ts.entry_price is None or ts.entry_price <= 0) and pos_entry_price is not None:
+                    try:
+                        ep = float(pos_entry_price)
+                        if ep > 0:
+                            ts.entry_price = ep
+                    except Exception:
+                        pass
+                if pos_lev is not None:
+                    try:
+                        lev = int(float(pos_lev))
+                        if lev > 0:
+                            ts.entry_leverage = lev
+                    except Exception:
+                        pass
+                if (ts.entry_atr <= 0 or np.isnan(ts.entry_atr)) and (not np.isnan(atr)) and float(atr) > 0:
+                    ts.entry_atr = float(atr)
+                ts.pending_fill = False
+        except Exception:
+            pass
+
         # ── Regime: trend / range / transition（CHOP）──────────────
         regime = "n/a"
         chop_col = f"chop_{self.chop_period}"

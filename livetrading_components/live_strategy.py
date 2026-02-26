@@ -332,6 +332,11 @@ class _StrategyRunner:
 
                 # ── 2. 获取当前仓位 ──────────────────────────────
                 current_pos = 0.0
+                position_info: Optional[Dict[str, Any]] = None
+                position_entry_price: Optional[float] = None
+                position_leverage: Optional[int] = None
+                position_mark_price: Optional[float] = None
+                position_unrealized_pnl: Optional[float] = None
                 try:
                     pos_resp = requests.get(
                         f"{self.api_url}/api/account/positions",
@@ -343,6 +348,31 @@ class _StrategyRunner:
                         for p in positions:
                             if p.get("symbol", "").upper() == self.symbol:
                                 current_pos = float(p.get("positionAmt", 0))
+                                position_info = p
+                                try:
+                                    ep = p.get("entryPrice")
+                                    if ep is not None:
+                                        position_entry_price = float(ep)
+                                except Exception:
+                                    position_entry_price = None
+                                try:
+                                    lev = p.get("leverage")
+                                    if lev is not None:
+                                        position_leverage = int(float(lev))
+                                except Exception:
+                                    position_leverage = None
+                                try:
+                                    mp = p.get("markPrice")
+                                    if mp is not None:
+                                        position_mark_price = float(mp)
+                                except Exception:
+                                    position_mark_price = None
+                                try:
+                                    up = p.get("unrealizedProfit")
+                                    if up is not None:
+                                        position_unrealized_pnl = float(up)
+                                except Exception:
+                                    position_unrealized_pnl = None
                                 break
                 except Exception:
                     pass  # 使用默认 0
@@ -383,6 +413,12 @@ class _StrategyRunner:
                     "current_pos": current_pos,
                     "equity": equity,
                     "last_exit_price": self._last_exit_price,
+                    # 实盘重启安全：将交易所仓位关键字段传给策略用于对账/补全 TradeState
+                    "position_entry_price": position_entry_price,
+                    "position_leverage": position_leverage,
+                    "position_mark_price": position_mark_price,
+                    "position_unrealized_pnl": position_unrealized_pnl,
+                    "position_info": position_info,
                 }
                 # Backtest resets last_exit_price per bar; consume it once here.
                 self._last_exit_price = None
@@ -408,6 +444,12 @@ class _StrategyRunner:
                 entry["signal"] = signal
                 entry["price"] = float(df["close"].iloc[-1])
                 entry["current_pos"] = current_pos
+                if position_entry_price is not None:
+                    entry["position_entry_price"] = round(float(position_entry_price), 4)
+                if position_mark_price is not None:
+                    entry["position_mark_price"] = round(float(position_mark_price), 4)
+                if position_unrealized_pnl is not None:
+                    entry["position_unrealized_pnl"] = round(float(position_unrealized_pnl), 4)
                 entry["equity"] = round(equity, 2)
                 entry["atr"] = round(atr, 4)
                 entry["leverage"] = leverage
