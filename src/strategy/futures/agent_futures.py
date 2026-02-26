@@ -112,12 +112,19 @@ _STRATEGY_PROFILES: Dict[str, Dict[str, str]] = {
         "signal_pattern": "交易非常稀少，大部分时间 HOLD 等待极端费率出现。",
     },
     "momentum_breakout": {
-        "style": "适度激进",
-        "leverage": "5-8x",
-        "description": "检测 BB 收窄（squeeze）后的价格突破，配合 MACD/ROC 动量确认和 EMA 趋势过滤。",
-        "best_for": "波动率长期压缩后的突破行情（BB 宽度极低 → 突然放大）。",
-        "fails_when": "假突破频繁的行情（突破后立即回落）。震荡市中 BB 反复收窄放大但无方向。",
-        "signal_pattern": "等待 squeeze 条件满足，大部分时间 HOLD。突破时激进入场。",
+        "style": "偏保守（宁可少做）",
+        "leverage": "5x（可到 8x 但不建议）",
+        "description": (
+            "结合 Supertrend + MTF EMA(5m/15m) 方向一致性与 BB 突破确认的趋势/动量策略。"
+            "在趋势突破通道下可绕过 squeeze/bb_width 硬门控，但会用 dist_atr=|price-EMA200|/ATR 控制过度追高/追低；"
+            "ATR 活跃度采用 soft 模式，不满足时提高入场分数阈值。"
+        ),
+        "best_for": "趋势段的回撤后再突破（不过度延伸的二次启动），以及趋势环境下的有效突破延续。",
+        "fails_when": (
+            "假突破频繁且回撤很深的行情（突破后立刻回落）。"
+            "极端单边拉升/瀑布下跌中，dist_atr 过滤会主动放弃追单，因此可能错过最前段加速。"
+        ),
+        "signal_pattern": "大部分时间 HOLD；只在趋势确认+突破+不过度延伸时入场，信号更稀疏，可多可空。",
     },
     "volatility_grid": {
         "style": "平衡",

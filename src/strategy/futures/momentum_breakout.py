@@ -1,5 +1,5 @@
 """
-动量突破策略 (Momentum Breakout) — v5 简化版
+动量突破策略 (Momentum Breakout) — v7
 适用市场：Binance USDT-M 永续合约（默认 BTCUSDT）
 
 ═══════════════════════════════════════════════════════════════════════
@@ -7,11 +7,13 @@
 ═══════════════════════════════════════════════════════════════════════
   FeatureEngine → EnterController → ExitController → PositionSizer → OrderRouter
 
-  · FeatureEngine    提取 BB / ADX / ATR / EMA / RSI / TTM Squeeze / BBWidth / ROC 等指标
-  · EnterController  前置门控（ATR 活跃度 + TTM Squeeze + BBWidth 分位压缩 + BB 突破 + 放量）+
+  · FeatureEngine    提取 BB / ADX / ATR / EMA / RSI / Supertrend / CHOP / TTM Squeeze / BBWidth / ROC 等指标
+                     并计算 dist_atr = |price-EMA200| / ATR（用于“不过度追高/追低”）
+  · EnterController  前置门控（CHOP 制度切换 + ATR 活跃度 + 过度延伸过滤 + 压缩门控/趋势突破 + BB 突破 + 放量）+
                      追空/追多末端保护（RSI 耗竭 + 低位/高位禁入 + 反弹检测）+
-                     4 因子评分系统（≥ 2.5 分方可入场）+ EMA 趋势过滤
-  · ExitController   保证金 ROI% 止盈止损 + ATR 波动率飙升退出 + 最大持仓时间
+                     4 因子评分系统（≥ effective_min_entry_score 分方可入场）+ EMA 趋势过滤
+                     其中 ATR 活跃度支持 soft 模式：不满足时不直接拒绝，而是提高入场分数阈值（更像 adaptive）
+  · ExitController   保证金 ROI% 止盈止损（trend/range 可分）+ ATR 波动率飙升退出 + 最大持仓时间
   · PositionSizer    保证金百分比仓位计算: notional = equity × margin_pct × leverage
   · OrderRouter      信号合并、附加 TP/SL 条件单、构建最终订单
 
@@ -19,12 +21,21 @@
 入场逻辑
 ═══════════════════════════════════════════════════════════════════════
 
-  前置门控（必须全部通过）:
-    1. ATR ≥ ATR_MA × 0.85 且 ATR 正在扩张（squeeze 释放阶段）
-    2. TTM Squeeze 在最近 5 bar 内发生过（波动率压缩期）
-    3. BBWidth 落在近 N bar 的低分位（例如 20% 分位）→ 只做“真压缩”
-    4. BB 外轨突破（price > BB_upper 或 price < BB_lower）
-    5. 成交量 ≥ 1.5× 均值（无量突破不入场）
+  制度切换（CHOP）:
+    - chop <= chop_trend_max   → trend（允许趋势突破通道）
+    - chop >= chop_range_min   → range（视为震荡；仍交易但 TP/SL 可更紧）
+    - 中间区间                → transition（默认跳过不交易）
+
+  前置门控（核心）:
+    1. 过度延伸过滤：dist_atr = |price-EMA200|/ATR ≤ max_entry_dist_atr（宁可少做也不追高/追低）
+    2. ATR 活跃度：ATR ≥ ATR_MA × 0.85 且 ATR 扩张（支持 gate/soft 两种模式）
+    3. BB 外轨突破：price > BB_upper 或 price < BB_lower
+    4. 方向一致性：Supertrend 稳定方向 + MTF EMA 方向一致（5m 同向，15m 不反向/可 strict）
+    5. 放量：volume ≥ 1.5× 均值（无量突破不入场）
+
+  压缩门控 vs 趋势突破通道:
+    - 默认压缩门控：最近出现过 squeeze_on + BBWidth 处于低分位（只做“真压缩”突破）
+    - 趋势突破通道：在趋势环境通过（Supertrend + MTF + ADX）时可绕过 squeeze/bb_width（可做多也可做空）
 
   评分（需 ≥ 2.5 分，满分 3.0）:
     - BB 突破确认                             → 1.0 分
