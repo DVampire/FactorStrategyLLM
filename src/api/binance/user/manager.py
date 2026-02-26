@@ -19,6 +19,7 @@ import sqlite3
 import threading
 import time as _time
 import urllib.request
+import urllib.error
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional
@@ -396,12 +397,13 @@ class UserDatabaseManager:
             logger.debug("[Poll-Position] %s size=%.4f lev=%d mark=%.2f liq=%.2f",
                          sym, amt, lev, mark, float(p.get("liquidationPrice", 0)))
 
-    def _signed_get(self, path: str, extra_params: str = ""):
+    def _signed_get(self, path: str, extra_params: str = "", *, recv_window_ms: int = 5000):
         """HMAC-signed GET request to Binance Futures API."""
         if not self._api_key or not self._api_secret:
             return None
         ts_ms = int(_time.time() * 1000)
-        query = f"timestamp={ts_ms}"
+        # recvWindow 用于容忍本地时钟漂移（否则很容易 400:-1021）
+        query = f"recvWindow={int(recv_window_ms)}&timestamp={ts_ms}"
         if extra_params:
             query = f"{extra_params}&{query}"
         sig = _hmac.new(
@@ -412,6 +414,16 @@ class UserDatabaseManager:
             req = urllib.request.Request(url, headers={"X-MBX-APIKEY": self._api_key})
             with urllib.request.urlopen(req, timeout=15) as resp:
                 return json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            # 读取 Binance 的 JSON 错误体（包含 code/msg），否则只看到 400/429 无法定位
+            body = ""
+            try:
+                raw = e.read()
+                body = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            except Exception:
+                body = ""
+            logger.error("[UserData] signed REST failed %s: HTTP %s body=%s", path, getattr(e, "code", "?"), body)
+            return None
         except Exception as e:
             logger.error("[UserData] signed REST failed %s: %s", path, e)
             return None
