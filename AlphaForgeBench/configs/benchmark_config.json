@@ -20,7 +20,7 @@
     "L3_medium",
     "L3_hard"
   ],
-  "query_file": "AlphaForgeBench/generated_queries/openai-gpt-5.2_20260131_175518/generated_queries_filtered_top30.json",
+  "query_file": "AlphaForgeBench/generated_queries/openai-gpt-5.2/generated_queries_filtered_top30.json",
   "results_dir": "AlphaForgeBench/benchmark_results",
   "system_prompt_path": "AlphaForgeBench/prompts/system_prompt.txt",
   "backtest": {
