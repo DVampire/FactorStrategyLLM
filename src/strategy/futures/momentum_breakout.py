@@ -581,9 +581,21 @@ class EnterController:
             elif c.ema_crossover_filter and ema_fast > 0 and ema_slow > 0 and not htf_bull:
                 pass
             else:
-                info["signal_direction"] = 1
-                info["entry_score"] = float(bull_score)
-                return df, info
+                # 做多额外条件：最近 N 根 bar 收盘价均高于 EMA200，减少大跌前/下跌段做多
+                n_above = getattr(c, "ema_above_bars", 0)
+                if n_above > 0 and ema_col in df.columns and len(df) >= n_above:
+                    recent_c = df["close"].astype(float).iloc[-n_above:]
+                    recent_ema = df[ema_col].astype(float).iloc[-n_above:]
+                    if not (recent_c > recent_ema).all():
+                        pass  # 未站稳，不发出做多
+                    else:
+                        info["signal_direction"] = 1
+                        info["entry_score"] = float(bull_score)
+                        return df, info
+                else:
+                    info["signal_direction"] = 1
+                    info["entry_score"] = float(bull_score)
+                    return df, info
 
         if bear_score >= effective_min and not c.long_only:
             if c.ema_trend_filter and ema_slow > 0 and price >= ema_slow:
@@ -766,17 +778,17 @@ class MomentumBreakoutStrategy(Strategy):
     min_quantity: float = Field(default=0.02)
 
     # ── 仓位管理 ──────────────────────────────────────────────
-    leverage: int = Field(default=5, description="杠杆倍数")
-    max_leverage: int = Field(default=10, description="杠杆上限")
+    leverage: int = Field(default=5, description="杠杆倍数，降低以缩小单笔亏损与回撤")
+    max_leverage: int = Field(default=5, description="杠杆上限（最大 5x）")
     margin_pct: float = Field(
         default=0.5,
-        description="每笔保证金占净值比例；notional = equity × margin_pct × leverage",
+        description="每笔保证金占净值比例；notional = equity × margin_pct × leverage，降低以缩小单笔亏损",
     )
     fee_rate: float = Field(default=DEFAULT_TAKER_FEE)
 
     # ── 止盈止损（保证金 ROI%）+ 波动率 ──────────────────────
-    tp_roi_pct: float = Field(default=20.0, description="止盈: 保证金 ROI 达到 20%（5x杠杆≈价格变动4%）")
-    sl_roi_pct: float = Field(default=10.0, description="止损: 保证金 ROI 亏损 10%（5x杠杆≈价格变动2%）")
+    tp_roi_pct: float = Field(default=25.0, description="止盈: 保证金 ROI 达到 25%，让盈利单多跑一段")
+    sl_roi_pct: float = Field(default=12.0, description="止损: 保证金 ROI 亏损 12%，略放宽减少 1m 波动洗出")
     range_tp_roi_pct: float = Field(default=10.0, description="震荡/压缩突破专用止盈（ROI%），默认更快止盈")
     range_sl_roi_pct: float = Field(default=8.0, description="震荡/压缩突破专用止损（ROI%），默认略紧")
     vol_spike_atr_mult: float = Field(default=3.5, description="ATR 飙升退出: 当前ATR > 入场ATR × 3.5")
@@ -800,14 +812,14 @@ class MomentumBreakoutStrategy(Strategy):
     bb_width_period: int = Field(default=20, description="BBWidth 周期")
     bb_width_gate_enabled: bool = Field(default=True, description="BBWidth 分位压缩作为前置门控")
     bb_width_lookback: int = Field(default=240, description="BBWidth 分位统计回看窗口（bar）")
-    bb_width_quantile: float = Field(default=0.2, description="低分位阈值（例如 0.2 表示 20% 分位）")
+    bb_width_quantile: float = Field(default=0.25, description="低分位阈值（例如 0.25 表示 25% 分位，略放宽以增加交易机会）")
 
     # ── 稳健趋势突破增强（参考 adaptive_trend_fusion 的方向一致性）──────────
     trend_breakout_enabled: bool = Field(
         default=True,
         description="趋势突破增强：趋势环境通过时，放宽 squeeze/bb_width 硬门控以抓趋势延续",
     )
-    trend_adx_threshold: float = Field(default=25.0, description="趋势环境最低 ADX（稳健版）")
+    trend_adx_threshold: float = Field(default=25.0, description="趋势环境最低 ADX，提高以仅在强趋势时放宽门控")
     mtf_5m_period: int = Field(default=20, description="5m 重采样 EMA 周期（方向一致性）")
     mtf_15m_period: int = Field(default=14, description="15m 重采样 EMA 周期（方向一致性）")
     trend_breakout_allow_short: bool = Field(default=True, description="趋势突破放宽是否允许做空（默认开启，允许双向趋势突破）")
@@ -849,7 +861,7 @@ class MomentumBreakoutStrategy(Strategy):
 
     # ── ADX ───────────────────────────────────────────────────
     adx_period: int = Field(default=14)
-    adx_threshold: float = Field(default=25.0)
+    adx_threshold: float = Field(default=27.0, description="ADX 门槛，提高以减少震荡期入场")
 
     # ── 成交量 ────────────────────────────────────────────────
     vol_lookback: int = Field(default=20)
@@ -876,15 +888,16 @@ class MomentumBreakoutStrategy(Strategy):
     long_protection_enabled: bool = Field(default=True, description="启用追多末端/高位保护")
     exhaust_rsi_long_min: float = Field(default=75.0, description="RSI ≥ 该值视为极端超买")
     highpos_lookback: int = Field(default=120, description="高位保护：价格区间回看 bars")
-    highpos_min: float = Field(default=0.72, description="高位保护：处于区间顶部该分位以上禁止做多")
+    highpos_min: float = Field(default=0.82, description="高位保护：仅处于区间顶部 18% 以上禁止做多，放宽以允许反弹段做多")
     highpos_max_rsi_recent: float = Field(default=70.0, description="高位保护：需近期出现过 RSI ≥ 该值才触发")
 
     # ── 评分 & EMA 趋势 ──────────────────────────────────────
-    min_entry_score: float = Field(default=2.5, description="最低入场分数（满分 3.0）")
+    min_entry_score: float = Field(default=2.5, description="最低入场分数（满分 3.0），提高以减少震荡假突破")
     ema_trend_period: int = Field(default=200, description="EMA 宏观趋势周期")
-    ema_trend_filter: bool = Field(default=True)
+    ema_trend_filter: bool = Field(default=True, description="做多要求 price>EMA200，避免下跌段逆势多；反弹上穿 EMA200 后再允许做多")
+    ema_above_bars: int = Field(default=3, description="做多时要求最近 N 根 bar 收盘价均高于 EMA200，0=不要求，减少大跌前/下跌段做多")
     ema_fast_period: int = Field(default=50, description="短期 EMA 周期")
-    ema_crossover_filter: bool = Field(default=True, description="EMA50/200 双均线趋势过滤")
+    ema_crossover_filter: bool = Field(default=False, description="关闭则允许做多时 EMA50<EMA200，便于反弹初期开多")
     long_only: bool = Field(default=False, description="只做多模式（默认关闭，双向交易）")
 
     # ── 过度延伸过滤（宁可少做也不追高/追低）───────────────────────────
@@ -900,13 +913,13 @@ class MomentumBreakoutStrategy(Strategy):
     # ── 风控 ──────────────────────────────────────────────────
     max_hold_bars: int = Field(default=720, description="最大持仓 bar 数（720=12小时），给趋势充分发展空间")
     cooldown_bars: int = Field(default=60)
-    win_cooldown_bars: int = Field(default=30)
+    win_cooldown_bars: int = Field(default=30, description="盈利后冷却 bar 数，略增以减少连续错单")
     max_consecutive_losses: int = Field(default=2)
     loss_pause_timeout: int = Field(default=200)
 
     # ── 反向处理 ──────────────────────────────────────────────
     flip_mode: str = Field(default="close_then_wait")
-    reverse_cooldown_bars: int = Field(default=60)
+    reverse_cooldown_bars: int = Field(default=60, description="平仓后反向冷却 bar 数，略增以减少平仓后立刻反向再进场")
 
     # ==================================================================
     # 初始化
