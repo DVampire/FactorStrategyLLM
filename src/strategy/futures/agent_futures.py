@@ -302,7 +302,7 @@ class AgentFuturesStrategy(Strategy):
             "adaptive_trend_fusion",
             # "mean_reversion",
             "funding_rate_arbitrage",
-            # "momentum_breakout",
+            "momentum_breakout",
             # "volatility_grid",
             # "multi_timeframe_confluence",
             # "liquidation_cascade",
