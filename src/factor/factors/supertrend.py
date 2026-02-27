@@ -145,4 +145,7 @@ class Supertrend(Factor):
                 df[col_dir] = st_dir
                 out_names.extend([col_val, col_dir])
 
+        self.periods = _periods
+        self.multipliers = _multipliers
+        self.names = out_names
         return df[out_names]

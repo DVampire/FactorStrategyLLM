@@ -39,4 +39,6 @@ class QTLD(Factor):
             quantile_val = df["close"].rolling(window=window).quantile(0.2)
             df[f"qtld_{window}"] = divide(df["close"] - quantile_val, df["close"] + EPS)
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

@@ -78,4 +78,6 @@ class KAMA(Factor):
 
             df[col] = kama
 
+        self.periods = _periods
+        self.names = _names
         return df[_names]

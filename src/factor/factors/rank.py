@@ -38,4 +38,6 @@ class RANK(Factor):
         for window in _windows:
             df[f"rank_{window}"] = divide(ts_rank(df["close"], window), float(window))
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

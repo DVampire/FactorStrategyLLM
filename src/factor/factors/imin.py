@@ -38,4 +38,6 @@ class IMIN(Factor):
         for window in _windows:
             df[f"imin_{window}"] = divide(df["low"].rolling(window=window).apply(np.argmin, raw=True), float(window))
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

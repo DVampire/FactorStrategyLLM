@@ -38,4 +38,6 @@ class MIN(Factor):
         for window in _windows:
             df[f"min_{window}"] = divide(ts_min(df["close"], window), df["close"] + EPS)
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

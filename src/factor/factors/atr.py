@@ -35,4 +35,6 @@ class ATR(Factor):
         for period in _periods:
             df[f"atr_{period}"] = ts_mean(max(df["high"] - df["low"], abs(df["high"] - delay(df["close"], 1)), abs(df["low"] - delay(df["close"], 1))), period)
         
+        self.periods = _periods
+        self.names = _names
         return df[_names]

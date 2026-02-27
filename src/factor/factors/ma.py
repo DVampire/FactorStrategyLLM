@@ -38,4 +38,6 @@ class MA(Factor):
         for window in _windows:
             df[f"ma_{window}"] = divide(ts_mean(df["close"], window), df["close"] + EPS)
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

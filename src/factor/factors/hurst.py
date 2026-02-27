@@ -86,5 +86,7 @@ class HurstExponent(Factor):
             hurst_s = pd.Series(hurst, index=df.index).clip(lower=0.0, upper=1.0)
             df[f"hurst_{w}"] = hurst_s
 
+        self.windows = _windows
+        self.names = _names
         return df[_names]
 

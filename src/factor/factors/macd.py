@@ -72,4 +72,7 @@ class MACD(Factor):
         df["macd_signal"] = macd_signal
         df["macd_hist"] = macd_hist
         
+        self.fastperiod = _fast
+        self.slowperiod = _slow
+        self.signalperiod = _signal
         return df[self.names]

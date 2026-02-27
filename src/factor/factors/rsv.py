@@ -42,4 +42,6 @@ class RSV(Factor):
             
             df[f"rsv_{window}"] = divide(df["close"] - low_min, high_max - low_min + EPS)
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

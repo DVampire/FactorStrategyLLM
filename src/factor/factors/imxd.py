@@ -40,4 +40,6 @@ class IMXD(Factor):
             low_argmin = df["low"].rolling(window=window).apply(np.argmin, raw=True)
             df[f"imxd_{window}"] = divide(high_argmax - low_argmin, float(window))
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

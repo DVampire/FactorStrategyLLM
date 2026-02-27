@@ -41,4 +41,6 @@ class CORD(Factor):
         for window in _windows:
             df[f"cord_{window}"] = ts_corr(close_chg, vol_chg, window)
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

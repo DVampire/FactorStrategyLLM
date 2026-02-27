@@ -39,4 +39,6 @@ class CORR(Factor):
         for window in _windows:
             df[f"corr_{window}"] = ts_corr(df["close"], log_vol, window)
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

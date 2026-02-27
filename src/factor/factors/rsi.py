@@ -54,4 +54,6 @@ class RSI(Factor):
             
             df[f"rsi_{period}"] = rsi
         
+        self.periods = _periods
+        self.names = _names
         return df[_names]

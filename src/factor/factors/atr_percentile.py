@@ -70,5 +70,7 @@ class ATRPercentile(Factor):
             else:
                 df[col] = atr_s.rolling(int(w), min_periods=max(5, int(w * 0.5))).apply(self._pct_rank_last, raw=True)
 
+        self.periods = _windows
+        self.names = _names
         return df[_names]
 

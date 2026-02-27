@@ -58,4 +58,6 @@ class SUM(Factor):
             df[f"sumn_{window}"] = 1.0 - sump
             df[f"sumd_{window}"] = 2.0 * sump - 1.0
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

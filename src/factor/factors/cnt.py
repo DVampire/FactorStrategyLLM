@@ -56,4 +56,6 @@ class CNT(Factor):
             df[f"cntn_{window}"] = cntn
             df[f"cntd_{window}"] = cntp - cntn
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

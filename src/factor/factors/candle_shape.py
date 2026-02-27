@@ -56,4 +56,6 @@ class CandleShape(Factor):
                 df[f"lower_wick_ratio_{period}"] = ts_mean(raw_lower, period)
                 df[f"body_ratio_{period}"] = ts_mean(raw_body, period)
         
+        self.periods = _periods
+        self.names = _names
         return df[_names]

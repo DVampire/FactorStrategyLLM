@@ -98,4 +98,6 @@ class TTM_Squeeze(Factor):
             val = add(close, multiply(avg_mid_sma, -1))
             df[f"squeeze_mom_{period}"] = ts_mean(val, period)
             
+        self.periods = _periods
+        self.names = _names
         return df[_names]

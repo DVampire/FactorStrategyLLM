@@ -57,4 +57,6 @@ class VWAP(Factor):
             vol_sum = ts_sum(df["volume"], period).replace(0, np.nan)
             df[f"vwap_{period}"] = divide(ts_sum(tp_vol, period), vol_sum)
 
+        self.periods = _periods
+        self.names = _names
         return df[_names]

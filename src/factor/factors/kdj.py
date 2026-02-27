@@ -56,4 +56,6 @@ class KDJ(Factor):
             df[f"stoch_k_{period}"] = k
             df[f"stoch_d_{period}"] = d
         
+        self.periods = _periods
+        self.names = _names
         return df[_names]

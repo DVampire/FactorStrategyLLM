@@ -38,4 +38,6 @@ class VSTD(Factor):
         for window in _windows:
             df[f"vstd_{window}"] = divide(ts_std_dev(df["volume"], window), df["volume"] + EPS)
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

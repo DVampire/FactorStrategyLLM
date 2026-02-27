@@ -60,4 +60,6 @@ class KC(Factor):
             df[f"kc_upper_{period}"] = add(middle, multiply(atr, self.nbdev))
             df[f"kc_lower_{period}"] = add(middle, multiply(atr, -self.nbdev))
         
+        self.periods = _periods
+        self.names = _names
         return df[_names]

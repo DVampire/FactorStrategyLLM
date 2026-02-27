@@ -38,4 +38,6 @@ class MAX(Factor):
         for window in _windows:
             df[f"max_{window}"] = divide(ts_max(df["close"], window), df["close"] + EPS)
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

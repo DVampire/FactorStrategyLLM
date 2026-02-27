@@ -35,7 +35,9 @@ class PriceAcceleration(Factor):
         if PRICE_COL not in df.columns:
             for w in _windows:
                 df[f"price_accel_{w}"] = np.nan
-            return df[_names]
+            self.periods = _windows
+        self.names = _names
+        return df[_names]
 
         p = df[PRICE_COL].astype(float)
         for w in _windows:
@@ -46,4 +48,6 @@ class PriceAcceleration(Factor):
                 roc = p.pct_change(w)
                 df[col] = roc.diff(w)
 
+        self.periods = _windows
+        self.names = _names
         return df[_names]

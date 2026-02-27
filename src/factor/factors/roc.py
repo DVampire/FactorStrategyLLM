@@ -38,4 +38,6 @@ class ROC(Factor):
         for window in _windows:
             df[f"roc_{window}"] = divide(ts_delay(df["close"], window), df["close"] + EPS)
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

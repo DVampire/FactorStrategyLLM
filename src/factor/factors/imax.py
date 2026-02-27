@@ -38,4 +38,6 @@ class IMAX(Factor):
         for window in _windows:
             df[f"imax_{window}"] = divide(df["high"].rolling(window=window).apply(np.argmax, raw=True), float(window))
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

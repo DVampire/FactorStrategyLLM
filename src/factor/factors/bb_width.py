@@ -61,4 +61,6 @@ class BBWidth(Factor):
             safe_middle = middle.replace(0, np.nan)
             df[f"bb_width_{period}"] = divide(upper - lower, safe_middle)
 
+        self.periods = _periods
+        self.names = _names
         return df[_names]

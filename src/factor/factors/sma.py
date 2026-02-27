@@ -36,4 +36,6 @@ class SMA(Factor):
         for period in _periods:
             df[f"sma_{period}"] = ts_mean(df["close"], period)
         
+        self.periods = _periods
+        self.names = _names
         return df[_names]

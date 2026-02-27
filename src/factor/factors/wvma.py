@@ -42,4 +42,6 @@ class WVMA(Factor):
             mean = ts_mean(ret_vol, window)
             df[f"wvma_{window}"] = divide(std, mean + EPS).fillna(0)
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

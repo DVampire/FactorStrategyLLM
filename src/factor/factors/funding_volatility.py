@@ -34,7 +34,9 @@ class FundingVolatility(Factor):
         if FUNDING_COL not in df.columns:
             for w in _windows:
                 df[f"funding_vol_{w}"] = np.nan
-            return df[_names]
+            self.periods = _windows
+        self.names = _names
+        return df[_names]
 
         f = df[FUNDING_COL].astype(float)
         for w in _windows:
@@ -44,4 +46,6 @@ class FundingVolatility(Factor):
             else:
                 df[col] = f.rolling(int(w), min_periods=max(5, int(w * 0.5))).std()
 
+        self.periods = _windows
+        self.names = _names
         return df[_names]

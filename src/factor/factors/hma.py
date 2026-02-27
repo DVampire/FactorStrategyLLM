@@ -65,4 +65,6 @@ class HMA(Factor):
 
             df[f"hma_{p}"] = self._wma(raw, sqrt_p)
 
+        self.periods = _periods
+        self.names = _names
         return df[_names]

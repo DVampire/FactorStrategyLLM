@@ -38,4 +38,6 @@ class VMA(Factor):
         for window in _windows:
             df[f"vma_{window}"] = divide(ts_mean(df["volume"], window), df["volume"] + EPS)
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

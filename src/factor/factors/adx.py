@@ -87,4 +87,6 @@ class ADX(Factor):
             df[f"plus_di_{period}"] = plus_di
             df[f"minus_di_{period}"] = minus_di
 
+        self.periods = _periods
+        self.names = _names
         return df[_names]

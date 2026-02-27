@@ -40,4 +40,6 @@ class BETA(Factor):
             denominator = multiply(df["close"], window)
             df[f"beta_{window}"] = divide(numerator, denominator + EPS)
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

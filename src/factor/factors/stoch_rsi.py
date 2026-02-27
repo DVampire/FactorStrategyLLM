@@ -85,4 +85,5 @@ class StochRSI(Factor):
         df[k_name] = ts_mean(stoch_rsi, self.k)
         df[d_name] = ts_mean(df[k_name], self.d)
         
+        self.names = [k_name, d_name]
         return df[[k_name, d_name]]

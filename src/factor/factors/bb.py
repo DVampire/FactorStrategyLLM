@@ -46,4 +46,6 @@ class BB(Factor):
             df[f"bb_upper_{period}"] = add(middle, multiply(std, self.nbdev))
             df[f"bb_lower_{period}"] = add(middle, multiply(std, -self.nbdev))
         
+        self.periods = _periods
+        self.names = _names
         return df[_names]

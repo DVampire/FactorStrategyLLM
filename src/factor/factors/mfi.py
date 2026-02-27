@@ -60,4 +60,6 @@ class MFI(Factor):
             
             df[f"mfi_{period}"] = mfi
         
+        self.periods = _periods
+        self.names = _names
         return df[_names]

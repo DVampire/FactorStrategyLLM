@@ -53,4 +53,6 @@ class ZScorePrice(Factor):
         for period in _periods:
             df[f"zscore_{period}"] = ts_zscore(df["close"], period)
 
+        self.periods = _periods
+        self.names = _names
         return df[_names]

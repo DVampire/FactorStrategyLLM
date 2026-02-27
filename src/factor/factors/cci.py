@@ -46,4 +46,6 @@ class CCI(Factor):
             
             df[f"cci_{period}"] = cci
         
+        self.periods = _periods
+        self.names = _names
         return df[_names]

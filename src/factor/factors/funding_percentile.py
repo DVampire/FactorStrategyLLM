@@ -45,7 +45,9 @@ class FundingPercentile(Factor):
         if FUNDING_COL not in df.columns:
             for w in _windows:
                 df[f"funding_pct_{w}"] = np.nan
-            return df[_names]
+            self.periods = _windows
+        self.names = _names
+        return df[_names]
 
         f = df[FUNDING_COL].astype(float)
         for w in _windows:
@@ -56,4 +58,6 @@ class FundingPercentile(Factor):
                     self._pct_rank_last, raw=True
                 )
 
+        self.periods = _windows
+        self.names = _names
         return df[_names]

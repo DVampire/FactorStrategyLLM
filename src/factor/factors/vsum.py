@@ -58,4 +58,6 @@ class VSUM(Factor):
             df[f"vsumn_{window}"] = 1.0 - vsump
             df[f"vsumd_{window}"] = 2.0 * vsump - 1.0
             
+        self.windows = _windows
+        self.names = _names
         return df[_names]

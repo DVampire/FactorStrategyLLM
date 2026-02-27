@@ -60,5 +60,7 @@ class EfficiencyRatio(Factor):
             er = divide(directional, noise).clip(lower=0.0, upper=1.0)
             df[f"er_{p}"] = er
 
+        self.periods = _periods
+        self.names = _names
         return df[_names]
 
