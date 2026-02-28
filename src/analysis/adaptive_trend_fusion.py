@@ -29,9 +29,16 @@ from src.analysis.types import (
     COLORS, PALETTE, ROOT,
     REGIME_COLORS,
     FactorAnalysis,
-    build_report_md, create_report_dir, llm_analyze, load_and_compute,
-    md_table, save_chart, style_ax,
-    shade_regimes, regime_legend, first_of_runs_mask,
+    build_report_md, 
+    create_report_dir, 
+    llm_analyze, 
+    load_and_compute,
+    md_table, 
+    save_chart,
+    style_ax,
+    shade_regimes, 
+    regime_legend, 
+    first_of_runs_mask,
 )
 
 import matplotlib
@@ -50,6 +57,33 @@ from matplotlib.colors import LinearSegmentedColormap
 
 def _clip01(x):
     return np.clip(x, 0.0, 1.0)
+
+
+def shade_supertrend(ax, ts: "pd.Series", st_dir: "pd.Series", alpha: float = 0.08) -> None:
+    """Shade full-height background by Supertrend direction (Binance-like blocks)."""
+    if st_dir is None or (not st_dir.notna().any()):
+        return
+    ts = pd.to_datetime(ts, errors="coerce")
+    sd = st_dir.astype(float).ffill()
+    # normalize direction to -1 / 0 / +1
+    sd = sd.apply(lambda x: 1.0 if x > 0 else (-1.0 if x < 0 else 0.0))
+
+    vals = sd.values
+    if len(vals) == 0:
+        return
+    seg_start = 0
+    for i in range(1, len(vals)):
+        if vals[i] != vals[seg_start]:
+            d = vals[seg_start]
+            if d != 0.0:
+                clr = COLORS["fill_l"] if d > 0 else COLORS["fill_s"]
+                ax.axvspan(ts.iloc[seg_start], ts.iloc[i - 1], color=clr, alpha=alpha, linewidth=0, zorder=0)
+            seg_start = i
+    # tail
+    d = vals[seg_start]
+    if d != 0.0:
+        clr = COLORS["fill_l"] if d > 0 else COLORS["fill_s"]
+        ax.axvspan(ts.iloc[seg_start], ts.iloc[-1], color=clr, alpha=alpha, linewidth=0, zorder=0)
 
 
 
@@ -72,26 +106,50 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
     # ── Regime classification thresholds (analysis-only, independent of strategy) ──
     # Use a hysteresis state machine so regimes don't flicker around thresholds.
     # Enter/exit thresholds are different (like Schmitt trigger).
-    # - trend: CHOP low AND ADX strong
-    # - range: CHOP high (no ADX requirement; choppy is choppy)
+    # Restore classic regime semantics:
+    # - trend: CHOP low + ADX strong (directional, tradable trend)
+    # - range: CHOP high (choppy). We add a DI alternation confirmation to avoid
+    #          labeling one-direction strong moves as range.
     # - transition: in-between / cooling-off
     regime_chop_trend_enter: float = 45.0
     regime_chop_trend_exit: float = 47.0
-    regime_chop_range_enter: float = 50.0
-    regime_chop_range_exit: float = 48.0
+    # Strong-direction override: when directionality is very strong, allow trend even
+    # if CHOP_280 hasn't cooled down yet (CHOP is smooth & laggy on sharp moves).
+    regime_chop_trend_override_max: float = 52.0
+    regime_trend_override_adx_min: float = 35.0
+    regime_trend_override_di_spread_min: float = 18.0
+    regime_trend_override_flip_max: float = 0.03
+    regime_trend_override_confirm_bars: int = 20
+    # Loosen range CHOP gate so low-ADX range is not too rare (CHOP_280 is smooth).
+    regime_chop_range_enter: float = 47.0
+    regime_chop_range_exit: float = 45.0
+    # Trend strength gate
     regime_adx_enter: float = 25.0
     regime_adx_exit: float = 23.0
-    # Regime “trendiness” helper: Efficiency Ratio (ER)
-    # ER = |close - close[-W]| / sum(|diff(close)|) in last W bars, in [0, 1]
-    # - low ER  → choppy/mean-reverting (prefer range)
-    # - high ER → directional (prefer trend)
-    regime_er_window: int = 60
-    regime_er_trend_min: float = 0.35
-    regime_er_range_max: float = 0.25
-    # Light ADX smoothing to reduce threshold chatter (avoid heavy lag).
-    regime_adx_smooth: int = 15
+    # DI alternation confirmation for range (based on +DI/-DI flips)
+    regime_di_smooth: int = 15
+    regime_flip_window: int = 120
+    regime_flip_range_enter: float = 0.06   # flips per bar in window
+    regime_flip_range_exit: float = 0.04
+    # Sideways confirmation for range: low ADX and/or low DI spread (directionality weak).
+    regime_range_adx_enter: float = 24.0
+    regime_range_adx_exit: float = 27.0
+    regime_di_spread_range_enter: float = 8.0
+    regime_di_spread_range_exit: float = 10.0
+    # Smoothing: median-filter window applied to CHOP_280 / ADX before thresholding.
+    # This is used only for regime coloring in charts (analysis), not strategy trading.
+    regime_smooth_window: int = 60     # ~1 hour on 1-min bars
     # Minimum dwell: states shorter than this are merged into the previous state.
-    regime_min_dwell: int = 60         # bars (~1 hour)
+    regime_min_dwell: int = 60         # default for trend/transition
+    # Keep range blocks long (~200–300 bars typical) without deleting them completely.
+    regime_min_dwell_range: int = 150
+    # Bridge small transition gaps between range blocks to form longer “sideways” regimes.
+    regime_range_gap_fill: int = 60
+    # Also allow range → (short trend) → range to be merged into range, when the
+    # short trend segment still looks choppy (high CHOP / non-low flip_rate).
+    regime_range_trend_gap_fill: int = 240
+    # Merge short trend bursts into transition (avoid tiny green flickers).
+    regime_min_dwell_trend: int = 120
 
     # ── Abstract method implementations ─────────────────────────────────
 
@@ -155,75 +213,168 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
         dist_atr = (price - ema_entry).abs() / atr
 
         # --- Regime classification ------------------------------------------------
-        # Why “trend ↔ transition” flickers in volatile segments:
-        # - CHOP_280 is slow and often sits in the middle band.
-        # - ADX hovers around enter/exit thresholds and repeatedly flips trend↔transition.
-        # Fix: add an Efficiency Ratio (ER) gate so *choppy but volatile* periods
-        # are treated as range, and require ER to be sufficiently high for trend.
+        # CHOP_280-based regime with hysteresis (enter/exit thresholds) plus smoothing
+        # and minimum-dwell post-processing to avoid flicker.
         regime_chop_col = f"chop_{self.regime_chop_periods[0]}"
-        chop_regime = df[regime_chop_col].astype(float)  # already a 280-bar indicator
-        adx_sw = max(1, int(self.regime_adx_smooth))
-        adx_smooth = adx.rolling(adx_sw, min_periods=1).median()
+        chop_raw = df[regime_chop_col].astype(float)
+        sw = max(1, int(self.regime_smooth_window))
+        chop_regime = chop_raw.rolling(sw, min_periods=1, center=True).median()
+        adx_smooth = adx.rolling(sw, min_periods=1, center=True).median()
 
-        # Efficiency Ratio (ER) — causal window
-        er_w = max(2, int(self.regime_er_window))
-        move = (price - price.shift(er_w)).abs()
-        vol = price.diff().abs().rolling(er_w, min_periods=1).sum().replace(0.0, np.nan)
-        er = (move / vol).fillna(0.0).clip(0.0, 1.0)
+        # Direction/alternation diagnostics from +DI/-DI (same ADX period)
+        di_sw = max(1, int(self.regime_di_smooth))
+        pdi = df.get(f"plus_di_{c['adx_period']}", pd.Series(np.nan, index=df.index)).astype(float)
+        mdi = df.get(f"minus_di_{c['adx_period']}", pd.Series(np.nan, index=df.index)).astype(float)
+        pdi_s = pdi.rolling(di_sw, min_periods=1).median()
+        mdi_s = mdi.rolling(di_sw, min_periods=1).median()
+        di_signed = (pdi_s - mdi_s)
+        di_spread = di_signed.abs()
+        di_dir = np.sign(di_signed).replace(0.0, np.nan).ffill().fillna(0.0)
+
+        # Flip rate: how often DI direction alternates (higher => choppy)
+        flip_w = max(10, int(self.regime_flip_window))
+        flips = (di_dir != di_dir.shift(1)).astype(float).fillna(0.0)
+        flip_rate = flips.rolling(flip_w, min_periods=1).mean()
 
         # Hysteresis state machine for regime (more persistent "range" blocks)
         n = len(df)
         regime_arr = np.empty(n, dtype=object)
         state = "transition"
+        dir_run = 0
+        prev_dir = 0.0
         for i in range(n):
             cr = float(chop_regime.iloc[i]) if not np.isnan(chop_regime.iloc[i]) else np.nan
             ar = float(adx_smooth.iloc[i]) if not np.isnan(adx_smooth.iloc[i]) else np.nan
-            eri = float(er.iloc[i]) if not np.isnan(er.iloc[i]) else 0.0
+            fr = float(flip_rate.iloc[i]) if not np.isnan(flip_rate.iloc[i]) else 0.0
+            ds = float(di_spread.iloc[i]) if not np.isnan(di_spread.iloc[i]) else np.nan
 
-            # Helper predicates
-            is_range = (
-                (not np.isnan(cr) and cr >= self.regime_chop_range_enter) or
-                ((not np.isnan(cr) and cr >= self.regime_chop_range_exit) and (eri <= self.regime_er_range_max))
+            range_confirm_enter = (fr >= self.regime_flip_range_enter) or (
+                (not np.isnan(ar) and ar <= self.regime_range_adx_enter)
+            ) or ((not np.isnan(ds) and ds <= self.regime_di_spread_range_enter))
+            range_confirm_exit_ok = (fr <= self.regime_flip_range_exit) or (
+                (not np.isnan(ar) and ar >= self.regime_range_adx_exit)
+                and (not np.isnan(ds) and ds >= self.regime_di_spread_range_exit)
             )
-            is_trend = (
-                (not np.isnan(cr) and cr <= self.regime_chop_trend_enter) and
-                (not np.isnan(ar) and ar >= self.regime_adx_enter) and
-                (eri >= self.regime_er_trend_min)
+
+            ddir = float(di_dir.iloc[i]) if not np.isnan(di_dir.iloc[i]) else 0.0
+            if ddir != 0.0 and ddir == prev_dir:
+                dir_run += 1
+            elif ddir != 0.0:
+                dir_run = 1
+            else:
+                dir_run = 0
+            prev_dir = ddir
+
+            trend_override = (
+                (not np.isnan(cr) and cr <= self.regime_chop_trend_override_max)
+                and (not np.isnan(ar) and ar >= self.regime_trend_override_adx_min)
+                and (not np.isnan(ds) and ds >= self.regime_trend_override_di_spread_min)
+                and (fr <= self.regime_trend_override_flip_max)
+                and (dir_run >= max(1, int(self.regime_trend_override_confirm_bars)))
             )
 
             if state == "trend":
-                # range has highest priority if CHOP is high enough
-                if is_range:
+                # trend → range when CHOP is high AND sideways confirmation holds
+                if (not trend_override) and (not np.isnan(cr) and cr >= self.regime_chop_range_enter) and range_confirm_enter:
                     state = "range"
                 # exit trend when CHOP rises or ADX weakens
-                elif (not np.isnan(cr) and cr >= self.regime_chop_trend_exit) or (
-                    not np.isnan(ar) and ar < self.regime_adx_exit
-                ) or (eri < self.regime_er_trend_min):
+                elif (not trend_override) and (
+                    (not np.isnan(cr) and cr >= self.regime_chop_trend_exit)
+                    or (not np.isnan(ar) and ar < self.regime_adx_exit)
+                ):
                     state = "transition"
             elif state == "range":
-                # stay range until CHOP cools down below exit threshold
-                if (not np.isnan(cr) and cr <= self.regime_chop_range_exit) and (eri > self.regime_er_range_max):
+                # stay range until CHOP cools and sideways confirmation no longer holds
+                if (not np.isnan(cr) and cr <= self.regime_chop_range_exit) and range_confirm_exit_ok:
                     state = "transition"
             else:
                 # transition → range
-                if is_range:
+                if trend_override:
+                    state = "trend"
+                elif (not np.isnan(cr) and cr >= self.regime_chop_range_enter) and range_confirm_enter:
                     state = "range"
                 # transition → trend
-                elif is_trend:
+                elif (not np.isnan(cr) and cr <= self.regime_chop_trend_enter) and (
+                    not np.isnan(ar) and ar >= self.regime_adx_enter
+                ):
                     state = "trend"
                 else:
                     state = "transition"
 
             # allow direct range → trend when both are very strong
-            if state == "transition" and is_trend:
-                state = "trend"
+            if state == "transition":
+                if (not np.isnan(cr) and cr <= self.regime_chop_trend_enter) and (
+                    not np.isnan(ar) and ar >= self.regime_adx_enter
+                ):
+                    state = "trend"
 
             regime_arr[i] = state
 
         regime = pd.Series(regime_arr, index=df.index)
 
+        # Bridge short gaps between range blocks (morphological closing):
+        # - range → (short transition) → range  => fill to range
+        # - range → (short trend) → range       => fill to range when that short
+        #   trend still looks choppy (CHOP not low, flip_rate not low)
+        gap_fill = max(0, int(getattr(self, "regime_range_gap_fill", 0)))
+        trend_gap_fill = max(0, int(getattr(self, "regime_range_trend_gap_fill", 0)))
+        if gap_fill > 0 or trend_gap_fill > 0:
+            arr = regime.values.copy()
+            changed = True
+            while changed:
+                changed = False
+                seg_start = 0
+                segs = []
+                for i in range(1, len(arr)):
+                    if arr[i] != arr[seg_start]:
+                        segs.append((arr[seg_start], seg_start, i))
+                        seg_start = i
+                segs.append((arr[seg_start], seg_start, len(arr)))
+
+                for k in range(1, len(segs) - 1):
+                    reg_k, a, b = segs[k]
+                    if segs[k - 1][0] == "range" and segs[k + 1][0] == "range":
+                        seg_len = b - a
+                        # fill short transition gaps
+                        if reg_k == "transition" and seg_len <= gap_fill:
+                            arr[a:b] = "range"
+                            changed = True
+                        # fill short trend gaps if they still look choppy
+                        elif reg_k == "trend" and seg_len <= trend_gap_fill:
+                            chop_med = float(chop_regime.iloc[a:b].median())
+                            flip_med = float(flip_rate.iloc[a:b].median())
+                            adx_med = float(adx_smooth.iloc[a:b].median())
+                            dis_med = float(di_spread.iloc[a:b].median())
+                            sideways_ok = (flip_med >= self.regime_flip_range_exit) or (
+                                adx_med <= self.regime_range_adx_exit
+                            ) or (dis_med <= self.regime_di_spread_range_exit)
+                            if (chop_med >= self.regime_chop_range_exit) and sideways_ok:
+                                arr[a:b] = "range"
+                                changed = True
+            regime = pd.Series(arr, index=df.index)
+
+        # Minimum-dwell defaults (used by post-processing rules below)
+        min_dwell = max(1, int(self.regime_min_dwell))
+        min_dwell_range = max(1, int(getattr(self, "regime_min_dwell_range", min_dwell)))
+
+        # Merge short trend bursts into transition (reduce tiny green segments).
+        t_dwell = max(1, int(getattr(self, "regime_min_dwell_trend", min_dwell)))
+        arr = regime.values.copy()
+        seg_start = 0
+        for i in range(1, len(arr)):
+            if arr[i] != arr[seg_start]:
+                if arr[seg_start] == "trend" and (i - seg_start) < t_dwell:
+                    left = arr[seg_start - 1] if seg_start > 0 else None
+                    right = arr[i]  # state after this segment
+                    arr[seg_start:i] = "range" if (left == "range" and right == "range") else "transition"
+                seg_start = i
+        # tail segment
+        if arr[seg_start] == "trend" and (len(arr) - seg_start) < t_dwell:
+            left = arr[seg_start - 1] if seg_start > 0 else None
+            arr[seg_start:] = "range" if left == "range" else "transition"
+        regime = pd.Series(arr, index=df.index)
+
         # Minimum-dwell: merge short-lived segments into predecessor
-        min_dwell = max(1, self.regime_min_dwell)
         regime_arr = regime.values.copy()
         changed = True
         while changed:
@@ -232,13 +383,15 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
             for i in range(1, len(regime_arr)):
                 if regime_arr[i] != regime_arr[seg_start]:
                     seg_len = i - seg_start
-                    if seg_len < min_dwell and seg_start > 0:
+                    dwell = min_dwell_range if regime_arr[seg_start] == "range" else min_dwell
+                    if seg_len < dwell and seg_start > 0:
                         prev = regime_arr[seg_start - 1]
                         regime_arr[seg_start:i] = prev
                         changed = True
                     seg_start = i
             tail_len = len(regime_arr) - seg_start
-            if tail_len < min_dwell and seg_start > 0:
+            dwell = min_dwell_range if regime_arr[seg_start] == "range" else min_dwell
+            if tail_len < dwell and seg_start > 0:
                 prev = regime_arr[seg_start - 1]
                 regime_arr[seg_start:] = prev
                 changed = True
@@ -317,7 +470,8 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
             # regime debug columns (for CSV / diagnosis)
             "chop_regime": chop_regime,
             "adx_regime": adx_smooth,
-            "er_regime": er,
+            "di_spread_regime": di_spread,
+            "flip_rate_regime": flip_rate,
             "regime": regime,
             "ret_1": ret_1,
             "ret_30": ret_30, "ret_60": ret_60, "ret_120": ret_120,
@@ -326,7 +480,7 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
     def get_sections(self) -> list:
         scores_df = self._compute_scores()
         # Optional: save factor df + scores/regime into a single CSV for diagnosis
-        if getattr(self.args, "save_csv", False):
+        if getattr(self.args, "save_csv", True):
             try:
                 debug_df = self.df.copy()
                 for col in scores_df.columns:
@@ -668,40 +822,35 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
         fig.patch.set_facecolor(COLORS["bg"])
         style_ax(ax)
 
-        if st_dir.notna().any():
-            sd_ff = st_dir.ffill()
-            sv_ff = st_val.ffill()
-            # Green / red shaded area between price and ST band
-            ax.fill_between(ts, price, sv_ff,
-                            where=(sd_ff == 1.0),
-                            color=COLORS["long_mk"],  alpha=0.22, linewidth=0, zorder=1)
-            ax.fill_between(ts, price, sv_ff,
-                            where=(sd_ff == -1.0),
-                            color=COLORS["short_mk"], alpha=0.22, linewidth=0, zorder=1)
-            # ST band line colored by direction
-            ts_vals = ts.values
-            sv_vals = sv_ff.values
-            sd_vals = sd_ff.values
-            seg = 0
-            for i in range(1, len(sd_vals)):
-                if sd_vals[i] != sd_vals[seg]:
-                    clr = COLORS["long_mk"] if sd_vals[seg] == 1.0 else COLORS["short_mk"]
-                    ax.plot(ts_vals[seg:i + 1], sv_vals[seg:i + 1],
-                            linewidth=1.4, color=clr, alpha=0.95, zorder=2)
-                    seg = i
-            clr = COLORS["long_mk"] if sd_vals[seg] == 1.0 else COLORS["short_mk"]
-            ax.plot(ts_vals[seg:], sv_vals[seg:],
-                    linewidth=1.4, color=clr, alpha=0.95, zorder=2)
+        ts = pd.to_datetime(ts, errors="coerce")
+        p = pd.Series(price).astype(float)
 
-        # Neutral price line on top
-        ax.plot(ts, price, linewidth=0.9, color=COLORS["price"], zorder=3)
+        # Background blocks like state_timeline (no vertical striping)
+        shade_supertrend(ax, ts, st_dir, alpha=0.10)
+
+        if st_dir.notna().any():
+            sd_ff = st_dir.astype(float).ffill().values
+            sv_ff = st_val.astype(float).ffill().values
+            ts_vals = ts.values
+            # ST band line colored by direction
+            seg = 0
+            for i in range(1, len(sd_ff)):
+                if sd_ff[i] != sd_ff[seg]:
+                    if np.isfinite(sd_ff[seg]) and sd_ff[seg] != 0.0:
+                        clr = COLORS["long_mk"] if sd_ff[seg] > 0 else COLORS["short_mk"]
+                        ax.plot(ts_vals[seg:i + 1], sv_ff[seg:i + 1],
+                                linewidth=1.6, color=clr, alpha=0.95, zorder=2)
+                    seg = i
+            if np.isfinite(sd_ff[seg]) and sd_ff[seg] != 0.0:
+                clr = COLORS["long_mk"] if sd_ff[seg] > 0 else COLORS["short_mk"]
+                ax.plot(ts_vals[seg:], sv_ff[seg:],
+                        linewidth=1.6, color=clr, alpha=0.95, zorder=2)
 
         ax.set_title(title, color=COLORS["text"], fontsize=11, fontweight="bold")
         ax.set_ylabel("价格", fontsize=9, color=COLORS["text"])
         handles = [
-            mlines.Line2D([], [], color=COLORS["price"], linewidth=0.9, label="收盘价"),
-            mpatches.Patch(color=COLORS["long_mk"],  alpha=0.5, label="多头区域 ↑"),
-            mpatches.Patch(color=COLORS["short_mk"], alpha=0.5, label="空头区域 ↓"),
+            mpatches.Patch(color=COLORS["fill_l"],  alpha=0.35, label="多头区域 ↑"),
+            mpatches.Patch(color=COLORS["fill_s"], alpha=0.35, label="空头区域 ↓"),
         ]
         ax.legend(handles=handles, fontsize=7, loc="upper left",
                   facecolor=COLORS["panel"], edgecolor=COLORS["border"],

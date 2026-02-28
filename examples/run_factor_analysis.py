@@ -38,7 +38,7 @@ def parse_args():
     )
     p.add_argument("--symbol", default="BTCUSDT")
     p.add_argument("--start", default="2026-02-16T00:00:00")
-    p.add_argument("--end",   default="2026-02-27T00:00:00")
+    p.add_argument("--end",   default="2026-02-28T00:00:00")
     p.add_argument(
         "--interval", default="1m",
         choices=["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h"],
@@ -54,12 +54,21 @@ def parse_args():
                         "(default: openrouter/gpt-5.2)")
     p.add_argument("--no-llm", action="store_true",
                    help="Skip LLM analysis (faster, cheaper — tables and charts only)")
-    p.add_argument(
+    # Save CSV by default for easier offline diagnosis
+    g = p.add_mutually_exclusive_group()
+    g.add_argument(
         "--save-csv",
+        dest="save_csv",
         action="store_true",
-        help="Also save a CSV with factors + scores into the report directory "
-             "(e.g. factors_and_scores.csv).",
+        help="Save factors + scores into CSV in the report directory (default: on).",
     )
+    g.add_argument(
+        "--no-save-csv",
+        dest="save_csv",
+        action="store_false",
+        help="Disable saving factors + scores CSV.",
+    )
+    p.set_defaults(save_csv=True)
     p.add_argument("--list-strategies", action="store_true",
                    help="List available analysis strategies and exit")
     return p.parse_args()
