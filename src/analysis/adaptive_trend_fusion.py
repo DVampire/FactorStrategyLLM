@@ -70,12 +70,21 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
     regime_chop_periods: List[int] = [280]
 
     # ── Regime classification thresholds (analysis-only, independent of strategy) ──
-    regime_chop_range_min: float = 52.0
-    regime_adx_min: float = 25.0
-    # Smoothing: median-filter window applied to chop_280 before thresholding.
+    # Use a hysteresis state machine so regimes don't flicker around thresholds.
+    # Enter/exit thresholds are different (like Schmitt trigger).
+    # - trend: CHOP low AND ADX strong
+    # - range: CHOP high (no ADX requirement; choppy is choppy)
+    # - transition: in-between / cooling-off
+    regime_chop_trend_enter: float = 45.0
+    regime_chop_trend_exit: float = 47.0
+    regime_chop_range_enter: float = 50.0
+    regime_chop_range_exit: float = 48.0
+    regime_adx_enter: float = 25.0
+    regime_adx_exit: float = 23.0
+    # Smoothing: median-filter window applied to chop_280 / ADX before thresholding.
     regime_smooth_window: int = 60     # ~1 hour on 1-min bars
     # Minimum dwell: states shorter than this are merged into the previous state.
-    regime_min_dwell: int = 30         # bars
+    regime_min_dwell: int = 60         # bars (~1 hour)
 
     # ── Abstract method implementations ─────────────────────────────────
 
@@ -149,11 +158,49 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
         chop_regime = chop_raw.rolling(sw, min_periods=1, center=True).median()
         adx_smooth = adx.rolling(sw, min_periods=1, center=True).median()
 
-        regime = pd.Series("transition", index=df.index)
-        trend_mask = (chop_regime <= c["chop_trend_max"]) & (adx_smooth >= self.regime_adx_min)
-        regime[trend_mask] = "trend"
-        range_mask = chop_regime >= self.regime_chop_range_min
-        regime[range_mask] = "range"
+        # Hysteresis state machine for regime (more persistent "range" blocks)
+        n = len(df)
+        regime_arr = np.empty(n, dtype=object)
+        state = "transition"
+        for i in range(n):
+            cr = float(chop_regime.iloc[i]) if not np.isnan(chop_regime.iloc[i]) else np.nan
+            ar = float(adx_smooth.iloc[i]) if not np.isnan(adx_smooth.iloc[i]) else np.nan
+
+            if state == "trend":
+                # range has highest priority if CHOP is high enough
+                if not np.isnan(cr) and cr >= self.regime_chop_range_enter:
+                    state = "range"
+                # exit trend when CHOP rises or ADX weakens
+                elif (not np.isnan(cr) and cr >= self.regime_chop_trend_exit) or (
+                    not np.isnan(ar) and ar < self.regime_adx_exit
+                ):
+                    state = "transition"
+            elif state == "range":
+                # stay range until CHOP cools down below exit threshold
+                if not np.isnan(cr) and cr <= self.regime_chop_range_exit:
+                    state = "transition"
+            else:
+                # transition → range
+                if not np.isnan(cr) and cr >= self.regime_chop_range_enter:
+                    state = "range"
+                # transition → trend
+                elif (not np.isnan(cr) and cr <= self.regime_chop_trend_enter) and (
+                    not np.isnan(ar) and ar >= self.regime_adx_enter
+                ):
+                    state = "trend"
+                else:
+                    state = "transition"
+
+            # allow direct range → trend when both are very strong
+            if state == "transition":
+                if (not np.isnan(cr) and cr <= self.regime_chop_trend_enter) and (
+                    not np.isnan(ar) and ar >= self.regime_adx_enter
+                ):
+                    state = "trend"
+
+            regime_arr[i] = state
+
+        regime = pd.Series(regime_arr, index=df.index)
 
         # Minimum-dwell: merge short-lived segments into predecessor
         min_dwell = max(1, self.regime_min_dwell)
