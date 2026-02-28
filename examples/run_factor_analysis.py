@@ -54,6 +54,12 @@ def parse_args():
                         "(default: openrouter/gpt-5.2)")
     p.add_argument("--no-llm", action="store_true",
                    help="Skip LLM analysis (faster, cheaper — tables and charts only)")
+    p.add_argument(
+        "--save-csv",
+        action="store_true",
+        help="Also save a CSV with factors + scores into the report directory "
+             "(e.g. factors_and_scores.csv).",
+    )
     p.add_argument("--list-strategies", action="store_true",
                    help="List available analysis strategies and exit")
     return p.parse_args()

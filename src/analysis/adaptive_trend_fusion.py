@@ -81,8 +81,15 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
     regime_chop_range_exit: float = 48.0
     regime_adx_enter: float = 25.0
     regime_adx_exit: float = 23.0
-    # Smoothing: median-filter window applied to chop_280 / ADX before thresholding.
-    regime_smooth_window: int = 60     # ~1 hour on 1-min bars
+    # Regime “trendiness” helper: Efficiency Ratio (ER)
+    # ER = |close - close[-W]| / sum(|diff(close)|) in last W bars, in [0, 1]
+    # - low ER  → choppy/mean-reverting (prefer range)
+    # - high ER → directional (prefer trend)
+    regime_er_window: int = 60
+    regime_er_trend_min: float = 0.35
+    regime_er_range_max: float = 0.25
+    # Light ADX smoothing to reduce threshold chatter (avoid heavy lag).
+    regime_adx_smooth: int = 15
     # Minimum dwell: states shorter than this are merged into the previous state.
     regime_min_dwell: int = 60         # bars (~1 hour)
 
@@ -148,15 +155,21 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
         dist_atr = (price - ema_entry).abs() / atr
 
         # --- Regime classification ------------------------------------------------
-        # 1) Smooth chop_280 with rolling median to remove single-bar spikes.
-        # 2) Classify: trend (low CHOP + strong ADX), range (high CHOP), else transition.
-        # 3) Merge short-lived segments (< regime_min_dwell) into their predecessor,
-        #    so regimes represent sustained market conditions, not transient flickers.
+        # Why “trend ↔ transition” flickers in volatile segments:
+        # - CHOP_280 is slow and often sits in the middle band.
+        # - ADX hovers around enter/exit thresholds and repeatedly flips trend↔transition.
+        # Fix: add an Efficiency Ratio (ER) gate so *choppy but volatile* periods
+        # are treated as range, and require ER to be sufficiently high for trend.
         regime_chop_col = f"chop_{self.regime_chop_periods[0]}"
-        chop_raw = df[regime_chop_col].astype(float)
-        sw = max(1, self.regime_smooth_window)
-        chop_regime = chop_raw.rolling(sw, min_periods=1, center=True).median()
-        adx_smooth = adx.rolling(sw, min_periods=1, center=True).median()
+        chop_regime = df[regime_chop_col].astype(float)  # already a 280-bar indicator
+        adx_sw = max(1, int(self.regime_adx_smooth))
+        adx_smooth = adx.rolling(adx_sw, min_periods=1).median()
+
+        # Efficiency Ratio (ER) — causal window
+        er_w = max(2, int(self.regime_er_window))
+        move = (price - price.shift(er_w)).abs()
+        vol = price.diff().abs().rolling(er_w, min_periods=1).sum().replace(0.0, np.nan)
+        er = (move / vol).fillna(0.0).clip(0.0, 1.0)
 
         # Hysteresis state machine for regime (more persistent "range" blocks)
         n = len(df)
@@ -165,38 +178,45 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
         for i in range(n):
             cr = float(chop_regime.iloc[i]) if not np.isnan(chop_regime.iloc[i]) else np.nan
             ar = float(adx_smooth.iloc[i]) if not np.isnan(adx_smooth.iloc[i]) else np.nan
+            eri = float(er.iloc[i]) if not np.isnan(er.iloc[i]) else 0.0
+
+            # Helper predicates
+            is_range = (
+                (not np.isnan(cr) and cr >= self.regime_chop_range_enter) or
+                ((not np.isnan(cr) and cr >= self.regime_chop_range_exit) and (eri <= self.regime_er_range_max))
+            )
+            is_trend = (
+                (not np.isnan(cr) and cr <= self.regime_chop_trend_enter) and
+                (not np.isnan(ar) and ar >= self.regime_adx_enter) and
+                (eri >= self.regime_er_trend_min)
+            )
 
             if state == "trend":
                 # range has highest priority if CHOP is high enough
-                if not np.isnan(cr) and cr >= self.regime_chop_range_enter:
+                if is_range:
                     state = "range"
                 # exit trend when CHOP rises or ADX weakens
                 elif (not np.isnan(cr) and cr >= self.regime_chop_trend_exit) or (
                     not np.isnan(ar) and ar < self.regime_adx_exit
-                ):
+                ) or (eri < self.regime_er_trend_min):
                     state = "transition"
             elif state == "range":
                 # stay range until CHOP cools down below exit threshold
-                if not np.isnan(cr) and cr <= self.regime_chop_range_exit:
+                if (not np.isnan(cr) and cr <= self.regime_chop_range_exit) and (eri > self.regime_er_range_max):
                     state = "transition"
             else:
                 # transition → range
-                if not np.isnan(cr) and cr >= self.regime_chop_range_enter:
+                if is_range:
                     state = "range"
                 # transition → trend
-                elif (not np.isnan(cr) and cr <= self.regime_chop_trend_enter) and (
-                    not np.isnan(ar) and ar >= self.regime_adx_enter
-                ):
+                elif is_trend:
                     state = "trend"
                 else:
                     state = "transition"
 
             # allow direct range → trend when both are very strong
-            if state == "transition":
-                if (not np.isnan(cr) and cr <= self.regime_chop_trend_enter) and (
-                    not np.isnan(ar) and ar >= self.regime_adx_enter
-                ):
-                    state = "trend"
+            if state == "transition" and is_trend:
+                state = "trend"
 
             regime_arr[i] = state
 
@@ -294,6 +314,10 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
             "s_mtf": s_mtf, "s_ema_pos": s_ema_pos,
             "score_total": score_total,
             "dist_atr": dist_atr,
+            # regime debug columns (for CSV / diagnosis)
+            "chop_regime": chop_regime,
+            "adx_regime": adx_smooth,
+            "er_regime": er,
             "regime": regime,
             "ret_1": ret_1,
             "ret_30": ret_30, "ret_60": ret_60, "ret_120": ret_120,
@@ -301,6 +325,16 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
 
     def get_sections(self) -> list:
         scores_df = self._compute_scores()
+        # Optional: save factor df + scores/regime into a single CSV for diagnosis
+        if getattr(self.args, "save_csv", False):
+            try:
+                debug_df = self.df.copy()
+                for col in scores_df.columns:
+                    debug_df[col] = scores_df[col].values
+                debug_df.to_csv(self.report_dir / "factors_and_scores.csv", index=False)
+            except Exception:
+                # Don't fail report generation on debug dump
+                pass
         kw = dict(model_name=self.model_name, use_llm=self.use_llm)
         return [
             self.sec_panorama(scores_df, **kw),
