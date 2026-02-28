@@ -97,79 +97,53 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
 
     strategy_name = "adaptive_trend_fusion"
 
-    # Longer-period Supertrend used only for panorama visualization (direction fill).
-    # period=50 on 1-minute bars ≈ ~50-bar smoothing, producing stable direction blocks.
-    panorama_st_period: int = 50
-    panorama_st_mult: float = 3.0
-    regime_chop_periods: List[int] = [280]
+    # Supertrend parameters for visualization (analysis-only, independent of strategy config).
+    # Use more stable settings on 1-minute bars to avoid excessive flips.
+    st_short_period: int = 10
+    st_short_mult: float = 3.0
+    st_long_period: int = 50
+    st_long_mult: float = 3.0
 
-    # ── Regime classification thresholds (analysis-only, independent of strategy) ──
-    # Use a hysteresis state machine so regimes don't flicker around thresholds.
-    # Enter/exit thresholds are different (like Schmitt trigger).
-    # Restore classic regime semantics:
-    # - trend: CHOP low + ADX strong (directional, tradable trend)
-    # - range: CHOP high (choppy). We add a DI alternation confirmation to avoid
-    #          labeling one-direction strong moves as range.
-    # - transition: in-between / cooling-off
-    regime_chop_trend_enter: float = 45.0
-    regime_chop_trend_exit: float = 47.0
-    # Strong-direction override: when directionality is very strong, allow trend even
-    # if CHOP_280 hasn't cooled down yet (CHOP is smooth & laggy on sharp moves).
-    regime_chop_trend_override_max: float = 52.0
-    regime_trend_override_adx_min: float = 35.0
-    regime_trend_override_di_spread_min: float = 18.0
-    regime_trend_override_flip_max: float = 0.03
-    regime_trend_override_confirm_bars: int = 20
-    # Loosen range CHOP gate so low-ADX range is not too rare (CHOP_280 is smooth).
-    regime_chop_range_enter: float = 47.0
-    regime_chop_range_exit: float = 45.0
-    # Trend strength gate
-    regime_adx_enter: float = 25.0
-    regime_adx_exit: float = 23.0
-    # DI alternation confirmation for range (based on +DI/-DI flips)
-    regime_di_smooth: int = 15
-    regime_flip_window: int = 120
-    regime_flip_range_enter: float = 0.06   # flips per bar in window
-    regime_flip_range_exit: float = 0.04
-    # Sideways confirmation for range: low ADX and/or low DI spread (directionality weak).
-    regime_range_adx_enter: float = 24.0
-    regime_range_adx_exit: float = 27.0
-    regime_di_spread_range_enter: float = 8.0
-    regime_di_spread_range_exit: float = 10.0
-    # Smoothing: median-filter window applied to CHOP_280 / ADX before thresholding.
-    # This is used only for regime coloring in charts (analysis), not strategy trading.
-    regime_smooth_window: int = 60     # ~1 hour on 1-min bars
-    # Minimum dwell: states shorter than this are merged into the previous state.
-    regime_min_dwell: int = 60         # default for trend/transition
-    # Keep range blocks long (~200–300 bars typical) without deleting them completely.
+    # Panorama uses the long Supertrend as a trend filter overlay.
+    panorama_st_period: int = st_long_period
+    panorama_st_mult: float = st_long_mult
+    # All core regime thresholds live in AdaptiveTrendFusionStrategy (via self.c).
+    # Only visualisation-only parameters are defined here.
+
+    # Fallback CHOP period if strategy cfg doesn't carry regime_chop_period
+    regime_chop_periods: List[int] = [280]
+    # Fallback smooth window (analysis and strategy both use causal rolling)
+    regime_smooth_window: int = 60
+
+    # ── Chart-only post-processing (NEVER use in live/backtest strategy) ─────────
+    regime_min_dwell: int = 60
     regime_min_dwell_range: int = 150
-    # Bridge small transition gaps between range blocks to form longer “sideways” regimes.
     regime_range_gap_fill: int = 60
-    # Also allow range → (short trend) → range to be merged into range, when the
-    # short trend segment still looks choppy (high CHOP / non-low flip_rate).
     regime_range_trend_gap_fill: int = 240
-    # Merge short trend bursts into transition (avoid tiny green flickers).
     regime_min_dwell_trend: int = 120
+
 
     # ── Abstract method implementations ─────────────────────────────────
 
     def get_cfg(self) -> Dict[str, Any]:
         from src.strategy.futures.adaptive_trend_fusion import AdaptiveTrendFusionStrategy
         s = AdaptiveTrendFusionStrategy()
+        self._regime_classifier = s._regime_classifier
         return {k: getattr(s, k) for k in s.model_fields}
 
     def get_factor_calls(self) -> List[Tuple[str, dict]]:
         c = self.c
+        regime_chop_period = int(c.get("regime_chop_period", self.regime_chop_periods[0]))
         return [
             ("ema",        {"periods": [c["ema_entry_period"], c["ema_slow_period"]]}),
             ("rsi",        {}),
             ("atr",        {}),
             ("adx",        {}),
-            ("chop",       {"periods": [c["chop_period"]] + self.regime_chop_periods}),
+            ("chop",       {"periods": sorted({int(c["chop_period"]), regime_chop_period})}),
             ("roc",        {"windows": [c["chase_mom_window"]]}),
             ("supertrend", {
-                "periods":     sorted({c["supertrend_period"], self.panorama_st_period}),
-                "multipliers": sorted({c["supertrend_mult"],   self.panorama_st_mult}),
+                "periods":     sorted({c["supertrend_period"], self.st_short_period, self.st_long_period, self.panorama_st_period}),
+                "multipliers": sorted({c["supertrend_mult"],   self.st_short_mult,   self.st_long_mult,   self.panorama_st_mult}),
             }),
         ]
 
@@ -212,105 +186,24 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
 
         dist_atr = (price - ema_entry).abs() / atr
 
-        # --- Regime classification ------------------------------------------------
-        # CHOP_280-based regime with hysteresis (enter/exit thresholds) plus smoothing
-        # and minimum-dwell post-processing to avoid flicker.
-        regime_chop_col = f"chop_{self.regime_chop_periods[0]}"
-        chop_raw = df[regime_chop_col].astype(float)
-        sw = max(1, int(self.regime_smooth_window))
-        chop_regime = chop_raw.rolling(sw, min_periods=1, center=True).median()
-        adx_smooth = adx.rolling(sw, min_periods=1, center=True).median()
+        # --- Regime classification (via strategy's RegimeClassifier) ---------------
+        # Reuse the RegimeClassifier instance created by the strategy (get_cfg),
+        # same pattern as EnterController — analysis never instantiates it.
+        # causal=True: same right-aligned rolling as live trading (no lookahead).
+        _rc = self._regime_classifier
+        regime = _rc.compute_series(df, adx_period=int(c["adx_period"]), causal=True)
 
-        # Direction/alternation diagnostics from +DI/-DI (same ADX period)
-        di_sw = max(1, int(self.regime_di_smooth))
-        pdi = df.get(f"plus_di_{c['adx_period']}", pd.Series(np.nan, index=df.index)).astype(float)
-        mdi = df.get(f"minus_di_{c['adx_period']}", pd.Series(np.nan, index=df.index)).astype(float)
-        pdi_s = pdi.rolling(di_sw, min_periods=1).median()
-        mdi_s = mdi.rolling(di_sw, min_periods=1).median()
-        di_signed = (pdi_s - mdi_s)
-        di_spread = di_signed.abs()
-        di_dir = np.sign(di_signed).replace(0.0, np.nan).ffill().fillna(0.0)
-
-        # Flip rate: how often DI direction alternates (higher => choppy)
-        flip_w = max(10, int(self.regime_flip_window))
-        flips = (di_dir != di_dir.shift(1)).astype(float).fillna(0.0)
-        flip_rate = flips.rolling(flip_w, min_periods=1).mean()
-
-        # Hysteresis state machine for regime (more persistent "range" blocks)
-        n = len(df)
-        regime_arr = np.empty(n, dtype=object)
-        state = "transition"
-        dir_run = 0
-        prev_dir = 0.0
-        for i in range(n):
-            cr = float(chop_regime.iloc[i]) if not np.isnan(chop_regime.iloc[i]) else np.nan
-            ar = float(adx_smooth.iloc[i]) if not np.isnan(adx_smooth.iloc[i]) else np.nan
-            fr = float(flip_rate.iloc[i]) if not np.isnan(flip_rate.iloc[i]) else 0.0
-            ds = float(di_spread.iloc[i]) if not np.isnan(di_spread.iloc[i]) else np.nan
-
-            range_confirm_enter = (fr >= self.regime_flip_range_enter) or (
-                (not np.isnan(ar) and ar <= self.regime_range_adx_enter)
-            ) or ((not np.isnan(ds) and ds <= self.regime_di_spread_range_enter))
-            range_confirm_exit_ok = (fr <= self.regime_flip_range_exit) or (
-                (not np.isnan(ar) and ar >= self.regime_range_adx_exit)
-                and (not np.isnan(ds) and ds >= self.regime_di_spread_range_exit)
-            )
-
-            ddir = float(di_dir.iloc[i]) if not np.isnan(di_dir.iloc[i]) else 0.0
-            if ddir != 0.0 and ddir == prev_dir:
-                dir_run += 1
-            elif ddir != 0.0:
-                dir_run = 1
-            else:
-                dir_run = 0
-            prev_dir = ddir
-
-            trend_override = (
-                (not np.isnan(cr) and cr <= self.regime_chop_trend_override_max)
-                and (not np.isnan(ar) and ar >= self.regime_trend_override_adx_min)
-                and (not np.isnan(ds) and ds >= self.regime_trend_override_di_spread_min)
-                and (fr <= self.regime_trend_override_flip_max)
-                and (dir_run >= max(1, int(self.regime_trend_override_confirm_bars)))
-            )
-
-            if state == "trend":
-                # trend → range when CHOP is high AND sideways confirmation holds
-                if (not trend_override) and (not np.isnan(cr) and cr >= self.regime_chop_range_enter) and range_confirm_enter:
-                    state = "range"
-                # exit trend when CHOP rises or ADX weakens
-                elif (not trend_override) and (
-                    (not np.isnan(cr) and cr >= self.regime_chop_trend_exit)
-                    or (not np.isnan(ar) and ar < self.regime_adx_exit)
-                ):
-                    state = "transition"
-            elif state == "range":
-                # stay range until CHOP cools and sideways confirmation no longer holds
-                if (not np.isnan(cr) and cr <= self.regime_chop_range_exit) and range_confirm_exit_ok:
-                    state = "transition"
-            else:
-                # transition → range
-                if trend_override:
-                    state = "trend"
-                elif (not np.isnan(cr) and cr >= self.regime_chop_range_enter) and range_confirm_enter:
-                    state = "range"
-                # transition → trend
-                elif (not np.isnan(cr) and cr <= self.regime_chop_trend_enter) and (
-                    not np.isnan(ar) and ar >= self.regime_adx_enter
-                ):
-                    state = "trend"
-                else:
-                    state = "transition"
-
-            # allow direct range → trend when both are very strong
-            if state == "transition":
-                if (not np.isnan(cr) and cr <= self.regime_chop_trend_enter) and (
-                    not np.isnan(ar) and ar >= self.regime_adx_enter
-                ):
-                    state = "trend"
-
-            regime_arr[i] = state
-
-        regime = pd.Series(regime_arr, index=df.index)
+        # Expose smoothed series for post-processing and CSV output
+        _rc_inputs = _rc._build_inputs(df, int(c["adx_period"]), causal=True)
+        if _rc_inputs is not None:
+            chop_regime, adx_smooth, di_spread, di_dir, flip_rate = _rc_inputs
+        else:
+            sw = max(1, int(c.get("regime_smooth_window", self.regime_smooth_window)))
+            regime_chop_period = int(c.get("regime_chop_period", self.regime_chop_periods[0]))
+            chop_regime = df[f"chop_{regime_chop_period}"].astype(float).rolling(sw, min_periods=1, center=True).median()
+            adx_smooth  = adx.rolling(sw, min_periods=1, center=True).median()
+            di_spread   = pd.Series(np.nan, index=df.index)
+            flip_rate   = pd.Series(0.0,    index=df.index)
 
         # Bridge short gaps between range blocks (morphological closing):
         # - range → (short transition) → range  => fill to range
@@ -345,10 +238,10 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
                             flip_med = float(flip_rate.iloc[a:b].median())
                             adx_med = float(adx_smooth.iloc[a:b].median())
                             dis_med = float(di_spread.iloc[a:b].median())
-                            sideways_ok = (flip_med >= self.regime_flip_range_exit) or (
-                                adx_med <= self.regime_range_adx_exit
-                            ) or (dis_med <= self.regime_di_spread_range_exit)
-                            if (chop_med >= self.regime_chop_range_exit) and sideways_ok:
+                            sideways_ok = (flip_med >= float(_rc._p("regime_flip_range_exit"))) or (
+                                adx_med <= float(_rc._p("regime_range_adx_exit"))
+                            ) or (dis_med <= float(_rc._p("regime_di_spread_range_exit")))
+                            if (chop_med >= float(_rc._p("regime_chop_range_exit"))) and sideways_ok:
                                 arr[a:b] = "range"
                                 changed = True
             regime = pd.Series(arr, index=df.index)
@@ -867,8 +760,8 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
         ts    = pd.to_datetime(df["timestamp"], errors="coerce")
         price = df["close"].astype(float)
 
-        st_tag  = f"{c['supertrend_period']}_{int(c['supertrend_mult'] * 10)}"
-        pst_tag = f"{self.panorama_st_period}_{int(self.panorama_st_mult * 10)}"
+        st_tag  = f"{self.st_short_period}_{int(self.st_short_mult * 10)}"
+        pst_tag = f"{self.st_long_period}_{int(self.st_long_mult * 10)}"
 
         def _load(tag: str):
             val = (df[f"supertrend_{tag}"].astype(float)
@@ -884,24 +777,24 @@ class AdaptiveTrendFusionAnalysis(FactorAnalysis):
 
         path_short = self._draw_st_chart(
             ts, price, st_val, st_dir,
-            title=f"Supertrend({c['supertrend_period']}, {c['supertrend_mult']})  —  策略实盘使用",
+            title=f"Supertrend({self.st_short_period}, {self.st_short_mult})  —  短周期方向",
             chart_name="supertrend_short",
         )
         path_long = self._draw_st_chart(
             ts, price, pst_val, pst_dir,
-            title=f"Supertrend({self.panorama_st_period}, {self.panorama_st_mult})  —  长周期趋势过滤",
+            title=f"Supertrend({self.st_long_period}, {self.st_long_mult})  —  长周期趋势过滤",
             chart_name="supertrend_long",
         )
 
         body = (
-            f"![ST({c['supertrend_period']},{c['supertrend_mult']}) 短周期](supertrend_short.png)\n\n"
-            f"![ST({self.panorama_st_period},{self.panorama_st_mult}) 长周期](supertrend_long.png)"
+            f"![ST({self.st_short_period},{self.st_short_mult}) 短周期](supertrend_short.png)\n\n"
+            f"![ST({self.st_long_period},{self.st_long_mult}) 长周期](supertrend_long.png)"
         )
         if use_llm and model_name:
             prompt = (
                 f"以下是两张独立的 Supertrend 方向图。\n"
-                f"图1：短周期 ST({c['supertrend_period']},{c['supertrend_mult']})（策略实盘使用）\n"
-                f"图2：长周期 ST({self.panorama_st_period},{self.panorama_st_mult})（趋势过滤）\n"
+                f"图1：短周期 ST({self.st_short_period},{self.st_short_mult})（方向更敏感）\n"
+                f"图2：长周期 ST({self.st_long_period},{self.st_long_mult})（趋势过滤，更稳定）\n"
                 "绿色区域=多头（价格在ST上方），红色区域=空头（价格在ST下方），绿/红线为ST本身。\n\n"
                 "请分析：1) 短期与长周期 ST 方向一致性（两者同向时趋势信号更可靠，分歧时更需谨慎）"
                 " 2) 方向切换的典型价格行为（切换前后的价格结构/波动特征）"

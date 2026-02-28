@@ -123,6 +123,226 @@ def _compute_mtf_ema_dir(df: pd.DataFrame, freq: str, period: int) -> int:
 
 
 # ===========================================================================
+# RegimeClassifier — CHOP_280 + ADX/DI 滞回状态机
+# ===========================================================================
+
+class RegimeClassifier:
+    """
+    将整段历史 df 映射为每 bar 的市场制度："trend" / "range" / "transition"。
+
+    设计原则
+    --------
+    · 只使用因果（右对齐）rolling，无 lookahead，可直接用于实盘/回测。
+    · 参数从策略配置（AdaptiveTrendFusionStrategy）读取；
+      分析文件（AdaptiveTrendFusionAnalysis）传入 `causal=False` 以启用
+      双向平滑（chart 专用，不可用于交易）。
+    · ``compute_last`` 仅返回末尾 bar 的制度（策略每 bar 调用）。
+    · ``compute_series`` 返回整列 pd.Series（分析报告用）。
+
+    参数
+    ----
+    cfg : 任意有 .regime_* 属性（或同名 key 的 dict）的对象。
+          缺失 key 自动回落到内置默认值。
+    """
+
+    _DEFAULTS: Dict[str, Any] = dict(
+        regime_chop_period=280,
+        regime_smooth_window=60,
+        regime_chop_trend_enter=45.0,
+        regime_chop_trend_exit=47.0,
+        regime_chop_range_enter=47.0,
+        regime_chop_range_exit=45.0,
+        regime_adx_enter=25.0,
+        regime_adx_exit=23.0,
+        regime_di_smooth=15,
+        regime_flip_window=120,
+        regime_flip_range_enter=0.06,
+        regime_flip_range_exit=0.04,
+        regime_range_adx_enter=24.0,
+        regime_range_adx_exit=27.0,
+        regime_di_spread_range_enter=8.0,
+        regime_di_spread_range_exit=10.0,
+        regime_chop_trend_override_max=52.0,
+        regime_trend_override_adx_min=35.0,
+        regime_trend_override_di_spread_min=18.0,
+        regime_trend_override_flip_max=0.03,
+        regime_trend_override_confirm_bars=20,
+    )
+
+    def __init__(self, cfg: Any) -> None:
+        self._cfg = cfg
+
+    def _p(self, key: str) -> Any:
+        """Read a parameter from cfg, falling back to _DEFAULTS."""
+        cfg = self._cfg
+        try:
+            v = cfg[key] if isinstance(cfg, dict) else getattr(cfg, key, None)
+            return v if v is not None else self._DEFAULTS[key]
+        except (KeyError, AttributeError):
+            return self._DEFAULTS.get(key)
+
+    def _build_inputs(
+        self, df: pd.DataFrame, adx_period: int, causal: bool
+    ) -> Optional[Tuple[
+        "pd.Series", "pd.Series", "pd.Series", "pd.Series", "pd.Series"
+    ]]:
+        """Compute smoothed CHOP / ADX / di_spread / di_dir / flip_rate."""
+        chop_col = f"chop_{int(self._p('regime_chop_period'))}"
+        adx_col  = f"adx_{adx_period}"
+        pdi_col  = f"plus_di_{adx_period}"
+        mdi_col  = f"minus_di_{adx_period}"
+
+        if chop_col not in df.columns or adx_col not in df.columns:
+            return None
+
+        sw     = max(1, int(self._p("regime_smooth_window")))
+        center = not causal
+
+        chop_sm = df[chop_col].astype(float).rolling(sw, min_periods=1, center=center).median()
+        adx_sm  = df[adx_col].astype(float).rolling(sw, min_periods=1, center=center).median()
+
+        di_sw   = max(1, int(self._p("regime_di_smooth")))
+        pdi = df[pdi_col].astype(float) if pdi_col in df.columns else pd.Series(np.nan, index=df.index)
+        mdi = df[mdi_col].astype(float) if mdi_col in df.columns else pd.Series(np.nan, index=df.index)
+        di_signed = pdi.rolling(di_sw, min_periods=1).median() - mdi.rolling(di_sw, min_periods=1).median()
+        di_spread = di_signed.abs()
+        di_dir    = np.sign(di_signed).replace(0.0, np.nan).ffill().fillna(0.0)
+
+        flip_w    = max(10, int(self._p("regime_flip_window")))
+        flip_rate = (di_dir != di_dir.shift(1)).astype(float).fillna(0.0).rolling(flip_w, min_periods=1).mean()
+
+        return chop_sm, adx_sm, di_spread, di_dir, flip_rate
+
+    def _run_state_machine(
+        self,
+        chop_sm:   "pd.Series",
+        adx_sm:    "pd.Series",
+        di_spread: "pd.Series",
+        di_dir:    "pd.Series",
+        flip_rate: "pd.Series",
+    ) -> np.ndarray:
+        """Core hysteresis state machine — returns np.array of regime strings."""
+        chop_trend_enter = float(self._p("regime_chop_trend_enter"))
+        chop_trend_exit  = float(self._p("regime_chop_trend_exit"))
+        chop_range_enter = float(self._p("regime_chop_range_enter"))
+        chop_range_exit  = float(self._p("regime_chop_range_exit"))
+        adx_enter        = float(self._p("regime_adx_enter"))
+        adx_exit         = float(self._p("regime_adx_exit"))
+        flip_r_enter     = float(self._p("regime_flip_range_enter"))
+        flip_r_exit      = float(self._p("regime_flip_range_exit"))
+        rng_adx_enter    = float(self._p("regime_range_adx_enter"))
+        rng_adx_exit     = float(self._p("regime_range_adx_exit"))
+        dis_r_enter      = float(self._p("regime_di_spread_range_enter"))
+        dis_r_exit       = float(self._p("regime_di_spread_range_exit"))
+        ov_chop_max      = float(self._p("regime_chop_trend_override_max"))
+        ov_adx_min       = float(self._p("regime_trend_override_adx_min"))
+        ov_dis_min       = float(self._p("regime_trend_override_di_spread_min"))
+        ov_flip_max      = float(self._p("regime_trend_override_flip_max"))
+        ov_confirm       = int(self._p("regime_trend_override_confirm_bars"))
+
+        n           = len(chop_sm)
+        regime_arr  = np.empty(n, dtype=object)
+        state       = "transition"
+        dir_run     = 0
+        prev_dir    = 0.0
+
+        cv = chop_sm.values;  av = adx_sm.values
+        fv = flip_rate.values; dv = di_spread.values; ddv = di_dir.values
+
+        for i in range(n):
+            cr = float(cv[i])  if np.isfinite(cv[i])  else np.nan
+            ar = float(av[i])  if np.isfinite(av[i])  else np.nan
+            fr = float(fv[i])  if np.isfinite(fv[i])  else 0.0
+            ds = float(dv[i])  if np.isfinite(dv[i])  else np.nan
+            dd = float(ddv[i]) if np.isfinite(ddv[i]) else 0.0
+
+            if dd != 0.0 and dd == prev_dir:
+                dir_run += 1
+            elif dd != 0.0:
+                dir_run = 1
+            else:
+                dir_run = 0
+            prev_dir = dd
+
+            rce = (fr >= flip_r_enter
+                   or (not np.isnan(ar) and ar <= rng_adx_enter)
+                   or (not np.isnan(ds) and ds <= dis_r_enter))
+            rco = (fr <= flip_r_exit
+                   or ((not np.isnan(ar) and ar >= rng_adx_exit)
+                       and (not np.isnan(ds) and ds >= dis_r_exit)))
+            ov  = (not np.isnan(cr) and cr <= ov_chop_max
+                   and not np.isnan(ar) and ar >= ov_adx_min
+                   and not np.isnan(ds) and ds >= ov_dis_min
+                   and fr <= ov_flip_max
+                   and dir_run >= max(1, ov_confirm))
+
+            if state == "trend":
+                if (not ov) and not np.isnan(cr) and cr >= chop_range_enter and rce:
+                    state = "range"
+                elif (not ov) and ((not np.isnan(cr) and cr >= chop_trend_exit)
+                                   or (not np.isnan(ar) and ar < adx_exit)):
+                    state = "transition"
+            elif state == "range":
+                if not np.isnan(cr) and cr <= chop_range_exit and rco:
+                    state = "transition"
+            else:
+                if ov:
+                    state = "trend"
+                elif not np.isnan(cr) and cr >= chop_range_enter and rce:
+                    state = "range"
+                elif not np.isnan(cr) and cr <= chop_trend_enter and not np.isnan(ar) and ar >= adx_enter:
+                    state = "trend"
+                else:
+                    state = "transition"
+
+            if state == "transition":
+                if not np.isnan(cr) and cr <= chop_trend_enter and not np.isnan(ar) and ar >= adx_enter:
+                    state = "trend"
+
+            regime_arr[i] = state
+
+        return regime_arr
+
+    def compute_series(
+        self,
+        df: pd.DataFrame,
+        adx_period: int = 14,
+        causal: bool = True,
+    ) -> "pd.Series":
+        """
+        Return a pd.Series of regime labels aligned to df.index.
+
+        causal=True  → right-aligned rolling (no lookahead; use for live/backtest).
+        causal=False → center rolling (chart visualisation only; NEVER for trading).
+        """
+        inputs = self._build_inputs(df, adx_period, causal)
+        if inputs is None:
+            return pd.Series("n/a", index=df.index, dtype=object)
+        arr = self._run_state_machine(*inputs)
+        return pd.Series(arr, index=df.index, dtype=object)
+
+    def compute_last(
+        self,
+        df: pd.DataFrame,
+        adx_period: int = 14,
+        lookback: int = 2000,
+    ) -> str:
+        """
+        Return the regime of the last bar in df (causal).
+        Trims df to the last ``lookback`` rows for efficiency.
+        """
+        try:
+            dfx = df.tail(max(300, lookback))
+            inputs = self._build_inputs(dfx, adx_period, causal=True)
+            if inputs is None:
+                return "n/a"
+            arr = self._run_state_machine(*inputs)
+            return str(arr[-1]) if len(arr) > 0 else "n/a"
+        except Exception:
+            return "n/a"
+
+
+# ===========================================================================
 # TradeState — 跨 bar 共享的持仓状态
 # ===========================================================================
 
@@ -818,6 +1038,34 @@ class AdaptiveTrendFusionStrategy(Strategy):
     chop_threshold:          float = Field(default=50.0, description="(兼容) 旧的 CHOP 阈值；当前实际使用 chop_trend_max")
     chop_trend_max:          float = Field(default=46.0, description="制度切换：trend 条件 chop<=该值（调高→趋势段更宽→交易更多）")
     chop_range_min:          float = Field(default=60.0, description="制度切换：range 条件 chop>=该值（调低→震荡段更宽→交易更多）")
+
+    # ── Regime（沿用 analysis/adaptive_trend_fusion.py 的 CHOP_280 逻辑）─────
+    regime_chop_period: int = Field(default=280, description="Regime 使用的 CHOP 周期（长周期制度）")
+    regime_smooth_window: int = Field(default=60, description="Regime 平滑窗口（因果 rolling median；单位=bar）")
+    regime_chop_trend_enter: float = Field(default=45.0)
+    regime_chop_trend_exit: float = Field(default=47.0)
+    regime_chop_range_enter: float = Field(default=47.0)
+    regime_chop_range_exit: float = Field(default=45.0)
+    regime_adx_enter: float = Field(default=25.0)
+    regime_adx_exit: float = Field(default=23.0)
+    regime_di_smooth: int = Field(default=15)
+    regime_flip_window: int = Field(default=120)
+    regime_flip_range_enter: float = Field(default=0.06)
+    regime_flip_range_exit: float = Field(default=0.04)
+    regime_range_adx_enter: float = Field(default=24.0)
+    regime_range_adx_exit: float = Field(default=27.0)
+    regime_di_spread_range_enter: float = Field(default=8.0)
+    regime_di_spread_range_exit: float = Field(default=10.0)
+
+    # 强方向趋势 override：方向性极强时放宽 CHOP（避免 CHOP_280 滞后导致误判 range）
+    regime_chop_trend_override_max: float = Field(default=52.0)
+    regime_trend_override_adx_min: float = Field(default=35.0)
+    regime_trend_override_di_spread_min: float = Field(default=18.0)
+    regime_trend_override_flip_max: float = Field(default=0.03)
+    regime_trend_override_confirm_bars: int = Field(default=20)
+
+    # Regime 计算回看窗口（限制每次 O(N) 扫描长度；重启也稳定复现）
+    regime_calc_lookback_bars: int = Field(default=2000, description="Regime 计算最多回看 bars（越大越稳定，越小越快）")
     supertrend_period:       int   = Field(default=10,  description="Supertrend ATR 周期")
     supertrend_mult:         float = Field(default=3.0, description="Supertrend ATR 倍数（Binance/TV 常用 3）；越大翻转越少")
     supertrend_confirm_bars: int   = Field(default=3,   description="Supertrend 方向需连续保持 N 根 bar 才允许入场；调低→更频繁")
@@ -953,11 +1201,12 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self._trade_state     = TradeState()
-        self._feature_engine  = FeatureEngine(self)
+        self._trade_state      = TradeState()
+        self._feature_engine   = FeatureEngine(self)
         self._enter_controller = EnterController(self)
-        self._exit_controller = ExitController(self)
-        self._position_sizer  = PositionSizer(self)
+        self._exit_controller  = ExitController(self)
+        self._position_sizer   = PositionSizer(self)
+        self._regime_classifier = RegimeClassifier(self)
 
     # ==================================================================
     # __call__ — 主流程
@@ -976,7 +1225,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
         await factor_manager("rsi", df)
         await factor_manager("atr", df)
         await factor_manager("adx", df)
-        await factor_manager("chop", df, periods=[self.chop_period])
+        await factor_manager("chop", df, periods=[self.chop_period, self.regime_chop_period])
         await factor_manager("roc", df, windows=[self.chase_mom_window])
         await factor_manager(
             "supertrend", df,
@@ -985,9 +1234,13 @@ class AdaptiveTrendFusionStrategy(Strategy):
         )
 
         # Warmup 检查
-        min_bars = max(self.ema_entry_period, self.ema_slow_period, self.adx_period,
-                       self.rsi_period, self.atr_period,
-                       self.supertrend_period) + 10
+        min_bars = max(
+            self.ema_entry_period, self.ema_slow_period, self.adx_period,
+            self.rsi_period, self.atr_period, self.supertrend_period,
+            int(getattr(self, "regime_chop_period", 280)),
+            int(getattr(self, "regime_flip_window", 120)),
+            int(getattr(self, "regime_smooth_window", 60)),
+        ) + 10
         if df is None or df.empty or len(df) < min_bars:
             return self._empty_result()
         if PRICE_COL not in df.columns:
@@ -1045,22 +1298,13 @@ class AdaptiveTrendFusionStrategy(Strategy):
         except Exception:
             pass
 
-        # ── Regime: trend / range / transition ───────────────────────
-        # 使用 CHOP 做制度切换：
-        # - chop <= chop_trend_max   → 趋势（启用 trend-follow gate+score）
-        # - chop >= chop_range_min   → 震荡（启用 mean-reversion 子策略）
-        # - 中间区间                 → transition（不交易）
-        regime = "n/a"
-        try:
-            if not np.isnan(float(chop)):
-                if float(chop) <= float(self.chop_trend_max):
-                    regime = "trend"
-                elif float(chop) >= float(self.chop_range_min):
-                    regime = "range"
-                else:
-                    regime = "transition"
-        except Exception:
-            regime = "n/a"
+        # ── Regime: trend / range / transition（使用 CHOP_280 分析逻辑）─────
+        # 用于分流：Trend 路径 / Range(MR) 路径 / Transition 跳过
+        regime = self._regime_classifier.compute_last(
+            df,
+            adx_period=int(self.adx_period),
+            lookback=int(getattr(self, "regime_calc_lookback_bars", 2000)),
+        )
         info["regime"] = regime
 
         # ── Step 3: 更新 hold_bars / last_side ──────────────────────
