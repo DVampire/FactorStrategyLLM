@@ -856,7 +856,7 @@ class MeanReversionStrategy(Strategy):
 
     # ── 市场状态过滤 (Regime) ────────────────────────────────
     adx_max_threshold: float = Field(default=25.0, description="ADX 上限")
-    adx_strict_threshold: float = Field(default=25.0, description="ADX 严格阈值")
+    adx_strict_threshold: float = Field(default=30.0, description="ADX 严格阈值")
 
     # ── 动态止盈与保本 ────────────────────────────────────────
     exit_on_mean_touch: bool = Field(default=True, description="触碰均值(BB中轨/VWAP)时平仓")
@@ -866,18 +866,18 @@ class MeanReversionStrategy(Strategy):
     adx_force_exit: float = Field(default=30.0, description="ADX 强退阈值")
     di_adverse_gap: float = Field(default=20.0, description="DI 不利差值阈值")
     bb_width_max: float = Field(default=0.12, description="BB 带宽上限")
-    bb_width_min: float = Field(default=0.005, description="BB 带宽下限")
+    bb_width_min: float = Field(default=0.003, description="BB 带宽下限")
 
     # ── RSI ───────────────────────────────────────────────────
     rsi_period: int = Field(default=14)
     rsi_extreme: float = Field(default=20.0)
-    rsi_oversold: float = Field(default=32.0)
+    rsi_oversold: float = Field(default=35.0)
     rsi_overbought: float = Field(default=68.0)
     rsi_mild: float = Field(default=40.0)
 
     # ── KDJ & MFI ────────────────────────────────────────────
     kdj_period: int = Field(default=14)
-    kdj_oversold: float = Field(default=25.0)
+    kdj_oversold: float = Field(default=30.0)
     kdj_overbought: float = Field(default=75.0)
     mfi_period: int = Field(default=14)
     mfi_oversold: float = Field(default=20.0)
@@ -885,9 +885,9 @@ class MeanReversionStrategy(Strategy):
 
     # ── BB & Z-Score & VWAP ──────────────────────────────────
     bb_period: int = Field(default=20)
-    bb_touch_buffer: float = Field(default=0.004)
+    bb_touch_buffer: float = Field(default=0.006)
     zscore_period: int = Field(default=50)
-    zscore_threshold: float = Field(default=1.8)
+    zscore_threshold: float = Field(default=1.6)
     zscore_extreme: float = Field(default=2.5)
     vwap_period: int = Field(default=20)
     vwap_atr_mult: float = Field(default=1.5)
@@ -897,7 +897,7 @@ class MeanReversionStrategy(Strategy):
     adx_period: int = Field(default=14)
 
     # ── 风控与冷却 ───────────────────────────────────────────
-    min_entry_score: float = Field(default=2.2, description="最低入场分数")
+    min_entry_score: float = Field(default=1.9, description="最低入场分数")
     min_hold_bars: int = Field(default=15)
     max_hold_bars: int = Field(default=180)
     cooldown_bars: int = Field(default=15)
@@ -906,7 +906,7 @@ class MeanReversionStrategy(Strategy):
     loss_pause_timeout: int = Field(default=120)
 
     # ── 入场硬条件 ───────────────────────────────────────────
-    require_bb_outer_touch: bool = Field(default=True, description="要求触碰 BB 外轨")
+    require_bb_outer_touch: bool = Field(default=False, description="要求触碰 BB 外轨")
     require_extreme_confirm: bool = Field(default=True, description="要求极值确认")
 
     # ── 反向处理 ─────────────────────────────────────────────
@@ -943,7 +943,7 @@ class MeanReversionStrategy(Strategy):
 
     atr_percentile_enabled: bool = Field(default=True)
     atr_percentile_window: int = Field(default=200)
-    atr_percentile_max_entry: float = Field(default=0.50)
+    atr_percentile_max_entry: float = Field(default=0.75)
 
     funding_filter_enabled: bool = Field(default=True)
     funding_extreme_abs: float = Field(default=0.0008)
