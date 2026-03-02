@@ -127,22 +127,30 @@ def _compute_mtf_ema_dir(df: pd.DataFrame, freq: str, period: int) -> int:
 # ===========================================================================
 
 class RegimeClassifier:
-    """
-    将整段历史 df 映射为每 bar 的市场制度："trend" / "range" / "transition"。
+    """CHOP_280 + ADX/DI 滞回状态机，将市场制度分为 "trend" / "range" / "transition"。
+
+    主接口
+    ------
+    ``__call__(df, info)``
+      流水线标准签名。读取 cfg.adx_period / cfg.regime_calc_lookback_bars，
+      把末尾 bar 的制度写入 ``info["regime"]``，返回 ``(df, info)``。
+
+    辅助
+    ----
+    ``compute_series(df, adx_period, causal)``
+      返回整列 pd.Series（分析报告用）；causal=False 启用双向平滑（仅用于可视化）。
+
+    ``compute_last(df, adx_period, lookback)``
+      只计算末尾 bar 的制度字符串（``__call__`` 内部调用此方法）。
 
     设计原则
     --------
     · 只使用因果（右对齐）rolling，无 lookahead，可直接用于实盘/回测。
-    · 参数从策略配置（AdaptiveTrendFusionStrategy）读取；
-      分析文件（AdaptiveTrendFusionAnalysis）传入 `causal=False` 以启用
-      双向平滑（chart 专用，不可用于交易）。
-    · ``compute_last`` 仅返回末尾 bar 的制度（策略每 bar 调用）。
-    · ``compute_series`` 返回整列 pd.Series（分析报告用）。
+    · 参数从策略配置读取；缺失 key 自动回落到 ``_DEFAULTS``。
 
     参数
     ----
-    cfg : 任意有 .regime_* 属性（或同名 key 的 dict）的对象。
-          缺失 key 自动回落到内置默认值。
+    cfg : 任意有 .regime_* 属性的策略对象。
     """
 
     _DEFAULTS: Dict[str, Any] = dict(
@@ -171,6 +179,13 @@ class RegimeClassifier:
 
     def __init__(self, cfg: Any) -> None:
         self._cfg = cfg
+
+    def __call__(self, df: pd.DataFrame, info: Dict) -> Tuple[pd.DataFrame, Dict]:
+        cfg = self._cfg
+        adx_period = int(getattr(cfg, "adx_period", 14))
+        lookback = int(getattr(cfg, "regime_calc_lookback_bars", 2000))
+        info["regime"] = self.compute_last(df, adx_period=adx_period, lookback=lookback)
+        return df, info
 
     def _p(self, key: str) -> Any:
         """Read a parameter from cfg, falling back to _DEFAULTS."""
@@ -1300,12 +1315,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
         # ── Regime: trend / range / transition（使用 CHOP_280 分析逻辑）─────
         # 用于分流：Trend 路径 / Range(MR) 路径 / Transition 跳过
-        regime = self._regime_classifier.compute_last(
-            df,
-            adx_period=int(self.adx_period),
-            lookback=int(getattr(self, "regime_calc_lookback_bars", 2000)),
-        )
-        info["regime"] = regime
+        df, info = self._regime_classifier(df, info)
 
         # ── Step 3: 更新 hold_bars / last_side ──────────────────────
         # _tpsl_closed: 检测到仓位被交易所 TP/SL 外部平掉（上一 bar 有仓，本 bar 无仓，
