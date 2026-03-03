@@ -83,15 +83,27 @@ def test_account(acct: dict):
     except Exception as e:
         print(f"    ✗ 获取仓位失败: {e}")
 
-    # ── 3. 下 LONG 单 ───────────────────────────────────────────
-    print(f"\n[3] 下 {SYMBOL} LONG 市价单, 数量={LONG_QTY} ...")
+    # ── 3. 检测持仓模式（单向 vs 双向） ───────────────────────────
+    hedge_mode = False
     try:
-        resp = client.new_order(
-            symbol=SYMBOL,
-            side="BUY",
-            type="MARKET",
-            quantity=LONG_QTY,
-        )
+        pm = client.get_position_mode()
+        hedge_mode = pm.get("dualSidePosition", False)
+        print(f"\n[3] 持仓模式: {'双向 (Hedge)' if hedge_mode else '单向 (One-Way)'}")
+    except Exception as e:
+        print(f"\n[3] 查询持仓模式失败: {e}")
+
+    # ── 4. 下 LONG 单 ───────────────────────────────────────────
+    print(f"\n[4] 下 {SYMBOL} LONG 市价单, 数量={LONG_QTY} ...")
+    order_params = dict(
+        symbol=SYMBOL,
+        side="BUY",
+        type="MARKET",
+        quantity=LONG_QTY,
+    )
+    if hedge_mode:
+        order_params["positionSide"] = "LONG"
+    try:
+        resp = client.new_order(**order_params)
         print("    ✓ 下单成功:")
         pp(resp)
     except Exception as e:
