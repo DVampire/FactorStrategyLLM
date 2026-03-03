@@ -19,19 +19,6 @@ from binance.um_futures import UMFutures
 SYMBOL = "BTCUSDT"
 LONG_QTY = 0.002
 
-ACCOUNTS = [
-    {
-        "name": "龚老师1 (user_g1)",
-        "api_key": "SQtIf8pLbbZK88NVGa3xDI0wihEWdGUuBUHPUHaAjZuopBWB4RyiPZ4qngmr68LO",
-        "api_secret": "OGUTzJqwSTf9OCeXLv5kpE0pZMFoXzxfe9PGH8rw9TXootKZHIDO2AOMC6RLVib1",
-    },
-    {
-        "name": "龚老师2 (user_g2)",
-        "api_key": "K2Wj7XQvWUwTh60qqx6dmIL5djkds50dATipfQGcm9OHTPR2mdhrwped2TiKLdk8",
-        "api_secret": "x9ZdFndNH0HICqfZg2zbZeyVbVT1Y1X15tCYhVNp5zbzVMONxmCqy9h8wC4L9gN2",
-    },
-]
-
 
 def pp(obj):
     """Pretty-print JSON-serialisable object."""
