@@ -8,8 +8,12 @@
 """
 
 import sys
+import os
 import json
 from pathlib import Path
+from dotenv import load_dotenv
+
+load_dotenv()
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -18,6 +22,19 @@ from binance.um_futures import UMFutures
 
 SYMBOL = "BTCUSDT"
 LONG_QTY = 0.002
+
+ACCOUNTS = [
+    {
+        "name": "龚老师1 (user_g1)",
+        "api_key": os.getenv("GONG_G1_BINANCE_API_KEY"),
+        "api_secret": os.getenv("GONG_G1_BINANCE_API_SECRET"),
+    },
+    {
+        "name": "龚老师2 (user_g2)",
+        "api_key": os.getenv("GONG_G2_BINANCE_API_KEY"),
+        "api_secret": os.getenv("GONG_G2_BINANCE_API_SECRET"),
+    },
+]
 
 
 def pp(obj):
