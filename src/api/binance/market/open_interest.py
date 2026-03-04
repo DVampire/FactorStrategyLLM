@@ -126,16 +126,33 @@ class OpenInterestDatabase(Database):
             logger.debug("[OI-Poll] %s: %.2f (≈$%.0f)", sym, oi_qty, oi_value)
 
     def _estimate_oi_value(self, symbol: str, oi_qty: float) -> float:
-        """用 mark price 估算 OI 的美元价值。"""
+        """用 mark price 估算 OI 的美元价值。优先从本地 basis 表取，避免额外 REST 请求。"""
+        mark_price = self._get_local_mark_price(symbol)
+        if mark_price and mark_price > 0:
+            return round(oi_qty * mark_price, 2)
+
         url = f"https://fapi.binance.com/fapi/v1/premiumIndex?symbol={symbol}"
         try:
-            data = self._http_get(url, timeout=5, retries=2, backoff=1.0)
+            data = self._http_get(url, timeout=5, retries=1, backoff=1.0)
             if not data:
                 return 0.0
             mark_price = float(data.get("markPrice", 0))
             return round(oi_qty * mark_price, 2) if mark_price else 0.0
         except Exception:
             return 0.0
+
+    def _get_local_mark_price(self, symbol: str) -> Optional[float]:
+        """从 basis 表取最新的 mark price (contract_price)。"""
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT contract_price FROM basis "
+                    "WHERE symbol = ? ORDER BY timestamp DESC LIMIT 1",
+                    (symbol.upper(),),
+                ).fetchone()
+                return float(row[0]) if row else None
+        except Exception:
+            return None
 
     def backfill(self, symbols: List[str]):
         """启动时回填最近 3 天的 OI 历史（REST API 限最多 30 天）。"""
