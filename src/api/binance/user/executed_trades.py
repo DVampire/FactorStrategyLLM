@@ -318,7 +318,12 @@ class ExecutedTradesDatabase(Database):
     # ------------------------------------------------------------------
 
     def handle_ws(self, data: dict):
-        """处理 ORDER_TRADE_UPDATE 事件，提取成交回报写入 DB。"""
+        """处理 ORDER_TRADE_UPDATE 事件，提取成交回报写入 DB。
+
+        如果该 order_id 已经由 REST 下单时写入（含完整 strategy/signal/leverage 字段），
+        则只更新 status / fill price / fee / realized_pnl，不重复插入新行。
+        如果没有对应记录（TP/SL 触发、外部订单等），才执行 INSERT。
+        """
         if data.get("e") != "ORDER_TRADE_UPDATE":
             return
         o = data.get("o", {})
@@ -327,19 +332,40 @@ class ExecutedTradesDatabase(Database):
             return
 
         sym = o.get("s", "")
+        order_id = int(o.get("i", 0))
+        fill_price = float(o.get("ap", 0)) or float(o.get("p", 0))
+        fee = float(o.get("n", 0))
+        realized_pnl = float(o.get("rp", 0))
+        ts = self._ts_ms_to_str(int(o.get("T", data.get("E", 0))))
+
+        # 先尝试更新已有记录（REST 下单时写入的那条）
+        if order_id:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "UPDATE executed_trades SET status=?, price=?, fee=?, realized_pnl=? "
+                    "WHERE order_id=? AND symbol=?",
+                    (status, fill_price, fee, realized_pnl, order_id, sym.upper()),
+                )
+                conn.commit()
+                if cur.rowcount > 0:
+                    logger.info("[WS-Trade] updated %s order_id=%d %s price=%.2f pnl=%.4f",
+                                sym, order_id, status, fill_price, realized_pnl)
+                    return
+
+        # 没有已有记录（TP/SL 触发或外部下单），正常 INSERT
         record = {
-            "timestamp": self._ts_ms_to_str(int(o.get("T", data.get("E", 0)))),
+            "timestamp": ts,
             "symbol": sym,
             "side": o.get("S", ""),
             "order_type": o.get("o", ""),
             "quantity": float(o.get("q", 0)),
-            "price": float(o.get("ap", 0)) or float(o.get("p", 0)),
-            "fee": float(o.get("n", 0)),
-            "realized_pnl": float(o.get("rp", 0)),
-            "order_id": int(o.get("i", 0)),
+            "price": fill_price,
+            "fee": fee,
+            "realized_pnl": realized_pnl,
+            "order_id": order_id,
             "status": status,
         }
         self.insert(record)
-        logger.info("[WS-Trade] %s %s %s qty=%.4f price=%.2f pnl=%.4f",
+        logger.info("[WS-Trade] inserted %s %s %s qty=%.4f price=%.2f pnl=%.4f",
                      sym, record["side"], status,
                      record["quantity"], record["price"], record["realized_pnl"])

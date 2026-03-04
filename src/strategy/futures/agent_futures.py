@@ -229,8 +229,8 @@ SELECTION_SYSTEM_PROMPT = dedent("""
       如果当前市场状态与上一周期相似，考虑继续使用同一策略而非切换
     - **hold_bars 应反映市场状态的稳定性**: 如果市场处于稳定趋势中，可以设较大值
       (240-480)；如果市场正在转型或不确定，设较小值 (60-120) 以便更快复盘
-    - **不确定时选最保守的选项**: 如果无法判断市场状态，multi_timeframe_confluence
-      的多重确认机制提供了最全面的安全网
+    - **不确定时选最保守的选项**: 如果无法判断市场状态，优先选择保守风格策略
+      （如 adaptive_trend_fusion），其多因子严格过滤机制能减少错误入场
     """)
 
 # ---------------------------------------------------------------------------
@@ -258,8 +258,8 @@ REVIEW_SYSTEM_PROMPT = dedent("""
     ## 重要约束
 
     - **给策略足够的运行空间**: 短期波动和小幅亏损（< -1%）是正常的，不应轻易停止
-    - **参考策略预期信号模式**: 保守策略（adaptive_trend_fusion、liquidation_cascade）
-      大量 HOLD 是设计如此，不是策略失灵
+    - **参考策略预期信号模式**: 保守型策略（如 adaptive_trend_fusion、momentum_breakout）
+      大量 HOLD 是设计如此，不是策略失灵；均值回归类策略（mean_reversion）信号相对频繁
     - **只在明确证据支持时才 force_stop**: 宁可多给一次机会，也不要频繁切换
       （每次切换有手续费成本）
     """)
@@ -301,13 +301,13 @@ class AgentFuturesStrategy(Strategy):
         default=[
             "adaptive_trend_fusion",
             # "mean_reversion",
-            "funding_rate_arbitrage",
+            # "funding_rate_arbitrage",
             "momentum_breakout",
             # "volatility_grid",
             # "multi_timeframe_confluence",
             # "liquidation_cascade",
         ],
-        description="启用的子策略名称列表（默认全部 7 个）",
+        description="启用的子策略名称列表",
     )
 
     # ── 切换控制 ─────────────────────────────────────────────
