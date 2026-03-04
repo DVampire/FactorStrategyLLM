@@ -2,13 +2,12 @@
 Binance API - 共享市场数据层
 
 存储 + 实时采集所有公开市场数据:
-  - OHLCV (K 线)             — Spot WS
-  - 资金费率 (Funding Rate)   — Futures WS
-  - 爆仓订单 (Liquidation)    — Futures WS
-  - 持仓量 (Open Interest)    — REST 轮询
-  - 多空比 (Long/Short Ratio) — REST 轮询
-  - 主动买卖量 (Taker Volume) — REST 轮询
-  - 期现基差 (Basis)          — REST 轮询
+  - OHLCV (K 线)                          — Spot / Futures WS
+  - 标记价格 (Mark Price / Basis / 资金费率) — Futures WS (@markPrice@1s)
+  - 爆仓订单 (Liquidation)                 — Futures WS
+  - 持仓量 (Open Interest)                 — REST 轮询
+  - 多空比 (Long/Short Ratio)              — REST 轮询
+  - 主动买卖量 (Taker Volume)              — REST 轮询
 
 每种数据由独立的 Database 类管理（含存储 + 采集接口），
 MarketDatabaseManager 统一组合调度。
@@ -25,11 +24,10 @@ from src.logger import logger
 from src.api.binance.types import Database
 from src.api.binance.market import (
     OHLCVDatabase,
-    FundingRateDatabase,
+    MarkPriceDatabase,
     OpenInterestDatabase,
     LongShortRatioDatabase,
     TakerVolumeDatabase,
-    BasisDatabase,
     LiquidationDatabase,
 )
 
@@ -84,14 +82,13 @@ class MarketDatabaseManager:
 
         # 初始化各数据库
         self.ohlcv = OHLCVDatabase(self._connect, interval=interval, market=ohlcv_market)
-        self.funding = FundingRateDatabase(self._connect)
+        self.mark_price = MarkPriceDatabase(self._connect)
         self.oi = OpenInterestDatabase(self._connect)
         self.ls_ratio = LongShortRatioDatabase(self._connect)
         self.taker = TakerVolumeDatabase(self._connect)
-        self.basis = BasisDatabase(self._connect)
         self.liquidation = LiquidationDatabase(self._connect, api_key=api_key)
         self.databases: List[Database] = [
-            self.ohlcv, self.funding, self.oi,
+            self.ohlcv, self.mark_price, self.oi,
             self.ls_ratio, self.taker, self.liquidation,
         ]
 
@@ -149,11 +146,11 @@ class MarketDatabaseManager:
             logger.info("[Database] %s: 已下载 %d 条 K 线", sym, n)
 
             for name, store in [
-                ("资金费率",   self.funding),
-                ("持仓量",     self.oi),
-                ("多空比",     self.ls_ratio),
-                ("主动买卖量", self.taker),
-                ("爆仓订单",   self.liquidation),
+                ("资金费率",            self.mark_price),
+                ("持仓量",              self.oi),
+                ("多空比",              self.ls_ratio),
+                ("主动买卖量",          self.taker),
+                ("爆仓订单",            self.liquidation),
             ]:
                 _time.sleep(1.0)  # 数据源切换间隔，防止 418
                 try:
@@ -227,13 +224,14 @@ class MarketDatabaseManager:
                           spot_streams, [self.ohlcv], "Spot"),
                     name="spot-ws",
                 )
-            futures_dbs = [self.funding, self.liquidation]
+            futures_dbs = [self.mark_price, self.liquidation]
         else:
-            # Futures WS — K 线 + 资金费率 + 爆仓
-            futures_dbs = [self.ohlcv, self.funding, self.liquidation]
+            # Futures WS — K 线 + 标记价格 + 爆仓
+            futures_dbs = [self.ohlcv, self.mark_price, self.liquidation]
 
         for db in futures_dbs:
             futures_streams.extend(db.streams(syms))
+        futures_streams = list(dict.fromkeys(futures_streams))
         if futures_streams and _ws_module:
             self._start_thread(
                 self._run_ws,
@@ -301,6 +299,11 @@ class MarketDatabaseManager:
                     except Exception as e:
                         logger.error("[%s-WS] %s 处理错误: %s",
                                      name, db.__class__.__name__, e)
+                if data.get("e") == "kline" and data.get("k", {}).get("x"):
+                    sym = data["k"]["s"].upper()
+                    bars = self.query_last(sym, limit=1)
+                    if bars:
+                        self._log_bar(bars[0])
             except Exception as e:
                 logger.error("[%s-WS] JSON 解析错误: %s", name, e)
 
@@ -360,6 +363,56 @@ class MarketDatabaseManager:
             except Exception as e:
                 logger.error("[HealthCheck] K 线回填失败: %s", e)
 
+    # ------ 内部：enriched bar 日志 ------
+
+    @staticmethod
+    def _log_bar(bar: dict):
+        def _f(v, fmt=".2f"):
+            return f"{v:{fmt}}" if v is not None else "—"
+
+        sym = bar.get("symbol", "?")
+        ts = bar.get("timestamp", "?")
+        K, V = 26, 30
+        W = K + V + 2  # inner width = "│ " + key + value + " │"
+        sep = "─" * W
+
+        def row(key, val):
+            return f"│ {key:<{K}}{val:>{V}} │"
+
+        title = f"{sym}  {ts}"
+        lines = [
+            f"┌{sep}┐",
+            f"│ {title:<{W - 2}} │",
+            f"├{sep}┤",
+            row("open",                 _f(bar.get("open"))),
+            row("high",                 _f(bar.get("high"))),
+            row("low",                  _f(bar.get("low"))),
+            row("close",                _f(bar.get("close"))),
+            row("volume",               _f(bar.get("volume"), ".3f")),
+            f"├{sep}┤",
+            row("funding_rate",         _f(bar.get("funding_rate"), ".6f")),
+            row("index_price",          _f(bar.get("index_price"))),
+            row("mark_price",           _f(bar.get("mark_price"))),
+            row("basis",                _f(bar.get("basis"), ".8f")),
+            row("basis_rate",           _f(bar.get("basis_rate"), ".8f")),
+            f"├{sep}┤",
+            row("open_interest",        _f(bar.get("open_interest"), ".3f")),
+            row("open_interest_value",  _f(bar.get("open_interest_value"), ".2f")),
+            f"├{sep}┤",
+            row("long_short_ratio",     _f(bar.get("long_short_ratio"), ".4f")),
+            row("long_account",         _f(bar.get("long_account"), ".4f")),
+            row("short_account",        _f(bar.get("short_account"), ".4f")),
+            f"├{sep}┤",
+            row("taker_buy_sell_ratio", _f(bar.get("taker_buy_sell_ratio"), ".4f")),
+            row("taker_buy_vol",        _f(bar.get("taker_buy_vol"), ".3f")),
+            row("taker_sell_vol",       _f(bar.get("taker_sell_vol"), ".3f")),
+            f"├{sep}┤",
+            row("liq_long_usd",         _f(bar.get("liq_long_usd"), ".2f")),
+            row("liq_short_usd",        _f(bar.get("liq_short_usd"), ".2f")),
+            f"└{sep}┘",
+        ]
+        logger.info("[MarketData]\n%s", "\n".join(lines))
+
     # ------------------------------------------------------------------
     # 代理方法（保持与外部代码兼容）
     # ------------------------------------------------------------------
@@ -371,20 +424,20 @@ class MarketDatabaseManager:
         return self.ohlcv.get_latest_timestamp(symbol)
 
     def upsert_funding_rates(self, symbol: str, records: List[dict]):
-        self.funding.upsert(symbol, records)
+        self.mark_price.upsert(symbol, records)
 
     def get_funding_rate_at(self, symbol: str, timestamp: str) -> Optional[float]:
-        return self.funding.get_at(symbol, timestamp)
+        return self.mark_price.get_at(symbol, timestamp)
 
     def get_next_funding_rate(self, symbol: str, timestamp: str) -> Optional[float]:
-        return self.funding.get_next(symbol, timestamp)
+        return self.mark_price.get_next(symbol, timestamp)
 
     def get_latest_funding_time(self, symbol: str) -> Optional[str]:
-        return self.funding.get_latest_time(symbol)
+        return self.mark_price.get_latest_time(symbol)
 
     def download_funding_rates(self, symbol: str, start: datetime, end: datetime,
                                batch_size: int = 1000) -> int:
-        return self.funding.download(symbol, start, end, batch_size=batch_size)
+        return self.mark_price.download(symbol, start, end, batch_size=batch_size)
 
     def upsert_open_interest(self, symbol: str, records: List[dict]):
         self.oi.upsert(symbol, records)

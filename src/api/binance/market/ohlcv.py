@@ -210,8 +210,6 @@ class OHLCVDatabase(Database):
             "volume": float(kline["v"]),
         }
         self.upsert(symbol, [bar])
-        logger.info("[WS-Kline] %s 收盘 %s C=%.2f V=%.4f",
-                     symbol, bar["timestamp"], bar["close"], bar["volume"])
 
     def backfill(self, symbols: List[str]):
         for symbol in symbols:

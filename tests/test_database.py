@@ -58,10 +58,10 @@ def test_query_latest(save_dir: str):
     bar = rows[0]
     expected_keys = [
         "symbol", "timestamp", "open", "high", "low", "close", "volume",
-        "funding_rate", "open_interest", "open_interest_value",
+        "funding_rate", "index_price", "mark_price", "basis", "basis_rate",
+        "open_interest", "open_interest_value",
         "long_short_ratio", "long_account", "short_account",
         "taker_buy_sell_ratio", "taker_buy_vol", "taker_sell_vol",
-        "basis", "basis_rate",
         "liq_long_usd", "liq_short_usd",
     ]
     for key in expected_keys:

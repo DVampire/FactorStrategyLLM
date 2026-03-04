@@ -1,5 +1,5 @@
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from typing import List, Optional
 
 from src.logger import logger
@@ -114,6 +114,7 @@ class OpenInterestDatabase(Database):
             ts_ms = int(data.get("time", 0))
             if ts_ms == 0:
                 continue
+            ts_ms = (ts_ms // 60_000) * 60_000  # 截断到分钟边界，对齐 1m bar
             oi_qty = float(data.get("openInterest", 0))
             oi_value = self._estimate_oi_value(sym, oi_qty)
             record = {
@@ -135,3 +136,16 @@ class OpenInterestDatabase(Database):
             return round(oi_qty * mark_price, 2) if mark_price else 0.0
         except Exception:
             return 0.0
+
+    def backfill(self, symbols: List[str]):
+        """启动时回填最近 3 天的 OI 历史（REST API 限最多 30 天）。"""
+        now = datetime.now(tz=timezone.utc)
+        start = now - timedelta(days=3)
+        for symbol in symbols:
+            sym = symbol.upper()
+            try:
+                n = self.download(sym, start, now)
+                if n:
+                    logger.info("[OpenInterest] %s: 回填 %d 条", sym, n)
+            except Exception as e:
+                logger.error("[OpenInterest] %s 回填失败: %s", sym, e)
