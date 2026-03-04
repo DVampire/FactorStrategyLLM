@@ -353,6 +353,17 @@ class ExecutedTradesDatabase(Database):
                     return
 
         # 没有已有记录（TP/SL 触发或外部下单），正常 INSERT
+        # 从 positions 表查最新 leverage（WS 事件本身不含杠杆信息）
+        leverage = 1
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT leverage FROM positions WHERE symbol=? AND leverage > 1 "
+                "ORDER BY timestamp DESC LIMIT 1",
+                (sym.upper(),),
+            ).fetchone()
+            if row:
+                leverage = int(row[0])
+
         record = {
             "timestamp": ts,
             "symbol": sym,
@@ -360,12 +371,13 @@ class ExecutedTradesDatabase(Database):
             "order_type": o.get("o", ""),
             "quantity": float(o.get("q", 0)),
             "price": fill_price,
+            "leverage": leverage,
             "fee": fee,
             "realized_pnl": realized_pnl,
             "order_id": order_id,
             "status": status,
         }
         self.insert(record)
-        logger.info("[WS-Trade] inserted %s %s %s qty=%.4f price=%.2f pnl=%.4f",
+        logger.info("[WS-Trade] inserted %s %s %s qty=%.4f price=%.2f lev=%dx pnl=%.4f",
                      sym, record["side"], status,
-                     record["quantity"], record["price"], record["realized_pnl"])
+                     record["quantity"], record["price"], leverage, record["realized_pnl"])

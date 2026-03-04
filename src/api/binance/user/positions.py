@@ -94,11 +94,11 @@ class PositionsDatabase(Database):
                 SELECT p.*
                 FROM positions p
                 INNER JOIN (
-                    SELECT symbol, MAX(timestamp) AS max_ts
+                    SELECT symbol, MAX(id) AS max_id
                     FROM positions
                     WHERE size != 0 {sym_clause}
                     GROUP BY symbol
-                ) latest ON p.symbol = latest.symbol AND p.timestamp = latest.max_ts
+                ) latest ON p.id = latest.max_id
                 WHERE p.size != 0
                 ORDER BY p.symbol
                 """,
