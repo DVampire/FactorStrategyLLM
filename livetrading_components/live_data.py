@@ -138,7 +138,7 @@ class LiveDataComponent(Component):
             name="symbols",
             display_name="Symbols",
             info="逗号分隔的交易对 (如 BTCUSDT,ETHUSDT)",
-            value="BTCUSDT,ETHUSDT",
+            value="BTCUSDT",
         ),
         IntInput(
             name="port",
