@@ -12,11 +12,13 @@ Institutional Funding Capture Model — Binance USDT-M 永续合约
 最大化 Funding Carry Sharpe，最小化方向暴露与尾部风险。
 """
 
+from pathlib import Path
 from typing import List, Dict, Any, Optional
 from pydantic import Field
 import math
 import numpy as np
 import pandas as pd
+import json
 
 from src.strategy.types import Strategy
 from src.factor import factor_manager
@@ -24,7 +26,6 @@ from src.strategy.futures._utils import (
     PRICE_COL, DEFAULT_TAKER_FEE, safe_float,
     calc_position_size, build_order, compute_trailing_stop, build_factors_json,
 )
-
 _SETTLEMENT_HOURS_UTC = (0, 8, 16)
 
 # ── Regime constants ──
@@ -880,6 +881,7 @@ class FundingRateArbitrageStrategy(Strategy):
                 "settlements_collected": self._settlements_collected,
             }
 
+        _sf = safe_float
         factors_json = build_factors_json(df, [
             f"ema_{self.ema_fast_period}", f"ema_{self.ema_trend_period}",
             f"rsi_{self.rsi_period}",
@@ -892,16 +894,43 @@ class FundingRateArbitrageStrategy(Strategy):
             f"zscore_{self.zscore_period}",
             f"er_{self.er_period}",
         ], extra={
-            "regime": regime,
-            "funding_rate": round(funding_rate, 8),
-            "funding_pred": round(funding_pred, 8),
+            "strategy_name": "funding_rate_arbitrage",
+            "price":         price,
+            "rsi":           _sf(df[f"rsi_{self.rsi_period}"].iloc[-1], 50.0),
+            "atr":           atr,
+            "adx":           adx,
+            "ema_fast":      _sf(df[f"ema_{self.ema_fast_period}"].iloc[-1]),
+            "ema_trend":     _sf(df[f"ema_{self.ema_trend_period}"].iloc[-1]),
+            "zscore":        _sf(df[f"zscore_{self.zscore_period}"].iloc[-1]),
+            "er":            _sf(df[f"er_{self.er_period}"].iloc[-1]),
+            "funding_pct":   _sf(df[f"funding_pct_{self.funding_pct_period}"].iloc[-1]),
+            "atr_pct":       atr_pct,
+            "funding_vol":   funding_vol,
+            "price_accel":   price_accel,
+            "regime":        regime,
+            "funding_rate":  round(funding_rate, 8),
+            "funding_pred":  round(funding_pred, 8),
             "funding_stable": funding_stable,
-            "p_survive": round(p_survive, 3),
-            "p_tail": round(p_tail, 4),
+            "p_survive":     round(p_survive, 3),
+            "p_tail":        round(p_tail, 4),
             "adaptive_leverage": adaptive_lev,
-            "hold_bars": self._hold_bars,
-            "consecutive_losses": self._consecutive_losses,
+            "adaptive_lev":  adaptive_lev,
+            "hold_bars":     self._hold_bars,
+            "cooldown":      self._cooldown_remaining,
             "cooldown_remaining": self._cooldown_remaining,
+            "losses":        self._consecutive_losses,
+            "consecutive_losses": self._consecutive_losses,
+            "_config": {
+                "rsi_period":        self.rsi_period,
+                "atr_period":        self.atr_period,
+                "adx_period":        self.adx_period,
+                "ema_fast_period":   self.ema_fast_period,
+                "ema_trend_period":  self.ema_trend_period,
+                "zscore_period":     self.zscore_period,
+                "er_period":         self.er_period,
+                "funding_pct_period": self.funding_pct_period,
+                "funding_vol_period": self.funding_vol_period,
+            },
         })
 
         meta = {

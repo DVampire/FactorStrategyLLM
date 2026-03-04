@@ -74,11 +74,27 @@ class MarketDatabaseManager:
         api_key: Optional[str] = None,
         ohlcv_market: str = "futures",
         live: bool = False,
+        # 下载开关 — 控制哪些辅助数据端点参与历史下载
+        # basis / funding_rate 默认关闭：这两个端点频率限制严格，容易触发 HTTP 418
+        download_funding_rate: bool = False,
+        download_basis: bool = False,
+        download_oi: bool = False,
+        download_ls_ratio: bool = False,
+        download_taker: bool = False,
+        download_liquidation: bool = False,
     ):
         self.db_path = db_path
         self.symbols = [s.upper() for s in symbols] if symbols else []
         self.live = live
         self._local = threading.local()
+
+        # 下载开关
+        self._dl_funding_rate = download_funding_rate
+        self._dl_basis = download_basis
+        self._dl_oi = download_oi
+        self._dl_ls_ratio = download_ls_ratio
+        self._dl_taker = download_taker
+        self._dl_liquidation = download_liquidation
 
         # 初始化各数据库
         self.ohlcv = OHLCVDatabase(self._connect, interval=interval, market=ohlcv_market)
@@ -100,7 +116,15 @@ class MarketDatabaseManager:
 
         # 如果给了 symbols + start，自动下载
         if self.symbols and start is not None:
-            self.download(self.symbols, start, end, interval=interval)
+            self.download(
+                self.symbols, start, end, interval=interval,
+                funding_rate=self._dl_funding_rate,
+                basis=self._dl_basis,
+                oi=self._dl_oi,
+                ls_ratio=self._dl_ls_ratio,
+                taker=self._dl_taker,
+                liquidation=self._dl_liquidation,
+            )
 
         # 采集状态
         self._stop_event = threading.Event()
@@ -128,13 +152,31 @@ class MarketDatabaseManager:
     # 批量下载
     # ------------------------------------------------------------------
 
-    def download(self, symbols: List[str], start: datetime,
-                 end: Optional[datetime] = None, interval: str = "1m"):
-        """批量下载所有市场数据。
+    def download(
+        self,
+        symbols: List[str],
+        start: datetime,
+        end: Optional[datetime] = None,
+        interval: str = "1m",
+        funding_rate: bool = True,
+        basis: bool = True,
+        oi: bool = True,
+        ls_ratio: bool = True,
+        taker: bool = True,
+        liquidation: bool = True,
+    ):
+        """批量下载市场数据。
+
+        Args:
+            funding_rate: 下载资金费率 (/fapi/v1/fundingRate)，默认 True。
+            basis: 下载基差数据 (/futures/data/basis)，默认 True。
+                   两者均易触发 HTTP 418，在 MarketDatabaseManager 实例化时默认为 False。
+            oi: 下载持仓量。
+            ls_ratio: 下载多空比。
+            taker: 下载主动买卖量。
+            liquidation: 下载爆仓订单。
 
         数据源间插入 1s 间隔，避免连续请求触发 Binance IP 限速（HTTP 418/429）。
-        Binance /futures/data/* 端点限制约 10 req/min；每类数据翻页间已有 300ms 间隔，
-        数据源切换时再追加 1s 缓冲。
         """
         import time as _time
 
@@ -145,13 +187,27 @@ class MarketDatabaseManager:
             n = self.ohlcv.download(sym, start, _end, interval=interval)
             logger.info("[Database] %s: 已下载 %d 条 K 线", sym, n)
 
-            for name, store in [
-                ("资金费率",            self.mark_price),
-                ("持仓量",              self.oi),
-                ("多空比",              self.ls_ratio),
-                ("主动买卖量",          self.taker),
-                ("爆仓订单",            self.liquidation),
+            # mark_price: 包含 funding_rate + basis 两个子端点
+            if funding_rate or basis:
+                _time.sleep(1.0)
+                try:
+                    n = self.mark_price.download(
+                        sym, aux_start, _end,
+                        funding_rate=funding_rate,
+                        basis=basis,
+                    )
+                    logger.info("[Database] %s: 已下载 %d 条资金费率/基差", sym, n)
+                except Exception as e:
+                    logger.warning("[Database] %s 下载资金费率/基差失败: %s", sym, e)
+
+            for enabled, name, store in [
+                (oi,          "持仓量",     self.oi),
+                (ls_ratio,    "多空比",     self.ls_ratio),
+                (taker,       "主动买卖量", self.taker),
+                (liquidation, "爆仓订单",   self.liquidation),
             ]:
+                if not enabled:
+                    continue
                 _time.sleep(1.0)  # 数据源切换间隔，防止 418
                 try:
                     n = store.download(sym, aux_start, _end)

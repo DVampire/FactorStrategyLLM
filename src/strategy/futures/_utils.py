@@ -399,6 +399,14 @@ def build_factors_json(df, factor_cols: List[str], extra: Optional[Dict[str, Any
     try:
         snapshot: Dict[str, Any] = {}
 
+        try:
+            if "timestamp" in df.columns:
+                snapshot["timestamp"] = str(df["timestamp"].iloc[-1])
+            else:
+                snapshot["timestamp"] = str(df.index[-1])
+        except Exception:
+            pass
+
         # 因子数值
         for col in factor_cols:
             if col not in df.columns:
@@ -414,12 +422,17 @@ def build_factors_json(df, factor_cols: List[str], extra: Optional[Dict[str, Any
             except (TypeError, ValueError):
                 pass
 
-        # 额外字段（参数/风控）
+        # 额外字段（参数/风控），NaN/Inf → None
         if extra:
             for k, v in extra.items():
                 if v is None:
                     continue
-                snapshot[k] = v
+                if isinstance(v, float):
+                    if np.isnan(v) or np.isinf(v):
+                        continue
+                    snapshot[k] = round(v, 6)
+                else:
+                    snapshot[k] = v
 
         return _json.dumps(snapshot, ensure_ascii=False)
     except Exception:

@@ -491,7 +491,7 @@ class BacktestEngine:
             # 3. Build OHLCV window for strategy
             window_start_idx = max(0, i - self.ohlcv_window + 1)
             window_bars = all_bars[window_start_idx:i + 1]
-            if len(window_bars) < 30:
+            if len(window_bars) < self.ohlcv_window:
                 if i % 100 == 0:
                     logger.info(f" Warming up... ({len(window_bars)}/{self.ohlcv_window} bars)")
                 continue
@@ -580,22 +580,14 @@ class BacktestEngine:
                 "reasoning": agent_reasoning,
             }
 
-            # Factor snapshot — 直接从策略返回值中取，策略本身负责构建。
-            # result["factors_json"] 由 adaptive_trend_fusion (及其他支持的策略) 提供。
             factors_json: str = result.get("factors_json") or ""
             if factors_json:
                 decision_record["factors_json"] = factors_json
-
-            # factor_analysis_html: 写入 latest_state（UPSERT，始终只保留 1 条）。
-            # 回测/实时统一路径，无论处理多少 bar 存储量恒为 ~16KB。
-            factor_html: str = result.get("factor_analysis_html") or ""
-            if factor_html:
                 try:
-                    user_db.upsert_factor_html(factor_html, symbol=self.symbol)
+                    user_db.upsert_factor_json(factors_json, symbol=self.symbol)
                 except Exception:
                     pass
 
-            # Backfill factors_json to any executions at this bar (e.g., TP/SL fills in process_bar)
             if factors_json:
                 try:
                     user_db.trades.set_factors_json(

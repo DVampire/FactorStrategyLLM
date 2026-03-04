@@ -75,8 +75,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import json
 import numpy as np
 import pandas as pd
 from pydantic import Field
@@ -767,6 +769,7 @@ class PositionSizer:
         return df, info
 
 
+
 # ===========================================================================
 # MomentumBreakoutStrategy — 配置 + 主流程
 # ===========================================================================
@@ -1136,20 +1139,52 @@ class MomentumBreakoutStrategy(Strategy):
             f"chop_{self.chop_period}",
             f"supertrend_dir_{self.supertrend_period}_{int(float(self.supertrend_mult) * 10)}",
         ], extra={
-            "hold_bars": ts.hold_bars,
-            "consecutive_losses": ts.consecutive_losses,
+            "strategy_name": "momentum_breakout",
+            "price":           ft.get("price"),
+            "adx":             ft.get("adx"),
+            "plus_di":         ft.get("plus_di"),
+            "minus_di":        ft.get("minus_di"),
+            "atr":             ft.get("atr"),
+            "bb_upper":        ft.get("bb_upper"),
+            "bb_lower":        ft.get("bb_lower"),
+            "rsi":             ft.get("rsi"),
+            "chop":            ft.get("chop"),
+            "ema_trend":       ft.get("ema_trend"),
+            "ema_fast":        ft.get("ema_fast"),
+            "st_dir":          ft.get("supertrend_dir"),
+            "squeeze_on":      ft.get("squeeze_on"),
+            "squeeze_mom":     ft.get("squeeze_mom"),
+            "bb_width":        ft.get("bb_width"),
+            "roc":             ft.get("roc_mom"),
+            "roc_mom":         ft.get("roc_mom"),
+            "dist_atr":        info.get("dist_atr", ft.get("dist_atr")),
+            "regime":          info.get("regime"),
+            "mtf_5m_dir":      info.get("mtf_5m_dir", 0),
+            "mtf_15m_dir":     info.get("mtf_15m_dir", 0),
+            "hold_bars":       ts.hold_bars,
+            "cooldown":        ts.cooldown_remaining,
             "cooldown_remaining": ts.cooldown_remaining,
-            "entry_score": info.get("entry_score"),
-            "effective_min_entry_score": info.get("effective_min_entry_score"),
-            "atr_gate_ok": info.get("atr_gate_ok"),
-            "dist_atr": info.get("dist_atr", info.get("features", {}).get("dist_atr")),
-            "regime": info.get("regime"),
-            "mtf_5m_dir": info.get("mtf_5m_dir", 0),
-            "mtf_15m_dir": info.get("mtf_15m_dir", 0),
-            "bb_width": info.get("features", {}).get("bb_width"),
-            "squeeze_on": info.get("features", {}).get("squeeze_on"),
-            "squeeze_mom": info.get("features", {}).get("squeeze_mom"),
-            "roc_mom": info.get("features", {}).get("roc_mom"),
+            "losses":          ts.consecutive_losses,
+            "consecutive_losses": ts.consecutive_losses,
+            "entry_score":     info.get("entry_score"),
+            "atr_gate_ok":     info.get("atr_gate_ok"),
+            "_config": {
+                "adx_period":       self.adx_period,
+                "atr_period":       self.atr_period,
+                "bb_period":        self.bb_period,
+                "squeeze_period":   self.squeeze_period,
+                "bb_width_period":  self.bb_width_period,
+                "roc_window":       self.roc_window,
+                "rsi_period":       self.rsi_period,
+                "chop_period":      self.chop_period,
+                "ema_trend_period": self.ema_trend_period,
+                "ema_fast_period":  self.ema_fast_period,
+                "chop_trend_max":   self.chop_trend_max,
+                "chop_range_min":   self.chop_range_min,
+                "adx_threshold":    self.adx_threshold,
+                "min_entry_score":  self.min_entry_score,
+                "max_entry_dist_atr": self.max_entry_dist_atr,
+            },
         })
         meta["factors_json"] = factors_json
 

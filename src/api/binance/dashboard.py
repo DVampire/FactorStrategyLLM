@@ -391,7 +391,7 @@ tailwind.config = {
 
 <!-- Page: Factor Analysis -->
 <div id="factorPage" style="display:none;">
-  <iframe id="factorContent" style="width:100%; height:calc(100vh - 110px); border:none; background:#0f1419;" src="about:blank"></iframe>
+  <iframe id="factorFrame" style="width:100%; height:calc(100vh - 110px); border:none; background:#0f1419;" src="about:blank"></iframe>
 </div>
 
 <script>
@@ -406,6 +406,10 @@ const SESSION_ID = (_injectedSessionId && _injectedSessionId !== _placeholder)
   ? _injectedSessionId
   : (new URLSearchParams(window.location.search).get('session_id') || "");
 const SESSION_HEADERS = SESSION_ID ? { "X-Session-Id": SESSION_ID } : {};
+const _injectedStrategy = "__STRATEGY_NAME__";
+const _stratPlaceholder = "__STRATEGY" + "_NAME__";
+const STRATEGY_NAME = (_injectedStrategy && _injectedStrategy !== _stratPlaceholder)
+  ? _injectedStrategy : "";
 let currentSymbol = 'BTCUSDT';
 let currentWindow = 240;
 let chart = null;
@@ -443,9 +447,15 @@ function switchPage(page) {
   }
 }
 
-function renderFactorAnalysis(html) {
-  const iframe = document.getElementById('factorContent');
-  if (!html) {
+let _factorLoaded = false;
+let _factorStrategy = '';
+function renderFactorAnalysis(html, data) {
+  const iframe = document.getElementById('factorFrame');
+  window._factorData = data;
+  if (!html || !data) {
+    if (!_factorLoaded) return;
+    _factorLoaded = false;
+    _factorStrategy = '';
     iframe.srcdoc = `<!DOCTYPE html><html><head><meta charset="UTF-8"><style>
       body{margin:0;background:#0f1419;display:flex;align-items:center;justify-content:center;
       height:100vh;font-family:Inter,sans-serif;color:#64748b;}
@@ -455,7 +465,14 @@ function renderFactorAnalysis(html) {
     </div></body></html>`;
     return;
   }
-  iframe.srcdoc = html;
+  const newStrategy = data.strategy_name || '';
+  if (!_factorLoaded || newStrategy !== _factorStrategy) {
+    _factorLoaded = true;
+    _factorStrategy = newStrategy;
+    iframe.srcdoc = html;
+  } else {
+    try { iframe.contentWindow.postMessage({type: 'factor_update', payload: data}, '*'); } catch(e) {}
+  }
 }
 
 // ── Session Control ──────────────────────────────────
@@ -1242,7 +1259,7 @@ async function refreshAll() {
       renderDecisions(perfRes.decisions || []);
       renderCollector(perfRes.collector || {});
       renderPerformanceCharts(perfRes, ohlcvData);
-      renderFactorAnalysis(perfRes.factor_analysis_html || "");
+      renderFactorAnalysis(perfRes.factor_html || "", perfRes.factor_data);
     }
     setStatusOk();
   } catch(e) {

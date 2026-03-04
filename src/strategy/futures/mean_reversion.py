@@ -64,8 +64,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import json
 import numpy as np
 import pandas as pd
 from pydantic import Field
@@ -818,6 +820,8 @@ class PositionSizer:
 
 
 # ===========================================================================
+
+# ===========================================================================
 # MeanReversionStrategy — 配置 + 主流程
 # ===========================================================================
 
@@ -1116,10 +1120,55 @@ class MeanReversionStrategy(Strategy):
             f"atr_pct_{self.atr_period}_{self.atr_percentile_window}",
             "funding_percentile_500",
         ], extra={
-            "hold_bars": ts.hold_bars,
-            "consecutive_losses": ts.consecutive_losses,
+            "strategy_name": "mean_reversion",
+            "price":            ft.get("price"),
+            "rsi":              ft.get("rsi"),
+            "adx":              ft.get("adx"),
+            "plus_di":          ft.get("plus_di"),
+            "minus_di":         ft.get("minus_di"),
+            "atr":              ft.get("atr"),
+            "bb_upper":         ft.get("bb_upper"),
+            "bb_lower":         ft.get("bb_lower"),
+            "bb_middle":        ft.get("bb_middle"),
+            "vwap":             ft.get("vwap"),
+            "ema_fast":         ft.get("ema_fast"),
+            "ema_slow":         ft.get("ema_slow"),
+            "zscore":           ft.get("zscore"),
+            "er":               ft.get("er"),
+            "chop":             ft.get("chop"),
+            "hurst":            ft.get("hurst"),
+            "stoch_k":          ft.get("stoch_k"),
+            "stoch_d":          ft.get("stoch_d"),
+            "mfi":              ft.get("mfi"),
+            "atr_pct":          ft.get("atr_pct"),
+            "funding_pct":      ft.get("funding_pct"),
+            "hold_bars":        ts.hold_bars,
+            "cooldown":         ts.cooldown_remaining,
             "cooldown_remaining": ts.cooldown_remaining,
-            "entry_score": ts.last_entry_score,
+            "losses":           ts.consecutive_losses,
+            "consecutive_losses": ts.consecutive_losses,
+            "entry_score":      ts.last_entry_score,
+            "_config": {
+                "rsi_period":       self.rsi_period,
+                "atr_period":       self.atr_period,
+                "adx_period":       self.adx_period,
+                "bb_period":        self.bb_period,
+                "vwap_period":      self.vwap_period,
+                "zscore_period":    self.zscore_period,
+                "ema_fast_period":  self.ema_fast_period,
+                "ema_slow_period":  self.ema_slow_period,
+                "er_period":        self.er_period,
+                "chop_period":      self.chop_period,
+                "hurst_window":     self.hurst_window,
+                "adx_max_threshold":  self.adx_max_threshold,
+                "rsi_oversold":       self.rsi_oversold,
+                "rsi_overbought":     self.rsi_overbought,
+                "zscore_threshold":   self.zscore_threshold,
+                "min_entry_score":    self.min_entry_score,
+                "er_max_entry":       self.er_max_entry,
+                "chop_min_entry":     self.chop_min_entry,
+                "hurst_max_entry":    self.hurst_max_entry,
+            },
         })
 
         meta = result.get("meta", {}) if result is not None else {}

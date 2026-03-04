@@ -105,8 +105,8 @@ class LiveDashboardComponent(Component):
     inputs = [
         HandleInput(
             name="api_data",
-            display_name="API Data",
-            info="连接 Live Data 组件的 API URL 输出",
+            display_name="API / Strategy Data",
+            info="连接 Live Strategy 的 Strategy Data 输出（含 url, session_id, strategy_name）",
             input_types=["Data"],
             required=False,
         ),
@@ -162,8 +162,22 @@ class LiveDashboardComponent(Component):
                     return sid
         return ""
 
+    def _resolve_strategy_name(self) -> str:
+        """从 HandleInput 连接中解析 strategy_name（Live Strategy 输出）。"""
+        if hasattr(self, "api_data") and self.api_data is not None:
+            data = self.api_data
+            if hasattr(data, "data") and isinstance(data.data, dict):
+                name = data.data.get("strategy_name", "")
+                if name:
+                    return name
+            if isinstance(data, dict):
+                name = data.get("strategy_name", "")
+                if name:
+                    return name
+        return ""
+
     @classmethod
-    def _create_dashboard_app(cls, api_internal_url: str):
+    def _create_dashboard_app(cls, api_internal_url: str, strategy_name: str = ""):
         """创建 Dashboard FastAPI 应用，内置反向代理到内部 API。
 
         Session 路由方案：
@@ -194,7 +208,7 @@ class LiveDashboardComponent(Component):
 
         def _load_html(session_id: str = "") -> str:
             """从磁盘重新读取 DASHBOARD_HTML（开发时热重载），
-            并将 session_id 直接嵌入为 JS 常量（server-side 注入，比 JS URL 解析更可靠）。
+            并注入 session_id / strategy_name 为 JS 常量。
             """
             import re as _re
             raw = DASHBOARD_HTML
@@ -207,8 +221,8 @@ class LiveDashboardComponent(Component):
             except Exception:
                 pass
             h = raw.replace("__API_BASE__", "")
-            # server-side 注入真实 session_id，JS 直接用常量，不依赖 URL 解析
             h = h.replace("__SESSION_ID__", session_id)
+            h = h.replace("__STRATEGY_NAME__", strategy_name)
             return h
 
         @app.get("/", response_class=HTMLResponse)
@@ -268,7 +282,7 @@ class LiveDashboardComponent(Component):
         return app
 
     @classmethod
-    def _run_server(cls, api_url: str, port: int = 8001) -> int:
+    def _run_server(cls, api_url: str, port: int = 8001, strategy_name: str = "") -> int:
         """在后台线程启动 Dashboard 服务。同一 api_url 只启动一个服务实例。
 
         多个 session 共享同一个 Dashboard server，通过 URL ?session_id= 路由区分。
@@ -281,11 +295,10 @@ class LiveDashboardComponent(Component):
             info = cls._servers[key]
             if info["thread"].is_alive():
                 return info["port"]
-            # thread died, restart
             del cls._servers[key]
 
         import uvicorn
-        app = cls._create_dashboard_app(api_url.strip().rstrip("/"))
+        app = cls._create_dashboard_app(api_url.strip().rstrip("/"), strategy_name=strategy_name)
 
         def _run():
             uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
@@ -302,7 +315,8 @@ class LiveDashboardComponent(Component):
         if not api_url:
             return 0, ""
         session_id = self._resolve_session_id()
-        port = self._run_server(api_url)
+        strategy_name = self._resolve_strategy_name()
+        port = self._run_server(api_url, strategy_name=strategy_name)
         return port, session_id
 
     def _get_dashboard_url(self) -> str:

@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Factor Analysis — Momentum Breakout</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0f1419; color: #e2e8f0; padding: 16px; }
+  .mono { font-family: ui-monospace, monospace; }
+  .container { max-width: 1400px; margin: 0 auto; }
+  .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; padding-bottom: 14px; border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .header-left h1 { font-size: 1.05rem; font-weight: 700; color: #e2e8f0; }
+  .header-left p { font-size: 0.72rem; color: #64748b; margin-top: 2px; }
+  .header-right .price { font-family: monospace; font-size: 1.25rem; font-weight: 700; color: #fff; }
+  .header-right .ts { font-size: 0.7rem; color: #64748b; margin-top: 2px; }
+  .grid { display: grid; gap: 14px; }
+  .grid-2 { grid-template-columns: repeat(2, 1fr); }
+  .grid-4 { grid-template-columns: repeat(4, 1fr); }
+  .card { background: #151b23; border: 1px solid rgba(255,255,255,0.06); border-radius: 10px; padding: 14px; }
+  .card-header { font-size: 0.78rem; font-weight: 600; color: #94a3b8; margin-bottom: 10px; display: flex; align-items: center; gap: 6px; }
+  .regime-badge { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 7px; font-size: 0.82rem; font-weight: 600; }
+  .big-value { font-size: 1.7rem; font-weight: 700; line-height: 1.2; }
+  .sub-text { font-size: 0.68rem; color: #64748b; margin-top: 4px; }
+  .score-track { position: relative; width: 100%; height: 11px; background: #1c2432; border-radius: 6px; overflow: visible; margin: 7px 0; }
+  .score-fill { height: 100%; border-radius: 6px; transition: width 0.3s; }
+  .score-marker { position: absolute; top: -4px; width: 2px; height: 19px; background: #fbbf24; border-radius: 1px; }
+  .kv-row { display: flex; justify-content: space-between; align-items: center; padding: 5px 0; border-bottom: 1px solid rgba(255,255,255,0.03); }
+  .kv-row:last-child { border-bottom: none; }
+  .kv-label { font-size: 0.73rem; color: #64748b; }
+  .kv-value { font-family: monospace; font-size: 0.78rem; color: #e2e8f0; font-weight: 500; }
+  .section-title { font-size: 0.8rem; font-weight: 700; color: #94a3b8; margin: 16px 0 10px; display: flex; align-items: center; gap: 6px; }
+  .chart-wrap { position: relative; height: 260px; }
+  .chart-wrap-tall { position: relative; height: 320px; }
+  @media (max-width: 900px) { .grid-4 { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 600px) { .grid-2 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="container" id="app">
+  <div class="header">
+    <div class="header-left">
+      <h1>实时因子分析</h1>
+      <p id="subTitle">Momentum Breakout · 加载中...</p>
+    </div>
+    <div class="header-right" style="text-align:right">
+      <div class="price" id="hPrice">--</div>
+      <div class="ts" id="hTs">--</div>
+    </div>
+  </div>
+
+  <!-- Status cards -->
+  <div class="grid grid-4" style="margin-bottom:14px" id="statusCards"></div>
+
+  <!-- Price + BB + EMA -->
+  <div class="section-title">价格 / BB Bands / EMA</div>
+  <div class="card" style="margin-bottom:14px">
+    <div class="chart-wrap-tall"><canvas id="cPrice"></canvas></div>
+  </div>
+
+  <!-- TTM Squeeze: BB Width + Squeeze Mom -->
+  <div class="section-title">TTM Squeeze / BB Width / ROC 动量</div>
+  <div class="grid grid-2" style="margin-bottom:14px">
+    <div class="card"><div class="chart-wrap"><canvas id="cBbw"></canvas></div></div>
+    <div class="card"><div class="chart-wrap"><canvas id="cRoc"></canvas></div></div>
+  </div>
+
+  <!-- CHOP -->
+  <div class="section-title">CHOP 市场状态</div>
+  <div class="card" style="margin-bottom:14px">
+    <div class="chart-wrap"><canvas id="cChop"></canvas></div>
+  </div>
+
+  <!-- ADX + RSI -->
+  <div class="section-title">ADX / DI &nbsp;&&nbsp; RSI</div>
+  <div class="grid grid-2" style="margin-bottom:14px">
+    <div class="card"><div class="chart-wrap"><canvas id="cAdx"></canvas></div></div>
+    <div class="card"><div class="chart-wrap"><canvas id="cRsi"></canvas></div></div>
+  </div>
+
+  <!-- ATR + dist_atr -->
+  <div class="section-title">ATR 波动率 / EMA 距离</div>
+  <div class="grid grid-2" style="margin-bottom:14px">
+    <div class="card"><div class="chart-wrap"><canvas id="cAtr"></canvas></div></div>
+    <div class="card"><div class="chart-wrap"><canvas id="cDist"></canvas></div></div>
+  </div>
+
+  <!-- Entry Score -->
+  <div class="section-title">入场评分时序</div>
+  <div class="card" style="margin-bottom:14px">
+    <div class="chart-wrap"><canvas id="cScore"></canvas></div>
+  </div>
+
+  <!-- Key values + risk state -->
+  <div class="grid grid-2" style="margin-bottom:14px">
+    <div class="card" id="kvFactors"></div>
+    <div class="card" id="kvRisk"></div>
+  </div>
+</div>
+
+<script>
+const FACTOR_DATA = __FACTOR_DATA__;
+const H   = FACTOR_DATA.history;
+const CFG = FACTOR_DATA.config;
+const CUR = H.length ? H[H.length - 1] : {};
+
+const labels = H.map(s => s.ts);
+const arr    = key => H.map(s => s[key] ?? null);
+const fmt    = (v, d=2) => v == null ? '--' : Number(v).toFixed(d);
+
+const REGIME_COLOR = { trend: '#10b981', range: '#a78bfa', transition: '#fbbf24' };
+const rColor = r => REGIME_COLOR[r] || '#64748b';
+const rLabel = r => ({ trend:'趋势', range:'震荡', transition:'过渡' }[r] || r || 'N/A');
+const stColor = d => d === 1 ? '#10b981' : (d === -1 ? '#ef4444' : '#64748b');
+const stArrow = d => d === 1 ? '▲' : (d === -1 ? '▼' : '●');
+const scoreColor = s => s >= CFG.min_entry_score ? '#10b981' : '#ef4444';
+
+Chart.defaults.color       = '#94a3b8';
+Chart.defaults.borderColor = 'rgba(255,255,255,0.06)';
+Chart.defaults.font.family = 'system-ui,sans-serif';
+Chart.defaults.font.size   = 11;
+
+function baseLine(color, label, data, extra = {}) {
+  return { label, data, borderColor: color, backgroundColor: color + '22',
+    borderWidth: 1.6, pointRadius: 0, tension: 0.3, fill: false, spanGaps: true, ...extra };
+}
+function baseOpts(title, yMin, yMax) {
+  return { responsive: true, maintainAspectRatio: false, animation: false,
+    plugins: { legend: { display: true, position: 'top', labels: { boxWidth: 12, padding: 10 } },
+               title: { display: !!title, text: title, color: '#94a3b8', font: { size: 11 } } },
+    scales: { x: { ticks: { maxTicksLimit: 8, maxRotation: 0 }, grid: { color: 'rgba(255,255,255,0.04)' } },
+              y: { min: yMin, max: yMax, ticks: { maxTicksLimit: 6 }, grid: { color: 'rgba(255,255,255,0.04)' } } } };
+}
+function refLine(n, val, color, label, dash = [4,4]) {
+  return { label, data: Array(n).fill(val), borderColor: color, borderWidth: 1,
+    borderDash: dash, pointRadius: 0, spanGaps: true, fill: false };
+}
+
+/* ═══ HEADER ═══ */
+document.getElementById('hPrice').textContent = fmt(CUR.price, 2);
+document.getElementById('hTs').textContent    = CUR.timestamp || '--';
+document.getElementById('subTitle').textContent = `Momentum Breakout · 最近 ${H.length} 根 bar`;
+
+/* ═══ STATUS CARDS ═══ */
+(function() {
+  const r  = CUR.regime || 'n/a';
+  const rc = rColor(r);
+  const sd = CUR.st_dir || 0;
+  const sc = stColor(sd);
+  const es = CUR.entry_score || 0;
+  const esc = scoreColor(es);
+  const esp = Math.min(100, Math.max(0, (es / 3) * 100)).toFixed(1);
+  const tp  = Math.min(100, Math.max(0, (CFG.min_entry_score / 3) * 100)).toFixed(1);
+
+  document.getElementById('statusCards').innerHTML = `
+    <div class="card">
+      <div class="card-header">市场状态</div>
+      <div class="regime-badge" style="background:${rc}22;color:${rc}">
+        <span style="width:9px;height:9px;border-radius:50%;background:${rc};display:inline-block"></span>${rLabel(r)}
+      </div>
+      <div class="sub-text" style="margin-top:7px">CHOP = <span class="mono">${fmt(CUR.chop)}</span></div>
+    </div>
+    <div class="card">
+      <div class="card-header">Supertrend</div>
+      <div style="font-size:1.9rem;font-weight:700;color:${sc};line-height:1">${stArrow(sd)}</div>
+      <div style="font-size:0.82rem;font-weight:600;color:${sc};margin-top:3px">${sd===1?'多头':''}${sd===-1?'空头':''}${sd===0?'未知':''}</div>
+    </div>
+    <div class="card">
+      <div class="card-header">ADX</div>
+      <div class="mono big-value" style="color:${(CUR.adx||0)>=CFG.adx_threshold?'#10b981':'#ef4444'}">${fmt(CUR.adx)}</div>
+      <div class="sub-text">阈值 ${CFG.adx_threshold}</div>
+    </div>
+    <div class="card">
+      <div class="card-header">入场评分</div>
+      <div class="mono big-value" style="color:${esc}">${fmt(es, 2)}</div>
+      <div class="score-track">
+        <div class="score-fill" style="width:${esp}%;background:${esc}"></div>
+        <div class="score-marker" style="left:${tp}%"></div>
+      </div>
+      <div class="sub-text">阈值 ${CFG.min_entry_score} / 3.0 | 持仓 ${CUR.hold_bars||0}bar | 冷却 ${CUR.cooldown||0}</div>
+    </div>`;
+})();
+
+/* ═══ CHART 1 — Price + BB + EMA ═══ */
+(function() {
+  const stBg = H.map(s => stColor(s.st_dir || 0));
+  const bgPlugin = {
+    id: 'stBg', beforeDraw(chart) {
+      const { ctx: c, chartArea: { left, top, right, bottom }, scales: { x } } = chart;
+      const n = labels.length;
+      if (!n || !x) return;
+      for (let i = 0; i < n; i++) {
+        const x0 = i === 0 ? left : x.getPixelForValue(i - 0.5);
+        const x1 = i === n - 1 ? right : x.getPixelForValue(i + 0.5);
+        c.save(); c.fillStyle = stBg[i] + '18';
+        c.fillRect(x0, top, x1 - x0, bottom - top); c.restore();
+      }
+    }
+  };
+  new Chart(document.getElementById('cPrice').getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      { ...baseLine('#e2e8f0', '价格', arr('price'), { borderWidth: 1.8 }) },
+      { ...baseLine('#a78bfa', 'BB Upper', arr('bb_upper'), { borderDash: [3,3], borderWidth: 1 }) },
+      { ...baseLine('#a78bfa', 'BB Lower', arr('bb_lower'), { borderDash: [3,3], borderWidth: 1 }) },
+      { ...baseLine('#38bdf8', `EMA${CFG.ema_fast_period}`, arr('ema_fast'), { borderDash: [4,4], borderWidth: 1.2 }) },
+      { ...baseLine('#f472b6', `EMA${CFG.ema_trend_period}`, arr('ema_trend'), { borderDash: [6,3], borderWidth: 1.2 }) },
+    ] },
+    options: baseOpts('', undefined, undefined),
+    plugins: [bgPlugin],
+  });
+})();
+
+/* ═══ CHART 2 — BB Width + Squeeze ═══ */
+(function() {
+  const n = labels.length;
+  const sqData = arr('squeeze_on');
+  const sqColors = sqData.map(v => v === 1 ? '#ef444488' : '#10b98188');
+  new Chart(document.getElementById('cBbw').getContext('2d'), {
+    type: 'bar',
+    data: { labels, datasets: [
+      { label: 'BB Width', data: arr('bb_width'), backgroundColor: '#a78bfa55', borderColor: '#a78bfa', borderWidth: 1, order: 1 },
+      { type: 'line', ...baseLine('#fbbf24', 'Squeeze Mom', arr('squeeze_mom')), order: 0 },
+    ] },
+    options: baseOpts('BB Width / Squeeze Mom', undefined, undefined),
+  });
+})();
+
+/* ═══ CHART 3 — ROC ═══ */
+(function() {
+  const n = labels.length;
+  const rocData = arr('roc');
+  const rocColors = rocData.map(v => v != null && v >= 0 ? '#10b98188' : '#ef444488');
+  new Chart(document.getElementById('cRoc').getContext('2d'), {
+    type: 'bar',
+    data: { labels, datasets: [
+      { label: 'ROC', data: rocData, backgroundColor: rocColors, borderColor: rocColors.map(c => c.replace('88','ff')), borderWidth: 1 },
+    ] },
+    options: baseOpts(`ROC (${CFG.roc_window})`, undefined, undefined),
+  });
+})();
+
+/* ═══ CHART 4 — CHOP ═══ */
+(function() {
+  const n = labels.length;
+  const regBg = H.map(s => rColor(s.regime));
+  const chopBg = {
+    id: 'chopBg', beforeDraw(chart) {
+      const { ctx: c, chartArea: { left, top, right, bottom }, scales: { x, y } } = chart;
+      if (!y) return;
+      c.save();
+      c.fillStyle = '#10b98118';
+      c.fillRect(left, y.getPixelForValue(CFG.chop_trend_max), right - left,
+                 y.getPixelForValue(0) - y.getPixelForValue(CFG.chop_trend_max));
+      c.fillStyle = '#a78bfa18';
+      c.fillRect(left, y.getPixelForValue(100), right - left,
+                 y.getPixelForValue(CFG.chop_range_min) - y.getPixelForValue(100));
+      c.restore();
+    }
+  };
+  new Chart(document.getElementById('cChop').getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      baseLine('#a78bfa', 'CHOP', arr('chop')),
+      refLine(n, CFG.chop_trend_max, '#10b981', `趋势 ${CFG.chop_trend_max}`),
+      refLine(n, CFG.chop_range_min, '#ef4444', `震荡 ${CFG.chop_range_min}`),
+    ] },
+    options: baseOpts('CHOP 市场状态', 0, 100),
+    plugins: [chopBg],
+  });
+})();
+
+/* ═══ CHART 5 — ADX + DI ═══ */
+(function() {
+  const n = labels.length;
+  new Chart(document.getElementById('cAdx').getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      { ...baseLine('#fbbf24', 'ADX', arr('adx')), borderWidth: 2 },
+      baseLine('#10b981', '+DI', arr('plus_di')),
+      baseLine('#ef4444', '-DI', arr('minus_di')),
+      refLine(n, CFG.adx_threshold, '#22d3ee', `thr ${CFG.adx_threshold}`, [4,4]),
+    ] },
+    options: baseOpts('ADX / DI', 0, undefined),
+  });
+})();
+
+/* ═══ CHART 6 — RSI ═══ */
+(function() {
+  const n = labels.length;
+  new Chart(document.getElementById('cRsi').getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      baseLine('#22d3ee', 'RSI', arr('rsi')),
+      refLine(n, 30, '#10b981', '30', [3,3]),
+      refLine(n, 70, '#ef4444', '70', [3,3]),
+    ] },
+    options: baseOpts(`RSI (${CFG.rsi_period})`, 0, 100),
+  });
+})();
+
+/* ═══ CHART 7 — ATR ═══ */
+(function() {
+  new Chart(document.getElementById('cAtr').getContext('2d'), {
+    type: 'bar',
+    data: { labels, datasets: [
+      { label: 'ATR', data: arr('atr'), backgroundColor: '#10b98155', borderColor: '#10b981', borderWidth: 1 },
+    ] },
+    options: baseOpts('ATR 波动率', 0, undefined),
+  });
+})();
+
+/* ═══ CHART 8 — EMA dist ═══ */
+(function() {
+  const n = labels.length;
+  new Chart(document.getElementById('cDist').getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      { ...baseLine('#f472b6', 'dist_atr', arr('dist_atr')), fill: true },
+      refLine(n, CFG.max_entry_dist_atr, '#ef4444', `max ${CFG.max_entry_dist_atr}`, [4,4]),
+    ] },
+    options: baseOpts('EMA 距离 (ATR 倍数)', 0, undefined),
+  });
+})();
+
+/* ═══ CHART 9 — Entry Score ═══ */
+(function() {
+  const n = labels.length;
+  new Chart(document.getElementById('cScore').getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      { ...baseLine('#fbbf24', '入场评分', arr('entry_score')), borderWidth: 2.2, fill: true },
+      refLine(n, CFG.min_entry_score, '#ef4444', `阈值 ${CFG.min_entry_score}`, [5,4]),
+    ] },
+    options: baseOpts('入场评分时序 (满分 3.0)', 0, 3),
+  });
+})();
+
+/* ═══ KV TABLES ═══ */
+(function() {
+  function kv(label, val, color) {
+    return `<div class="kv-row"><span class="kv-label">${label}</span>
+      <span class="kv-value"${color ? ` style="color:${color};font-weight:600"` : ''}>${val}</span></div>`;
+  }
+  const c = CFG;
+  const mtfH = d => d === 1 ? '<span style="color:#10b981;font-weight:700">▲ 多</span>'
+    : (d === -1 ? '<span style="color:#ef4444;font-weight:700">▼ 空</span>' : '<span style="color:#64748b">● --</span>');
+
+  document.getElementById('kvFactors').innerHTML = `
+    <div class="card-header">关键因子数值</div>
+    ${kv('Price', fmt(CUR.price))}
+    ${kv(`BB Upper (${c.bb_period})`, fmt(CUR.bb_upper))}
+    ${kv(`BB Lower (${c.bb_period})`, fmt(CUR.bb_lower))}
+    ${kv(`ADX (${c.adx_period})`, fmt(CUR.adx))}
+    ${kv(`RSI (${c.rsi_period})`, fmt(CUR.rsi))}
+    ${kv(`ATR (${c.atr_period})`, fmt(CUR.atr))}
+    ${kv('BB Width', fmt(CUR.bb_width, 4))}
+    ${kv('Squeeze Mom', fmt(CUR.squeeze_mom, 2))}
+    ${kv(`ROC (${c.roc_window})`, fmt(CUR.roc, 4))}
+    ${kv('Dist ATR', fmt(CUR.dist_atr, 3))}
+  `;
+  document.getElementById('kvRisk').innerHTML = `
+    <div class="card-header">风控状态</div>
+    ${kv('市场制度', `${rLabel(CUR.regime)} (${CUR.regime})`, rColor(CUR.regime))}
+    ${kv('Supertrend', `${stArrow(CUR.st_dir||0)} ${(CUR.st_dir||0)===1?'多头':((CUR.st_dir||0)===-1?'空头':'--')}`, stColor(CUR.st_dir||0))}
+    ${kv('MTF 5m', mtfH(CUR.mtf_5m_dir))}
+    ${kv('MTF 15m', mtfH(CUR.mtf_15m_dir))}
+    ${kv('ATR Gate', CUR.atr_gate_ok ? '<span style="color:#10b981">OK</span>' : '<span style="color:#ef4444">FAIL</span>')}
+    ${kv('入场评分', `${fmt(CUR.entry_score, 2)} / ${c.min_entry_score}`, scoreColor(CUR.entry_score||0))}
+    ${kv('持仓 Bars', String(CUR.hold_bars||0))}
+    ${kv('冷却剩余', String(CUR.cooldown||0), (CUR.cooldown||0) > 0 ? '#fbbf24' : '#64748b')}
+    ${kv('连续亏损', String(CUR.losses||0), (CUR.losses||0) > 0 ? '#ef4444' : '#64748b')}
+  `;
+})();
+</script>
+</body>
+</html>

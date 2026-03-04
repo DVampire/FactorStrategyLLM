@@ -58,15 +58,15 @@ class LatestStateDatabase(Database):
         return row[0] if row else default
 
     # ------------------------------------------------------------------
-    # 因子分析 HTML 快捷方法
+    # 因子分析 JSON 快捷方法
     # ------------------------------------------------------------------
 
-    def set_factor_html(self, html: str, symbol: str = "") -> None:
-        """更新最新因子分析 HTML。"""
-        key = f"factor_html:{symbol}" if symbol else "factor_html"
-        self.set(key, html)
+    def set_factor_json(self, json_str: str, symbol: str = "") -> None:
+        """更新最新因子分析 JSON payload（轻量，约 2~5 KB）。"""
+        key = f"factor_json:{symbol}" if symbol else "factor_json"
+        self.set(key, json_str)
 
-    def get_factor_html(self, symbol: str = "") -> str:
-        """读取最新因子分析 HTML。"""
-        key = f"factor_html:{symbol}" if symbol else "factor_html"
+    def get_factor_json(self, symbol: str = "") -> str:
+        """读取最新因子分析 JSON payload。"""
+        key = f"factor_json:{symbol}" if symbol else "factor_json"
         return self.get(key, default="")

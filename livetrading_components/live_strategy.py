@@ -627,14 +627,9 @@ class _StrategyRunner:
                     if agent_reason and not decision_record.get("reasoning"):
                         decision_record["reasoning"] = agent_reason
 
-                # factors_json: 因子快照（用于 dashboard 因子分析页面）
                 factors_json_str = result.get("factors_json", "")
                 if factors_json_str:
                     decision_record["factors_json"] = factors_json_str
-
-                factor_html = result.get("factor_analysis_html", "")
-                if factor_html:
-                    decision_record["factor_analysis_html"] = factor_html
 
                 requests.post(
                     f"{self.api_url}/api/decisions",
@@ -669,8 +664,14 @@ class _StrategyRunner:
             self._log = self._log[-self.max_log_entries:]
 
     def get_status(self) -> dict:
-        """返回当前策略状态摘要。"""
+        """返回当前策略状态摘要。
+
+        包含 url / session_id / strategy_name，供下游 Live Dashboard 直接消费。
+        """
         status = {
+            "url": self.api_url,
+            "session_id": self.session_id,
+            "strategy_name": self.strategy_name,
             "running": self.is_running,
             "strategy": self.strategy_name,
             "symbol": self.symbol,
@@ -684,7 +685,6 @@ class _StrategyRunner:
             "last_risk": self._last_result.get("risk") if self._last_result else None,
             "recent_log": self._log[-10:] if self._log else [],
         }
-        # Agent 元策略信息（仅 agent_futures 有）
         if self._last_result and self._last_result.get("agent_meta"):
             status["agent_meta"] = self._last_result["agent_meta"]
         return status

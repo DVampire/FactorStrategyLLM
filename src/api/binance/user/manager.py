@@ -492,17 +492,17 @@ class UserDatabaseManager:
     def query_decisions(self, **kw) -> List[dict]:
         return self.decisions.query(**kw)
 
-    def upsert_factor_html(self, html: str, symbol: str = "") -> None:
-        """写入最新因子分析 HTML（回测/实时统一入口）。
+    def upsert_factor_json(self, json_str: str, symbol: str = "") -> None:
+        """写入最新因子分析 JSON payload（回测/实时统一入口，约 2~5 KB）。
 
-        使用 latest_state 表 UPSERT，始终只保留 1 条记录，
-        无论回测处理多少 bar，存储量恒为 1 × ~16KB。
+        使用 latest_state 表 UPSERT，始终只保留 1 条记录。
+        HTML 模板注入延迟到 API 响应时，DB 只存轻量 JSON。
         """
-        self.state.set_factor_html(html, symbol=symbol)
+        self.state.set_factor_json(json_str, symbol=symbol)
 
-    def get_latest_factor_html(self, symbol: Optional[str] = None) -> str:
-        """读取最新因子分析 HTML，用于 dashboard 展示。"""
-        return self.state.get_factor_html(symbol=symbol or "")
+    def get_latest_factor_json(self, symbol: Optional[str] = None) -> str:
+        """读取最新因子分析 JSON payload。"""
+        return self.state.get_factor_json(symbol=symbol or "")
 
     def cleanup_old_decisions(self, keep_count: int = 5000):
         self.decisions.cleanup(keep_count=keep_count)

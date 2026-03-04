@@ -208,10 +208,17 @@ class MarkPriceDatabase(Database):
     # ==================================================================
 
     def download(self, symbol: str, start: datetime, end: datetime,
-                 batch_size: int = 1000) -> int:
-        """下载历史资金费率 + 历史基差（回测需要，WS 无法回溯）。"""
-        n_fr = self._download_funding(symbol, start, end, batch_size)
-        n_basis = self._download_basis(symbol, start, end)
+                 batch_size: int = 1000,
+                 funding_rate: bool = True,
+                 basis: bool = True) -> int:
+        """下载历史资金费率 + 历史基差（回测需要，WS 无法回溯）。
+
+        Args:
+            funding_rate: 是否下载资金费率 (/fapi/v1/fundingRate)。
+            basis: 是否下载基差数据 (/futures/data/basis)。两者均易触发 HTTP 418 限速。
+        """
+        n_fr = self._download_funding(symbol, start, end, batch_size) if funding_rate else 0
+        n_basis = self._download_basis(symbol, start, end) if basis else 0
         return n_fr + n_basis
 
     def _download_funding(self, symbol: str, start: datetime, end: datetime,

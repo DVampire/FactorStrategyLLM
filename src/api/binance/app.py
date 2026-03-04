@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
+import json
 import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT))
@@ -897,16 +898,13 @@ def create_app(
         if "timestamp" not in record:
             record["timestamp"] = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         try:
-            # 将 factor_analysis_html 同步写入 latest_state（UPSERT，始终只有 1 条）
-            factor_html = record.get("factor_analysis_html") or ""
-            if factor_html:
+            factors_json_str = record.get("factors_json") or ""
+            if factors_json_str:
                 symbol_key = str(record.get("symbol") or "")
                 try:
-                    session.user_db.upsert_factor_html(factor_html, symbol=symbol_key)
+                    session.user_db.upsert_factor_json(factors_json_str, symbol=symbol_key)
                 except Exception:
                     pass
-                # 不将 HTML 存入 strategy_decisions，保持该表轻量
-                record = {k: v for k, v in record.items() if k != "factor_analysis_html"}
 
             row_id = session.user_db.insert_decision(record)
             if row_id and row_id % 500 == 0:
@@ -1020,16 +1018,43 @@ def create_app(
         except Exception:
             collector_data = {}
 
-        # ── 8. Factor analysis HTML (from latest_state table, UPSERT) ──
-        # 始终只有 1 条记录，回测/实时统一走此路径
+        # ── 8. Factor analysis (query last 1440 bars from strategy_decisions) ──
+        factor_data = None
         factor_html = ""
         try:
-            factor_html = session.user_db.get_latest_factor_html(symbol=sym) or ""
+            hist_rows = session.user_db.query_decisions(symbol=sym, limit=1440)
+            hist_rows.reverse()
+            history = []
+            strategy_name = ""
+            for row in hist_rows:
+                fj = row.get("factors_json") or ""
+                if not fj:
+                    continue
+                try:
+                    fd = json.loads(fj)
+                    history.append(fd)
+                    strategy_name = fd.get("strategy_name", strategy_name)
+                except Exception:
+                    continue
+            if history:
+                config = history[-1].get("_config", {})
+                factor_data = {"strategy_name": strategy_name, "history": history, "config": config}
+                tpl_path = (
+                    Path(__file__).resolve().parent.parent.parent
+                    / "strategy" / "futures" / "frontend"
+                    / f"{strategy_name}_factor.html"
+                )
+                try:
+                    template = tpl_path.read_text(encoding="utf-8")
+                    factor_html = template.replace(
+                        "__FACTOR_DATA__",
+                        json.dumps(factor_data, ensure_ascii=False),
+                    )
+                except Exception:
+                    pass
         except Exception:
-            factor_html = ""
-        # 剥离 factors_json 大字段（前端 renderDecisions 不使用）
+            pass
         for _r in decisions:
-            _r.pop("factor_analysis_html", None)
             _r.pop("factors_json", None)
 
         return {
@@ -1042,7 +1067,8 @@ def create_app(
             "orders": orders,
             "algo_orders": algo_orders,
             "collector": collector_data,
-            "factor_analysis_html": factor_html,
+            "factor_data": factor_data,
+            "factor_html": factor_html,
         }
 
     # =======================================================================

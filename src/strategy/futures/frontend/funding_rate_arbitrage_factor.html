@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Factor Analysis — Funding Rate Arbitrage</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0f1419; color: #e2e8f0; padding: 16px; }
+  .mono { font-family: ui-monospace, monospace; }
+  .container { max-width: 1400px; margin: 0 auto; }
+  .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; padding-bottom: 14px; border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .header-left h1 { font-size: 1.05rem; font-weight: 700; color: #e2e8f0; }
+  .header-left p { font-size: 0.72rem; color: #64748b; margin-top: 2px; }
+  .header-right .price { font-family: monospace; font-size: 1.25rem; font-weight: 700; color: #fff; }
+  .header-right .ts { font-size: 0.7rem; color: #64748b; margin-top: 2px; }
+  .grid { display: grid; gap: 14px; }
+  .grid-2 { grid-template-columns: repeat(2, 1fr); }
+  .grid-4 { grid-template-columns: repeat(4, 1fr); }
+  .card { background: #151b23; border: 1px solid rgba(255,255,255,0.06); border-radius: 10px; padding: 14px; }
+  .card-header { font-size: 0.78rem; font-weight: 600; color: #94a3b8; margin-bottom: 10px; display: flex; align-items: center; gap: 6px; }
+  .regime-badge { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 7px; font-size: 0.82rem; font-weight: 600; }
+  .big-value { font-size: 1.7rem; font-weight: 700; line-height: 1.2; }
+  .sub-text { font-size: 0.68rem; color: #64748b; margin-top: 4px; }
+  .kv-row { display: flex; justify-content: space-between; align-items: center; padding: 5px 0; border-bottom: 1px solid rgba(255,255,255,0.03); }
+  .kv-row:last-child { border-bottom: none; }
+  .kv-label { font-size: 0.73rem; color: #64748b; }
+  .kv-value { font-family: monospace; font-size: 0.78rem; color: #e2e8f0; font-weight: 500; }
+  .section-title { font-size: 0.8rem; font-weight: 700; color: #94a3b8; margin: 16px 0 10px; display: flex; align-items: center; gap: 6px; }
+  .chart-wrap { position: relative; height: 260px; }
+  .chart-wrap-tall { position: relative; height: 320px; }
+  @media (max-width: 900px) { .grid-4 { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 600px) { .grid-2 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="container" id="app">
+  <div class="header">
+    <div class="header-left">
+      <h1>实时因子分析</h1>
+      <p id="subTitle">Funding Rate Arbitrage · 加载中...</p>
+    </div>
+    <div class="header-right" style="text-align:right">
+      <div class="price" id="hPrice">--</div>
+      <div class="ts" id="hTs">--</div>
+    </div>
+  </div>
+
+  <!-- Status cards -->
+  <div class="grid grid-4" style="margin-bottom:14px" id="statusCards"></div>
+
+  <!-- Price + EMA -->
+  <div class="section-title">价格 / EMA</div>
+  <div class="card" style="margin-bottom:14px">
+    <div class="chart-wrap-tall"><canvas id="cPrice"></canvas></div>
+  </div>
+
+  <!-- Funding Rate + Prediction -->
+  <div class="section-title">Funding Rate / 预测</div>
+  <div class="card" style="margin-bottom:14px">
+    <div class="chart-wrap"><canvas id="cFunding"></canvas></div>
+  </div>
+
+  <!-- Funding Percentile + Funding Vol -->
+  <div class="section-title">Funding Percentile / Funding Volatility</div>
+  <div class="grid grid-2" style="margin-bottom:14px">
+    <div class="card"><div class="chart-wrap"><canvas id="cFundPct"></canvas></div></div>
+    <div class="card"><div class="chart-wrap"><canvas id="cFundVol"></canvas></div></div>
+  </div>
+
+  <!-- RSI + ADX -->
+  <div class="section-title">RSI / ADX</div>
+  <div class="grid grid-2" style="margin-bottom:14px">
+    <div class="card"><div class="chart-wrap"><canvas id="cRsi"></canvas></div></div>
+    <div class="card"><div class="chart-wrap"><canvas id="cAdx"></canvas></div></div>
+  </div>
+
+  <!-- Z-Score + ER -->
+  <div class="section-title">Z-Score / Efficiency Ratio</div>
+  <div class="grid grid-2" style="margin-bottom:14px">
+    <div class="card"><div class="chart-wrap"><canvas id="cZscore"></canvas></div></div>
+    <div class="card"><div class="chart-wrap"><canvas id="cEr"></canvas></div></div>
+  </div>
+
+  <!-- Survival + Leverage -->
+  <div class="section-title">生存概率 / 自适应杠杆</div>
+  <div class="grid grid-2" style="margin-bottom:14px">
+    <div class="card"><div class="chart-wrap"><canvas id="cSurvive"></canvas></div></div>
+    <div class="card"><div class="chart-wrap"><canvas id="cLev"></canvas></div></div>
+  </div>
+
+  <!-- Key values + risk state -->
+  <div class="grid grid-2" style="margin-bottom:14px">
+    <div class="card" id="kvFactors"></div>
+    <div class="card" id="kvRisk"></div>
+  </div>
+</div>
+
+<script>
+const FACTOR_DATA = __FACTOR_DATA__;
+const H   = FACTOR_DATA.history;
+const CFG = FACTOR_DATA.config;
+const CUR = H.length ? H[H.length - 1] : {};
+
+const labels = H.map(s => s.ts);
+const arr    = key => H.map(s => s[key] ?? null);
+const fmt    = (v, d=2) => v == null ? '--' : Number(v).toFixed(d);
+
+const REGIME_LABEL = {
+  mean_reverting: '均值回归', trend_expansion: '趋势扩张',
+  funding_extreme: 'Funding极端', liquidity_shock: '流动性冲击',
+};
+const REGIME_COLOR = {
+  mean_reverting: '#10b981', trend_expansion: '#fbbf24',
+  funding_extreme: '#a78bfa', liquidity_shock: '#ef4444',
+};
+const rColor = r => REGIME_COLOR[r] || '#64748b';
+const rLabel = r => REGIME_LABEL[r] || r || 'N/A';
+
+Chart.defaults.color       = '#94a3b8';
+Chart.defaults.borderColor = 'rgba(255,255,255,0.06)';
+Chart.defaults.font.family = 'system-ui,sans-serif';
+Chart.defaults.font.size   = 11;
+
+function baseLine(color, label, data, extra = {}) {
+  return { label, data, borderColor: color, backgroundColor: color + '22',
+    borderWidth: 1.6, pointRadius: 0, tension: 0.3, fill: false, spanGaps: true, ...extra };
+}
+function baseOpts(title, yMin, yMax) {
+  return { responsive: true, maintainAspectRatio: false, animation: false,
+    plugins: { legend: { display: true, position: 'top', labels: { boxWidth: 12, padding: 10 } },
+               title: { display: !!title, text: title, color: '#94a3b8', font: { size: 11 } } },
+    scales: { x: { ticks: { maxTicksLimit: 8, maxRotation: 0 }, grid: { color: 'rgba(255,255,255,0.04)' } },
+              y: { min: yMin, max: yMax, ticks: { maxTicksLimit: 6 }, grid: { color: 'rgba(255,255,255,0.04)' } } } };
+}
+function refLine(n, val, color, label, dash = [4,4]) {
+  return { label, data: Array(n).fill(val), borderColor: color, borderWidth: 1,
+    borderDash: dash, pointRadius: 0, spanGaps: true, fill: false };
+}
+
+/* ═══ HEADER ═══ */
+document.getElementById('hPrice').textContent = fmt(CUR.price, 2);
+document.getElementById('hTs').textContent    = CUR.timestamp || '--';
+document.getElementById('subTitle').textContent = `Funding Rate Arbitrage · 最近 ${H.length} 根 bar`;
+
+/* ═══ STATUS CARDS ═══ */
+(function() {
+  const r  = CUR.regime || 'n/a';
+  const rc = rColor(r);
+  const fr = CUR.funding_rate || 0;
+  const fc = fr >= 0 ? '#10b981' : '#ef4444';
+  const ps = CUR.p_survive || 0;
+  const pc = ps >= 0.8 ? '#10b981' : (ps >= 0.5 ? '#fbbf24' : '#ef4444');
+
+  document.getElementById('statusCards').innerHTML = `
+    <div class="card">
+      <div class="card-header">Regime</div>
+      <div class="regime-badge" style="background:${rc}22;color:${rc}">
+        <span style="width:9px;height:9px;border-radius:50%;background:${rc};display:inline-block"></span>${rLabel(r)}
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-header">Funding Rate</div>
+      <div class="mono big-value" style="color:${fc}">${(fr * 100).toFixed(4)}%</div>
+      <div class="sub-text">预测: ${((CUR.funding_pred||0)*100).toFixed(4)}%</div>
+      <div class="sub-text">稳定: ${CUR.funding_stable ? '<span style="color:#10b981">是</span>' : '<span style="color:#ef4444">否</span>'}</div>
+    </div>
+    <div class="card">
+      <div class="card-header">生存概率</div>
+      <div class="mono big-value" style="color:${pc}">${(ps * 100).toFixed(1)}%</div>
+      <div class="sub-text">尾部风险: ${((CUR.p_tail||0)*100).toFixed(2)}%</div>
+    </div>
+    <div class="card">
+      <div class="card-header">自适应杠杆</div>
+      <div class="mono big-value" style="color:#38bdf8">${fmt(CUR.adaptive_lev, 1)}x</div>
+      <div class="sub-text">持仓 ${CUR.hold_bars||0}bar | 冷却 ${CUR.cooldown||0}</div>
+    </div>`;
+})();
+
+/* ═══ CHART 1 — Price + EMA ═══ */
+(function() {
+  new Chart(document.getElementById('cPrice').getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      { ...baseLine('#e2e8f0', '价格', arr('price'), { borderWidth: 1.8 }) },
+      { ...baseLine('#38bdf8', `EMA${CFG.ema_fast_period}`, arr('ema_fast'), { borderDash: [3,3] }) },
+      { ...baseLine('#f472b6', `EMA${CFG.ema_trend_period}`, arr('ema_trend'), { borderDash: [6,3] }) },
+    ] },
+    options: baseOpts('', undefined, undefined),
+  });
+})();
+
+/* ═══ CHART 2 — Funding Rate + Prediction ═══ */
+(function() {
+  const n = labels.length;
+  const frData = arr('funding_rate');
+  const frColors = frData.map(v => v != null && v >= 0 ? '#10b98188' : '#ef444488');
+  new Chart(document.getElementById('cFunding').getContext('2d'), {
+    type: 'bar',
+    data: { labels, datasets: [
+      { label: 'Funding Rate', data: frData, backgroundColor: frColors,
+        borderColor: frColors.map(c => c.replace('88','ff')), borderWidth: 1, order: 1 },
+      { type: 'line', ...baseLine('#fbbf24', '预测', arr('funding_pred')), order: 0, borderWidth: 2 },
+    ] },
+    options: baseOpts('Funding Rate', undefined, undefined),
+  });
+})();
+
+/* ═══ CHART 3 — Funding Percentile ═══ */
+(function() {
+  const n = labels.length;
+  new Chart(document.getElementById('cFundPct').getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      { ...baseLine('#a78bfa', 'Funding Percentile', arr('funding_pct')), fill: true },
+      refLine(n, 0.5, '#64748b', '50%', [3,3]),
+      refLine(n, 0.9, '#ef4444', '90%', [4,4]),
+      refLine(n, 0.1, '#10b981', '10%', [4,4]),
+    ] },
+    options: baseOpts('Funding Percentile', 0, 1),
+  });
+})();
+
+/* ═══ CHART 4 — Funding Volatility ═══ */
+(function() {
+  new Chart(document.getElementById('cFundVol').getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      { ...baseLine('#f472b6', 'Funding Vol', arr('funding_vol')), fill: true },
+    ] },
+    options: baseOpts('Funding Volatility', 0, undefined),
+  });
+})();
+
+/* ═══ CHART 5 — RSI ═══ */
+(function() {
+  const n = labels.length;
+  new Chart(document.getElementById('cRsi').getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      baseLine('#22d3ee', 'RSI', arr('rsi')),
+      refLine(n, 30, '#10b981', '30', [3,3]),
+      refLine(n, 70, '#ef4444', '70', [3,3]),
+    ] },
+    options: baseOpts(`RSI (${CFG.rsi_period})`, 0, 100),
+  });
+})();
+
+/* ═══ CHART 6 — ADX ═══ */
+(function() {
+  const n = labels.length;
+  new Chart(document.getElementById('cAdx').getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      { ...baseLine('#fbbf24', 'ADX', arr('adx')), fill: true },
+      refLine(n, 25, '#94a3b8', '25', [3,3]),
+    ] },
+    options: baseOpts(`ADX (${CFG.adx_period})`, 0, undefined),
+  });
+})();
+
+/* ═══ CHART 7 — Z-Score ═══ */
+(function() {
+  const n = labels.length;
+  new Chart(document.getElementById('cZscore').getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      { ...baseLine('#a78bfa', 'Z-Score', arr('zscore')), fill: true },
+      refLine(n, 0, '#64748b', '0', [2,4]),
+      refLine(n, 2, '#ef4444', '+2', [4,4]),
+      refLine(n, -2, '#10b981', '-2', [4,4]),
+    ] },
+    options: baseOpts(`Z-Score (${CFG.zscore_period})`, undefined, undefined),
+  });
+})();
+
+/* ═══ CHART 8 — ER ═══ */
+(function() {
+  const n = labels.length;
+  new Chart(document.getElementById('cEr').getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      { ...baseLine('#22d3ee', 'ER', arr('er')), fill: true },
+      refLine(n, 0.3, '#fbbf24', '0.3', [3,3]),
+    ] },
+    options: baseOpts(`Efficiency Ratio (${CFG.er_period})`, 0, 1),
+  });
+})();
+
+/* ═══ CHART 9 — Survival ═══ */
+(function() {
+  const n = labels.length;
+  new Chart(document.getElementById('cSurvive').getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      { ...baseLine('#10b981', 'P(Survive)', arr('p_survive')), fill: true, borderWidth: 2 },
+      { ...baseLine('#ef4444', 'P(Tail)', arr('p_tail')), borderDash: [3,3] },
+      refLine(n, 0.8, '#fbbf24', '80%', [4,4]),
+    ] },
+    options: baseOpts('生存概率 / 尾部风险', 0, 1),
+  });
+})();
+
+/* ═══ CHART 10 — Leverage ═══ */
+(function() {
+  new Chart(document.getElementById('cLev').getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      { ...baseLine('#38bdf8', '自适应杠杆', arr('adaptive_lev')), fill: true, borderWidth: 2 },
+    ] },
+    options: baseOpts('自适应杠杆', 0, undefined),
+  });
+})();
+
+/* ═══ KV TABLES ═══ */
+(function() {
+  function kv(label, val, color) {
+    return `<div class="kv-row"><span class="kv-label">${label}</span>
+      <span class="kv-value"${color ? ` style="color:${color};font-weight:600"` : ''}>${val}</span></div>`;
+  }
+  const c = CFG;
+  const fr = CUR.funding_rate || 0;
+  document.getElementById('kvFactors').innerHTML = `
+    <div class="card-header">关键因子数值</div>
+    ${kv('Price', fmt(CUR.price))}
+    ${kv(`EMA Fast (${c.ema_fast_period})`, fmt(CUR.ema_fast))}
+    ${kv(`EMA Trend (${c.ema_trend_period})`, fmt(CUR.ema_trend))}
+    ${kv(`RSI (${c.rsi_period})`, fmt(CUR.rsi))}
+    ${kv(`ADX (${c.adx_period})`, fmt(CUR.adx))}
+    ${kv(`ATR (${c.atr_period})`, fmt(CUR.atr))}
+    ${kv(`Z-Score (${c.zscore_period})`, fmt(CUR.zscore, 3))}
+    ${kv(`ER (${c.er_period})`, fmt(CUR.er, 3))}
+    ${kv('Price Accel', fmt(CUR.price_accel, 4))}
+  `;
+  document.getElementById('kvRisk').innerHTML = `
+    <div class="card-header">Funding / 风控状态</div>
+    ${kv('Regime', rLabel(CUR.regime), rColor(CUR.regime))}
+    ${kv('Funding Rate', (fr * 100).toFixed(4) + '%', fr >= 0 ? '#10b981' : '#ef4444')}
+    ${kv('Funding Pred', ((CUR.funding_pred||0)*100).toFixed(4) + '%')}
+    ${kv('Funding Stable', CUR.funding_stable ? '是' : '否', CUR.funding_stable ? '#10b981' : '#ef4444')}
+    ${kv('Funding Pct', fmt(CUR.funding_pct, 3))}
+    ${kv('P(Survive)', ((CUR.p_survive||0)*100).toFixed(1) + '%', (CUR.p_survive||0)>=0.8?'#10b981':'#ef4444')}
+    ${kv('P(Tail)', ((CUR.p_tail||0)*100).toFixed(2) + '%')}
+    ${kv('Adaptive Lev', fmt(CUR.adaptive_lev, 1) + 'x', '#38bdf8')}
+    ${kv('持仓 Bars', String(CUR.hold_bars||0))}
+    ${kv('冷却剩余', String(CUR.cooldown||0), (CUR.cooldown||0)>0?'#fbbf24':'#64748b')}
+  `;
+})();
+</script>
+</body>
+</html>

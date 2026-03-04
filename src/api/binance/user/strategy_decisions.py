@@ -16,9 +16,7 @@ class StrategyDecisionsDatabase(Database):
         "leverage", "quantity", "notional", "take_profit", "stop_loss",
         "score", "hold_bars", "cooldown", "consecutive_losses",
         "status", "note", "reasoning",
-        # JSON string of per-bar factor snapshot (for backtest analysis)
         "factors_json",
-        # factor_analysis_html 已迁移到 latest_state 表（UPSERT），不再写入此处
         "agent_active_strategy", "agent_reasoning",
         "agent_hold_bars_remaining", "agent_period_pnl_pct",
         "agent_period_trades", "agent_pending_switch",
@@ -49,7 +47,6 @@ class StrategyDecisionsDatabase(Database):
                 note                  TEXT    DEFAULT '',
                 reasoning             TEXT    DEFAULT '',
                 factors_json          TEXT    DEFAULT '',
-                factor_analysis_html  TEXT    DEFAULT '',
                 agent_active_strategy TEXT    DEFAULT '',
                 agent_reasoning       TEXT    DEFAULT '',
                 agent_hold_bars_remaining INTEGER DEFAULT 0,
@@ -64,8 +61,6 @@ class StrategyDecisionsDatabase(Database):
             existing = {row[1] for row in cur.fetchall()}  # row[1] = name
             if "factors_json" not in existing:
                 conn.execute("ALTER TABLE strategy_decisions ADD COLUMN factors_json TEXT DEFAULT ''")
-            if "factor_analysis_html" not in existing:
-                conn.execute("ALTER TABLE strategy_decisions ADD COLUMN factor_analysis_html TEXT DEFAULT ''")
         except Exception:
             # Best-effort: schema migration should not break runtime.
             pass
