@@ -62,6 +62,11 @@ tailwind.config = {
   .export-dropdown-item { display: flex; align-items: center; gap: 8px; padding: 8px 14px; font-size: 0.78rem; color: #e2e8f0; cursor: pointer; transition: background 0.15s; }
   .export-dropdown-item:hover { background: rgba(34,211,238,0.08); }
   .export-dropdown-item svg { flex-shrink: 0; }
+  /* Page nav */
+  .page-nav { display: flex; gap: 4px; padding: 8px 0; }
+  .page-nav-btn { padding: 8px 20px; border-radius: 8px; font-size: 0.82rem; font-weight: 600; cursor: pointer; border: 1px solid transparent; transition: all 0.2s; color: #94a3b8; background: transparent; }
+  .page-nav-btn.active { background: rgba(34,211,238,0.1); color: #22d3ee; border-color: rgba(34,211,238,0.25); }
+  .page-nav-btn:not(.active):hover { background: rgba(255,255,255,0.04); color: #e2e8f0; }
   /* Print styles */
   @media print {
     body { background: #fff !important; color: #1a1a1a !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
@@ -146,7 +151,22 @@ tailwind.config = {
   </div>
 </header>
 
-<!-- Main -->
+<!-- Page Navigation -->
+<nav class="glass border-b border-white/5">
+  <div class="max-w-[1800px] mx-auto px-6 page-nav">
+    <button class="page-nav-btn active" id="navTrading" onclick="switchPage('trading')">
+      <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" class="inline -mt-0.5 mr-1"><path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/></svg>
+      Trading Dashboard
+    </button>
+    <button class="page-nav-btn" id="navFactors" onclick="switchPage('factors')">
+      <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" class="inline -mt-0.5 mr-1"><path d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"/></svg>
+      Factor Analysis
+    </button>
+  </div>
+</nav>
+
+<!-- Page: Trading Dashboard -->
+<div id="tradingPage">
 <main class="max-w-[1800px] mx-auto px-6 py-5 space-y-5">
 
   <!-- Row 1: Stats Cards -->
@@ -367,6 +387,12 @@ tailwind.config = {
     <span>Auto-refresh: <span id="refreshInterval" class="mono text-slate-400">5s</span></span>
   </div>
 </footer>
+</div><!-- /tradingPage -->
+
+<!-- Page: Factor Analysis -->
+<div id="factorPage" style="display:none;">
+  <iframe id="factorContent" style="width:100%; height:calc(100vh - 110px); border:none; background:#0f1419;" src="about:blank"></iframe>
+</div>
 
 <script>
 // Config (placeholders replaced server-side by live_dashboard.py)
@@ -374,7 +400,9 @@ const API_BASE = "__API_BASE__";
 // SESSION_ID: 服务器注入优先（live_dashboard.py 在返回 HTML 前直接替换占位符）；
 // 若占位符未被替换（直接访问 /dashboard 不带 session_id param），则从 URL param 兜底。
 const _injectedSessionId = "__SESSION_ID__";
-const SESSION_ID = (_injectedSessionId && _injectedSessionId !== "__SESSION_ID__")
+// 注意: 比较字符串故意拆分, 防止服务端 replace("__SESSION_ID__", ...) 同时替换此处
+const _placeholder = "__SESSION" + "_ID__";
+const SESSION_ID = (_injectedSessionId && _injectedSessionId !== _placeholder)
   ? _injectedSessionId
   : (new URLSearchParams(window.location.search).get('session_id') || "");
 const SESSION_HEADERS = SESSION_ID ? { "X-Session-Id": SESSION_ID } : {};
@@ -392,6 +420,43 @@ let priceTradesChart = null;
 let priceTradesSeries = null;
 let tradeMarkersData = [];
 let sessionPaused = false;
+let currentPage = 'trading';
+
+// ── Page Navigation ──────────────────────────────────
+function switchPage(page) {
+  currentPage = page;
+  const tradingPage = document.getElementById('tradingPage');
+  const factorPage = document.getElementById('factorPage');
+  const navTrading = document.getElementById('navTrading');
+  const navFactors = document.getElementById('navFactors');
+
+  if (page === 'factors') {
+    tradingPage.style.display = 'none';
+    factorPage.style.display = 'block';
+    navTrading.classList.remove('active');
+    navFactors.classList.add('active');
+  } else {
+    tradingPage.style.display = '';
+    factorPage.style.display = 'none';
+    navTrading.classList.add('active');
+    navFactors.classList.remove('active');
+  }
+}
+
+function renderFactorAnalysis(html) {
+  const iframe = document.getElementById('factorContent');
+  if (!html) {
+    iframe.srcdoc = `<!DOCTYPE html><html><head><meta charset="UTF-8"><style>
+      body{margin:0;background:#0f1419;display:flex;align-items:center;justify-content:center;
+      height:100vh;font-family:Inter,sans-serif;color:#64748b;}
+    </style></head><body><div style="text-align:center;">
+      <div style="font-size:1.2rem;margin-bottom:8px;">暂无因子数据</div>
+      <div style="font-size:0.8rem;">等待策略首次决策后自动显示...</div>
+    </div></body></html>`;
+    return;
+  }
+  iframe.srcdoc = html;
+}
 
 // ── Session Control ──────────────────────────────────
 async function stopSession() {
@@ -1177,6 +1242,7 @@ async function refreshAll() {
       renderDecisions(perfRes.decisions || []);
       renderCollector(perfRes.collector || {});
       renderPerformanceCharts(perfRes, ohlcvData);
+      renderFactorAnalysis(perfRes.factor_analysis_html || "");
     }
     setStatusOk();
   } catch(e) {

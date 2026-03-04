@@ -31,6 +31,7 @@ from src.api.binance.user.trade_log import TradeLogDatabase
 from src.api.binance.user.positions import PositionsDatabase
 from src.api.binance.user.strategy_decisions import StrategyDecisionsDatabase
 from src.api.binance.user.executed_trades import ExecutedTradesDatabase
+from src.api.binance.user.latest_state import LatestStateDatabase
 
 try:
     import websocket as _ws_module
@@ -80,9 +81,10 @@ class UserDatabaseManager:
         self.positions = PositionsDatabase(self._connect)
         self.decisions = StrategyDecisionsDatabase(self._connect)
         self.trades = ExecutedTradesDatabase(self._connect)
+        self.state = LatestStateDatabase(self._connect)
         self.databases: List[Database] = [
             self.equity, self.trade_logs, self.positions,
-            self.decisions, self.trades,
+            self.decisions, self.trades, self.state,
         ]
         self._ws_tables: List[Database] = [
             self.equity, self.positions, self.trades,
@@ -490,6 +492,18 @@ class UserDatabaseManager:
     def query_decisions(self, **kw) -> List[dict]:
         return self.decisions.query(**kw)
 
+    def upsert_factor_html(self, html: str, symbol: str = "") -> None:
+        """写入最新因子分析 HTML（回测/实时统一入口）。
+
+        使用 latest_state 表 UPSERT，始终只保留 1 条记录，
+        无论回测处理多少 bar，存储量恒为 1 × ~16KB。
+        """
+        self.state.set_factor_html(html, symbol=symbol)
+
+    def get_latest_factor_html(self, symbol: Optional[str] = None) -> str:
+        """读取最新因子分析 HTML，用于 dashboard 展示。"""
+        return self.state.get_factor_html(symbol=symbol or "")
+
     def cleanup_old_decisions(self, keep_count: int = 5000):
         self.decisions.cleanup(keep_count=keep_count)
 
@@ -539,13 +553,19 @@ class UserDatabaseManager:
                 if alt_cutoff:
                     signals_cutoff = alt_cutoff
 
-            merged_signals = self._query_signals_for_dashboard(
-                conn, signals_cutoff, sym_clause, sym_params
-            )
+            try:
+                merged_signals = self._query_signals_for_dashboard(
+                    conn, signals_cutoff, sym_clause, sym_params
+                )
+            except Exception:
+                merged_signals = []
 
-            latest_positions = self._query_latest_positions(
-                conn, sym_clause, sym_params
-            )
+            try:
+                latest_positions = self._query_latest_positions(
+                    conn, sym_clause, sym_params
+                )
+            except Exception:
+                latest_positions = []
 
         return {
             "equity_curve": equity_curve,

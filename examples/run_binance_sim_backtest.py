@@ -229,13 +229,13 @@ def parse_args():
     parser.add_argument(
         "--start",
         type=str,
-        default="2026-02-16T00:00:00",
+        default="2026-03-01T00:00:00",
         help="回测开始时间 (UTC), e.g. 2026-02-10T00:00",
     )
     parser.add_argument(
         "--end",
         type=str,
-        default="2026-02-24T02:00:00",
+        default="2026-03-04T00:00:00",
         help="回测结束时间 (UTC), e.g. 2026-02-17T00:00",
     )
     parser.add_argument(
@@ -308,13 +308,13 @@ def parse_args():
     parser.add_argument(
         "--dashboard",
         action="store_true",
-        default=False,
+        default=True,
         help="启动 Dashboard Web 服务",
     )
     parser.add_argument(
         "--browser",
         action="store_true",
-        default=False,
+        default=True,
         help="自动打开浏览器",
     )
     parser.add_argument(
@@ -585,6 +585,15 @@ class BacktestEngine:
             factors_json: str = result.get("factors_json") or ""
             if factors_json:
                 decision_record["factors_json"] = factors_json
+
+            # factor_analysis_html: 写入 latest_state（UPSERT，始终只保留 1 条）。
+            # 回测/实时统一路径，无论处理多少 bar 存储量恒为 ~16KB。
+            factor_html: str = result.get("factor_analysis_html") or ""
+            if factor_html:
+                try:
+                    user_db.upsert_factor_html(factor_html, symbol=self.symbol)
+                except Exception:
+                    pass
 
             # Backfill factors_json to any executions at this bar (e.g., TP/SL fills in process_bar)
             if factors_json:

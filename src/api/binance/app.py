@@ -897,6 +897,17 @@ def create_app(
         if "timestamp" not in record:
             record["timestamp"] = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         try:
+            # 将 factor_analysis_html 同步写入 latest_state（UPSERT，始终只有 1 条）
+            factor_html = record.get("factor_analysis_html") or ""
+            if factor_html:
+                symbol_key = str(record.get("symbol") or "")
+                try:
+                    session.user_db.upsert_factor_html(factor_html, symbol=symbol_key)
+                except Exception:
+                    pass
+                # 不将 HTML 存入 strategy_decisions，保持该表轻量
+                record = {k: v for k, v in record.items() if k != "factor_analysis_html"}
+
             row_id = session.user_db.insert_decision(record)
             if row_id and row_id % 500 == 0:
                 session.user_db.cleanup_old_decisions(keep_count=5000)
@@ -947,10 +958,14 @@ def create_app(
         sym = symbol.upper() if symbol else None
 
         # ── 1. Session DB 数据 (equity_curve, signals, positions, decisions) ──
-        db_data = session.user_db.get_dashboard_performance(
-            symbol=sym,
-            window_minutes=window,
-        )
+        try:
+            db_data = session.user_db.get_dashboard_performance(
+                symbol=sym,
+                window_minutes=window,
+            )
+        except Exception as _e:
+            logger.warning("[Dashboard] get_dashboard_performance failed: %s", _e)
+            db_data = {"equity_curve": [], "signals": [], "positions": []}
 
         # ── 2. Trade stats (from session DB) ──
         try:
@@ -1005,6 +1020,18 @@ def create_app(
         except Exception:
             collector_data = {}
 
+        # ── 8. Factor analysis HTML (from latest_state table, UPSERT) ──
+        # 始终只有 1 条记录，回测/实时统一走此路径
+        factor_html = ""
+        try:
+            factor_html = session.user_db.get_latest_factor_html(symbol=sym) or ""
+        except Exception:
+            factor_html = ""
+        # 剥离 factors_json 大字段（前端 renderDecisions 不使用）
+        for _r in decisions:
+            _r.pop("factor_analysis_html", None)
+            _r.pop("factors_json", None)
+
         return {
             **db_data,
             "trade_stats": trade_stats,
@@ -1015,6 +1042,7 @@ def create_app(
             "orders": orders,
             "algo_orders": algo_orders,
             "collector": collector_data,
+            "factor_analysis_html": factor_html,
         }
 
     # =======================================================================

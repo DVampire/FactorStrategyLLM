@@ -466,6 +466,7 @@ class EnterController:
         info["signal_direction"] = 0
         info["entry_score"]      = None
         info["alpha_type"]       = "none"
+        info["factor_scores"]    = {}
 
         # ══════════════════════════════════════════════════════════════════
         # § 1  守卫检查
@@ -583,12 +584,19 @@ class EnterController:
             rsi_ok_short = rsi >= float(getattr(c, "chase_rsi_short_min", 25.0))
             thr_chase    = float(getattr(c, "chase_score_threshold", 0.60))
 
+            chase_components = {
+                "s_1m": s_c_1m, "s_mom": s_c_mom, "s_dist": s_c_dst,
+                "s_adx": 0.0, "s_atr": 0.0, "s_chop": 0.0,
+                "s_mtf": 0.0, "s_ema_pos": 0.0, "s_rsi": 0.0,
+                "score_total": float(chase_score),
+            }
             if (chase_down_ok or (not np.isnan(mom) and mom < 0.0 and chase_mom_ok)):
                 if (not bool(c.long_only)) and st_dir == -1.0 and _mtf_relaxed_ok(-1) and rsi_ok_short:
                     if chase_score >= thr_chase:
                         info["signal_direction"] = -1
                         info["entry_score"]      = float(chase_score)
                         info["alpha_type"]       = "chase"
+                        info["factor_scores"]    = chase_components
                         return df, info
             if (chase_up_ok or (not np.isnan(mom) and mom > 0.0 and chase_mom_ok)):
                 if st_dir == 1.0 and _mtf_relaxed_ok(1) and rsi_ok_long:
@@ -596,14 +604,8 @@ class EnterController:
                         info["signal_direction"] = 1
                         info["entry_score"]      = float(chase_score)
                         info["alpha_type"]       = "chase"
+                        info["factor_scores"]    = chase_components
                         return df, info
-
-        # ══════════════════════════════════════════════════════════════════
-        # § 4  Regime 过滤
-        #      transition 区间：CHOP 介于趋势/震荡之间，指标互相矛盾，放弃
-        # ══════════════════════════════════════════════════════════════════
-        if regime == "transition":
-            return df, info
 
         # ══════════════════════════════════════════════════════════════════
         # § 5  多因子连续评分（0 ~ 1，无硬 gate）
@@ -720,6 +722,30 @@ class EnterController:
         w_rsi     = float(c.score_w_rsi)
         w_total   = max(1e-9, w_adx + w_atr + w_chop + w_mtf + w_ema_pos + w_dist + w_rsi)
 
+        # §6b  基线快照：用 Supertrend 方向计算方向相关因子，
+        #      确保所有 return 路径（含 HOLD/transition）都有 factor_scores
+        _snap_dir = int(st_dir) if float(st_dir) in (1.0, -1.0) else 1
+        _snap_mtf = _s_mtf(_snap_dir)
+        _snap_ema = _s_ema_pos(_snap_dir)
+        _snap_rsi_c = (float(c.rsi_score_center_long) if _snap_dir == 1
+                       else float(c.rsi_score_center_short))
+        _snap_rsi = _s_rsi(_snap_rsi_c)
+        _snap_total = (
+            w_adx * s_adx + w_atr * s_atr + w_chop * s_chop +
+            w_mtf * _snap_mtf + w_ema_pos * _snap_ema +
+            w_dist * s_dist + w_rsi * _snap_rsi
+        ) / w_total
+        info["factor_scores"] = {
+            "s_adx": s_adx, "s_atr": s_atr, "s_chop": s_chop,
+            "s_mtf": _snap_mtf, "s_ema_pos": _snap_ema,
+            "s_dist": s_dist, "s_rsi": _snap_rsi,
+            "score_total": _snap_total,
+        }
+
+        # § 4b  Regime transition — 有基线评分后再退出
+        if regime == "transition":
+            return df, info
+
         # ══════════════════════════════════════════════════════════════════
         # § 7  方向确认 & 阈值准入（按 Regime 分流）
         #
@@ -787,10 +813,22 @@ class EnterController:
                 info["signal_direction"] = 1
                 info["entry_score"]      = float(mr_score_long)
                 info["alpha_type"]       = "range"
+                info["factor_scores"]    = {
+                    "s_adx": s_mr_adx, "s_atr": s_mr_atr, "s_dist": s_mr_dist,
+                    "s_rsi": s_mr_rsi_long, "s_ema_pos": s_mr_pos_long,
+                    "s_mtf": 0.0, "s_chop": 0.0,
+                    "score_total": float(mr_score_long),
+                }
             elif (not bool(c.long_only)) and mr_score_short >= thr_mr:
                 info["signal_direction"] = -1
                 info["entry_score"]      = float(mr_score_short)
                 info["alpha_type"]       = "range"
+                info["factor_scores"]    = {
+                    "s_adx": s_mr_adx, "s_atr": s_mr_atr, "s_dist": s_mr_dist,
+                    "s_rsi": s_mr_rsi_short, "s_ema_pos": s_mr_pos_short,
+                    "s_mtf": 0.0, "s_chop": 0.0,
+                    "score_total": float(mr_score_short),
+                }
 
         else:
             # ── Trend-Follow 多因子评分 ───────────────────────────────
@@ -849,6 +887,7 @@ class EnterController:
 
             best_dir   = 0
             best_score = float(c.entry_score_threshold) - 1e-9
+            best_components: Dict[str, float] = {}
 
             for direction in (1, -1):
                 if direction == -1 and bool(c.long_only):
@@ -875,11 +914,18 @@ class EnterController:
                 if total_score > best_score:
                     best_dir   = direction
                     best_score = total_score
+                    best_components = {
+                        "s_adx": s_adx, "s_atr": s_atr, "s_chop": s_chop,
+                        "s_mtf": s_mtf_val, "s_ema_pos": s_ema_pos_val,
+                        "s_dist": s_dist, "s_rsi": s_rsi_val,
+                        "score_total": total_score,
+                    }
 
             if best_dir != 0:
                 info["signal_direction"] = best_dir
                 info["entry_score"]      = float(best_score)
                 info["alpha_type"]       = "trend"
+                info["factor_scores"]    = best_components
 
         return df, info
 
@@ -1000,6 +1046,300 @@ class PositionSizer:
             "margin_usdt": float(notional / lev if lev > 0 else 0.0),
         }
         return df, info
+
+
+# ===========================================================================
+# FactorAnalysisRenderer — 实时因子分析可视化
+# ===========================================================================
+
+class FactorAnalysisRenderer:
+    """实时因子分析 HTML 渲染器。
+
+    直接从 factors_json 快照中读取 EnterController 已计算好的分项得分
+    (s_adx, s_atr, s_chop, s_mtf, s_ema_pos, s_dist, s_rsi, score_total)，
+    生成一个自包含的 HTML 页面用于 dashboard 展示。
+    """
+
+    def __init__(self, cfg: Any = None) -> None:
+        self._cfg = cfg
+
+    def _p(self, key: str, default: Any = None) -> Any:
+        """Read a parameter from cfg (supports both object attribute and dict)."""
+        cfg = self._cfg
+        if cfg is None:
+            return default
+        if isinstance(cfg, dict):
+            return cfg.get(key, default)
+        v = getattr(cfg, key, None)
+        return v if v is not None else default
+
+    @staticmethod
+    def _fv(fd: Dict, name: str, *alt_keys: str) -> float:
+        """Extract a float value from factors dict, trying multiple keys."""
+        for k in (name, *alt_keys):
+            v = fd.get(k)
+            if v is not None:
+                try:
+                    return float(v)
+                except (TypeError, ValueError):
+                    pass
+        return float("nan")
+
+    def render(self, factors_data: Dict[str, Any]) -> str:
+        """生成自包含的因子分析 HTML 页面。"""
+        fd = factors_data or {}
+
+        adx_p  = int(self._p("adx_period", 14))
+        rsi_p  = int(self._p("rsi_period", 14))
+        atr_p  = int(self._p("atr_period", 14))
+        chop_p = int(self._p("chop_period", 14))
+        ema_e_p = int(self._p("ema_entry_period", 100))
+        ema_s_p = int(self._p("ema_slow_period", 200))
+
+        price     = self._fv(fd, "price")
+        adx       = self._fv(fd, "adx", f"adx_{adx_p}")
+        rsi       = self._fv(fd, "rsi", f"rsi_{rsi_p}")
+        atr       = self._fv(fd, "atr", f"atr_{atr_p}")
+        chop      = self._fv(fd, "chop", f"chop_{chop_p}")
+        ema_entry = self._fv(fd, "ema_entry", f"ema_{ema_e_p}")
+        ema_slow  = self._fv(fd, "ema_slow", f"ema_{ema_s_p}")
+        dist_atr  = self._fv(fd, "dist_atr")
+        momentum  = self._fv(fd, "momentum")
+        ret_1m    = self._fv(fd, "ret_1m")
+
+        st_tag = f"{self._p('supertrend_period', 10)}_{int(float(self._p('supertrend_mult', 3.0)) * 10)}"
+        st_dir_raw = self._fv(fd, "supertrend_dir", f"supertrend_dir_{st_tag}")
+        st_dir = int(st_dir_raw) if not np.isnan(st_dir_raw) and st_dir_raw in (1.0, -1.0) else 0
+        regime         = str(fd.get("regime", "n/a"))
+        alpha_type     = str(fd.get("alpha_type", "none"))
+        hold_bars      = int(fd.get("hold_bars", 0))
+        cooldown       = int(fd.get("cooldown_remaining", 0))
+        signal_dir     = int(fd.get("signal_dir", 0))
+        mtf_5m         = int(fd.get("mtf_5m_dir", 0))
+        mtf_15m        = int(fd.get("mtf_15m_dir", 0))
+
+        scores = {
+            "s_adx":      float(fd.get("s_adx", 0)),
+            "s_atr":      float(fd.get("s_atr", 0)),
+            "s_chop":     float(fd.get("s_chop", 0)),
+            "s_mtf":      float(fd.get("s_mtf", 0)),
+            "s_ema_pos":  float(fd.get("s_ema_pos", 0)),
+            "s_dist":     float(fd.get("s_dist", 0)),
+            "s_rsi":      float(fd.get("s_rsi", 0)),
+            "score_total": float(fd.get("score_total", 0)),
+        }
+        entry_thr = float(self._p("entry_score_threshold", 0.65))
+        total_score = scores["score_total"]
+
+        # ── small formatting helpers ──
+
+        def _fmt(v: float, decimals: int = 2) -> str:
+            return "--" if np.isnan(v) else f"{v:.{decimals}f}"
+
+        def _pct_bar(value: float, label: str, sub_label: str = "") -> str:
+            pct = max(0.0, min(1.0, value)) * 100
+            bar_color = "#10b981" if pct >= 70 else ("#fbbf24" if pct >= 40 else "#ef4444")
+            return (
+                f'<div style="margin-bottom:10px;">'
+                f'<div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:3px;">'
+                f'<span style="font-size:0.78rem;color:#94a3b8;font-weight:500;">{label}</span>'
+                f'<span style="font-family:\'JetBrains Mono\',monospace;font-size:0.78rem;color:#e2e8f0;font-weight:600;">{value:.3f}</span>'
+                f'</div>'
+                f'<div style="width:100%;height:8px;background:#1c2432;border-radius:4px;overflow:hidden;">'
+                f'<div style="width:{pct:.1f}%;height:100%;background:{bar_color};border-radius:4px;transition:width 0.3s;"></div>'
+                f'</div>'
+                + (f'<div style="font-size:0.65rem;color:#64748b;margin-top:2px;">{sub_label}</div>' if sub_label else "")
+                + '</div>'
+            )
+
+        def _mtf_display(val: int) -> str:
+            if val == 1:
+                return '<span style="color:#10b981;font-weight:700;">&#9650; 多</span>'
+            if val == -1:
+                return '<span style="color:#ef4444;font-weight:700;">&#9660; 空</span>'
+            return '<span style="color:#64748b;">&#9679; --</span>'
+
+        # ── styling variables ──
+
+        regime_map = {
+            "trend": ("#10b981", "趋势"), "range": ("#a78bfa", "震荡"),
+            "transition": ("#fbbf24", "过渡"), "n/a": ("#64748b", "N/A"),
+        }
+        r_color, r_label = regime_map.get(regime, ("#64748b", regime))
+
+        if st_dir == 1:
+            st_color, st_label, st_arrow = "#10b981", "多头 (Bullish)", "&#9650;"
+        elif st_dir == -1:
+            st_color, st_label, st_arrow = "#ef4444", "空头 (Bearish)", "&#9660;"
+        else:
+            st_color, st_label, st_arrow = "#64748b", "未知", "&#9679;"
+
+        if signal_dir == 1:
+            sig_display = '<span style="color:#10b981;font-weight:700;">LONG &#9650;</span>'
+        elif signal_dir == -1:
+            sig_display = '<span style="color:#ef4444;font-weight:700;">SHORT &#9660;</span>'
+        else:
+            sig_display = '<span style="color:#64748b;">HOLD</span>'
+
+        score_pct   = max(0.0, min(1.0, total_score)) * 100
+        thr_pct     = max(0.0, min(1.0, entry_thr)) * 100
+        score_color = "#10b981" if total_score >= entry_thr else "#ef4444"
+        timestamp = fd.get("timestamp", "")
+
+        # ── build HTML ──
+
+        html = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Factor Analysis — Adaptive Trend Fusion</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+  *{{margin:0;padding:0;box-sizing:border-box;}}
+  body{{font-family:'Inter',sans-serif;background:#0f1419;color:#e2e8f0;padding:20px;min-height:100vh;}}
+  .mono{{font-family:'JetBrains Mono',monospace;}}
+  .container{{max-width:1400px;margin:0 auto;}}
+  .header{{display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;padding-bottom:16px;border-bottom:1px solid rgba(255,255,255,0.06);}}
+  .grid{{display:grid;gap:16px;}}
+  .grid-2{{grid-template-columns:repeat(2,1fr);}}
+  .grid-4{{grid-template-columns:repeat(4,1fr);}}
+  .grid-7{{grid-template-columns:repeat(7,1fr);}}
+  .card{{background:#151b23;border:1px solid rgba(255,255,255,0.06);border-radius:12px;padding:16px;}}
+  .card-header{{font-size:0.8rem;font-weight:600;color:#94a3b8;margin-bottom:12px;display:flex;align-items:center;gap:8px;}}
+  .big-value{{font-size:1.8rem;font-weight:700;line-height:1.2;}}
+  .sub-text{{font-size:0.7rem;color:#64748b;margin-top:4px;}}
+  .regime-badge{{display:inline-flex;align-items:center;gap:6px;padding:6px 14px;border-radius:8px;font-size:0.85rem;font-weight:600;}}
+  .kv-row{{display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid rgba(255,255,255,0.03);}}
+  .kv-row:last-child{{border-bottom:none;}}
+  .kv-label{{font-size:0.75rem;color:#64748b;}}
+  .kv-value{{font-family:'JetBrains Mono',monospace;font-size:0.8rem;color:#e2e8f0;font-weight:500;}}
+  .score-track{{position:relative;width:100%;height:12px;background:#1c2432;border-radius:6px;overflow:visible;margin:8px 0;}}
+  .score-fill{{height:100%;border-radius:6px;transition:width 0.3s;}}
+  .score-marker{{position:absolute;top:-4px;width:2px;height:20px;background:#fbbf24;border-radius:1px;}}
+  @media(max-width:900px){{.grid-4{{grid-template-columns:1fr 1fr;}}.grid-7{{grid-template-columns:repeat(4,1fr);}}}}
+  @media(max-width:600px){{.grid-2{{grid-template-columns:1fr;}}.grid-7{{grid-template-columns:repeat(2,1fr);}}}}
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <div>
+      <div style="font-size:1.1rem;font-weight:700;color:#e2e8f0;">实时因子分析</div>
+      <div style="font-size:0.75rem;color:#64748b;margin-top:2px;">Adaptive Trend Fusion — 每分钟自动刷新</div>
+    </div>
+    <div style="display:flex;align-items:center;gap:16px;">
+      <div style="text-align:right;">
+        <div class="mono" style="font-size:1.3rem;font-weight:700;color:#fff;">{_fmt(price)}</div>
+        <div style="font-size:0.7rem;color:#64748b;">当前价格</div>
+      </div>
+      <div style="text-align:right;"><div class="mono" style="font-size:0.75rem;color:#64748b;">{timestamp}</div></div>
+    </div>
+  </div>
+
+  <!-- Row 1: Regime + Supertrend + Signal + Entry Score -->
+  <div class="grid grid-4" style="margin-bottom:16px;">
+    <div class="card">
+      <div class="card-header"><svg width="14" height="14" fill="none" stroke="{r_color}" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>市场状态</div>
+      <div class="regime-badge" style="background:{r_color}20;color:{r_color};"><span style="width:10px;height:10px;border-radius:50%;background:{r_color};display:inline-block;"></span>{r_label}</div>
+      <div class="sub-text" style="margin-top:8px;">CHOP = <span class="mono">{_fmt(chop)}</span></div>
+      <div class="sub-text">趋势 &le; {self._p("chop_trend_max", 46)} &nbsp;|&nbsp; 震荡 &ge; {self._p("chop_range_min", 60)}</div>
+    </div>
+    <div class="card">
+      <div class="card-header"><svg width="14" height="14" fill="none" stroke="{st_color}" stroke-width="2" viewBox="0 0 24 24"><path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/></svg>Supertrend 方向</div>
+      <div style="font-size:2rem;font-weight:700;color:{st_color};line-height:1;">{st_arrow}</div>
+      <div style="font-size:0.85rem;font-weight:600;color:{st_color};margin-top:4px;">{st_label}</div>
+      <div class="sub-text" style="margin-top:4px;">MTF 5m: {_mtf_display(mtf_5m)} &nbsp;&nbsp; 15m: {_mtf_display(mtf_15m)}</div>
+    </div>
+    <div class="card">
+      <div class="card-header"><svg width="14" height="14" fill="none" stroke="#22d3ee" stroke-width="2" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>当前信号</div>
+      <div style="font-size:1.4rem;margin-top:4px;">{sig_display}</div>
+      <div class="sub-text" style="margin-top:8px;">Alpha: <span class="mono" style="color:#a78bfa;">{alpha_type}</span></div>
+      <div class="sub-text">Score: <span class="mono" style="color:{'#10b981' if total_score >= entry_thr else '#ef4444'};">{_fmt(total_score, 3)}</span> / {_fmt(entry_thr, 2)}</div>
+    </div>
+    <div class="card">
+      <div class="card-header"><svg width="14" height="14" fill="none" stroke="#fbbf24" stroke-width="2" viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/></svg>入场总评分</div>
+      <div class="mono big-value" style="color:{score_color};">{total_score:.3f}</div>
+      <div class="score-track"><div class="score-fill" style="width:{score_pct:.1f}%;background:{score_color};"></div><div class="score-marker" style="left:{thr_pct:.1f}%;"></div></div>
+      <div class="sub-text">阈值线: <span class="mono" style="color:#fbbf24;">{_fmt(entry_thr, 2)}</span></div>
+    </div>
+  </div>
+
+  <!-- Row 2: Factor Score Gauges -->
+  <div class="card" style="margin-bottom:16px;">
+    <div class="card-header"><svg width="14" height="14" fill="none" stroke="#22d3ee" stroke-width="2" viewBox="0 0 24 24"><path d="M16 3h5v5"/><path d="M8 3H3v5"/><path d="M12 22V8"/><path d="M21 3l-9 9"/><path d="M3 3l9 9"/></svg>因子评分分解 (0 ~ 1)</div>
+    <div class="grid grid-2">
+      <div>
+        {_pct_bar(scores.get("s_adx", 0), "ADX 趋势强度", f"ADX = {_fmt(adx)} | gate = {self._p('adx_gate_min', 25)} | thr = {self._p('adx_threshold', 30)}")}
+        {_pct_bar(scores.get("s_atr", 0), "ATR 波动充裕", f"ATR = {_fmt(atr)} | min = {self._p('atr_min_usdt', 45)}")}
+        {_pct_bar(scores.get("s_chop", 0), "CHOP 趋势纯净", f"CHOP = {_fmt(chop)} | trend &le; {self._p('chop_trend_max', 46)} | range &ge; {self._p('chop_range_min', 60)}")}
+        {_pct_bar(scores.get("s_rsi", 0), "RSI 动能健康", f"RSI = {_fmt(rsi)} | center = {self._p('rsi_score_center_long', 52)}")}
+      </div>
+      <div>
+        {_pct_bar(scores.get("s_mtf", 0), "MTF 方向一致", f"5m = {'+1' if mtf_5m == 1 else ('-1' if mtf_5m == -1 else '0')} | 15m = {'+1' if mtf_15m == 1 else ('-1' if mtf_15m == -1 else '0')}")}
+        {_pct_bar(scores.get("s_ema_pos", 0), "EMA 方向位置", f"EMA entry = {_fmt(ema_entry)} | slow = {_fmt(ema_slow)}")}
+        {_pct_bar(scores.get("s_dist", 0), "EMA 距离甜点", f"dist_atr = {_fmt(dist_atr, 3)} | max = {self._p('max_ema_dist_atr', 3.0)}")}
+      </div>
+    </div>
+  </div>
+
+  <!-- Row 3: Key Values + Risk State -->
+  <div class="grid grid-2" style="margin-bottom:16px;">
+    <div class="card">
+      <div class="card-header"><svg width="14" height="14" fill="none" stroke="#22d3ee" stroke-width="2" viewBox="0 0 24 24"><path d="M21 12V7H5a2 2 0 010-4h14v4"/></svg>关键因子数值</div>
+      <div class="kv-row"><span class="kv-label">Price</span><span class="kv-value">{_fmt(price)}</span></div>
+      <div class="kv-row"><span class="kv-label">EMA Entry ({ema_e_p})</span><span class="kv-value">{_fmt(ema_entry)}</span></div>
+      <div class="kv-row"><span class="kv-label">EMA Slow ({ema_s_p})</span><span class="kv-value">{_fmt(ema_slow)}</span></div>
+      <div class="kv-row"><span class="kv-label">ADX ({adx_p})</span><span class="kv-value">{_fmt(adx)}</span></div>
+      <div class="kv-row"><span class="kv-label">RSI ({rsi_p})</span><span class="kv-value">{_fmt(rsi)}</span></div>
+      <div class="kv-row"><span class="kv-label">ATR ({atr_p})</span><span class="kv-value">{_fmt(atr)}</span></div>
+      <div class="kv-row"><span class="kv-label">CHOP ({chop_p})</span><span class="kv-value">{_fmt(chop)}</span></div>
+      <div class="kv-row"><span class="kv-label">Dist ATR</span><span class="kv-value">{_fmt(dist_atr, 3)}</span></div>
+      <div class="kv-row"><span class="kv-label">Momentum (ROC)</span><span class="kv-value">{_fmt(momentum, 5)}</span></div>
+      <div class="kv-row"><span class="kv-label">Ret 1m</span><span class="kv-value" style="color:{'#10b981' if not np.isnan(ret_1m) and ret_1m >= 0 else '#ef4444'};">{_fmt(ret_1m, 5)}</span></div>
+    </div>
+    <div class="card">
+      <div class="card-header"><svg width="14" height="14" fill="none" stroke="#fbbf24" stroke-width="2" viewBox="0 0 24 24"><path d="M12 9v2m0 4h.01M3.26 19h17.48a1 1 0 00.87-1.49L12.87 3.51a1 1 0 00-1.74 0L2.39 17.51A1 1 0 003.26 19z"/></svg>风控状态</div>
+      <div class="kv-row"><span class="kv-label">市场制度</span><span class="kv-value"><span style="color:{r_color};font-weight:600;">{r_label} ({regime})</span></span></div>
+      <div class="kv-row"><span class="kv-label">Supertrend</span><span class="kv-value" style="color:{st_color};font-weight:600;">{st_label}</span></div>
+      <div class="kv-row"><span class="kv-label">MTF 5m 方向</span><span class="kv-value">{_mtf_display(mtf_5m)}</span></div>
+      <div class="kv-row"><span class="kv-label">MTF 15m 方向</span><span class="kv-value">{_mtf_display(mtf_15m)}</span></div>
+      <div class="kv-row"><span class="kv-label">Alpha 类型</span><span class="kv-value" style="color:#a78bfa;">{alpha_type}</span></div>
+      <div class="kv-row"><span class="kv-label">持仓 Bars</span><span class="kv-value">{hold_bars}</span></div>
+      <div class="kv-row"><span class="kv-label">冷却剩余</span><span class="kv-value" style="color:{'#fbbf24' if cooldown > 0 else '#64748b'};">{cooldown}</span></div>
+      <div class="kv-row"><span class="kv-label">入场评分</span><span class="kv-value" style="color:{score_color};">{_fmt(total_score, 3)} / {_fmt(entry_thr, 2)}</span></div>
+    </div>
+  </div>
+
+  <!-- Row 4: Score Weight Breakdown -->
+  <div class="card">
+    <div class="card-header"><svg width="14" height="14" fill="none" stroke="#a78bfa" stroke-width="2" viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>评分权重贡献</div>
+    <div class="grid grid-7">"""
+
+        # Weight contribution mini-bar cards
+        w_keys = [
+            ("adx", "ADX"), ("atr", "ATR"), ("chop", "CHOP"), ("mtf", "MTF"),
+            ("ema_pos", "EMA位置"), ("dist", "EMA距离"), ("rsi", "RSI"),
+        ]
+        w_total = max(1e-9, sum(float(self._p(f"score_w_{k}", 0)) for k, _ in w_keys))
+        for key, label in w_keys:
+            score_val = scores.get(f"s_{key}", 0)
+            w_val  = float(self._p(f"score_w_{key}", 0))
+            w_norm = w_val / w_total
+            contribution = w_norm * score_val
+            bar_h  = max(4, min(60, contribution * 200))
+            c_color = "#10b981" if score_val >= 0.7 else ("#fbbf24" if score_val >= 0.4 else "#ef4444")
+            html += (
+                f'<div style="text-align:center;padding:8px 4px;">'
+                f'<div style="font-size:0.65rem;color:#64748b;margin-bottom:4px;">{label}</div>'
+                f'<div style="display:flex;justify-content:center;align-items:flex-end;height:60px;margin-bottom:4px;">'
+                f'<div style="width:24px;height:{bar_h:.0f}px;background:{c_color};border-radius:4px;"></div></div>'
+                f'<div class="mono" style="font-size:0.75rem;color:#e2e8f0;font-weight:600;">{contribution:.3f}</div>'
+                f'<div style="font-size:0.6rem;color:#64748b;">w={w_norm:.0%}</div></div>'
+            )
+
+        html += "</div></div></div></body></html>"
+        return html
 
 
 # ===========================================================================
@@ -1216,12 +1556,13 @@ class AdaptiveTrendFusionStrategy(Strategy):
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self._trade_state      = TradeState()
-        self._feature_engine   = FeatureEngine(self)
-        self._enter_controller = EnterController(self)
-        self._exit_controller  = ExitController(self)
-        self._position_sizer   = PositionSizer(self)
+        self._trade_state       = TradeState()
+        self._feature_engine    = FeatureEngine(self)
+        self._enter_controller  = EnterController(self)
+        self._exit_controller   = ExitController(self)
+        self._position_sizer    = PositionSizer(self)
         self._regime_classifier = RegimeClassifier(self)
+        self._factor_renderer   = FactorAnalysisRenderer(self)
 
     # ==================================================================
     # __call__ — 主流程
@@ -1437,10 +1778,10 @@ class AdaptiveTrendFusionStrategy(Strategy):
             f"supertrend_dir_{st_tag}",
         ]
         factors_json = build_factors_json(df, factor_cols, extra={
+            "price":              price,
             "hold_bars":          ts.hold_bars,
             "cooldown_remaining": self._enter_controller._cooldown,
             "signal_dir":         final_signal,
-            "entry_score":        info.get("entry_score"),
             "dist_atr":           info.get("dist_atr"),
             "momentum":           info.get("momentum"),
             "ret_1m":             info.get("ret_1m"),
@@ -1450,10 +1791,20 @@ class AdaptiveTrendFusionStrategy(Strategy):
             "alpha_type":         info.get("alpha_type"),
             "mtf_5m_dir":         info.get("mtf_5m_dir",  0),
             "mtf_15m_dir":        info.get("mtf_15m_dir", 0),
+            **(info.get("factor_scores") or {}),
         })
         meta["factors_json"] = factors_json
 
         current_atr = float(atr) if not np.isnan(atr) else 0.0
+
+        factor_html = ""
+        try:
+            import json as _json
+            fd = _json.loads(factors_json) if isinstance(factors_json, str) else {}
+            if fd:
+                factor_html = self._factor_renderer.render(fd)
+        except Exception:
+            factor_html = ""
 
         return {
             "signal":       signal_name,
@@ -1463,6 +1814,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
             "atr":          current_atr,
             "meta":         meta,
             "factors_json": factors_json,
+            "factor_analysis_html": factor_html,
             "risk": {
                 "cooldown_remaining": self._enter_controller._cooldown,
                 "consecutive_losses": 0,
@@ -1501,6 +1853,7 @@ class AdaptiveTrendFusionStrategy(Strategy):
             "atr":      0.0,
             "meta":     {},
             "factors_json": factors_json if factors_json is not None else "{}",
+            "factor_analysis_html": "",
             "risk": {
                 "cooldown_remaining": self._enter_controller._cooldown,
                 "consecutive_losses": 0,

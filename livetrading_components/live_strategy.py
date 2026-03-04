@@ -627,6 +627,15 @@ class _StrategyRunner:
                     if agent_reason and not decision_record.get("reasoning"):
                         decision_record["reasoning"] = agent_reason
 
+                # factors_json: 因子快照（用于 dashboard 因子分析页面）
+                factors_json_str = result.get("factors_json", "")
+                if factors_json_str:
+                    decision_record["factors_json"] = factors_json_str
+
+                factor_html = result.get("factor_analysis_html", "")
+                if factor_html:
+                    decision_record["factor_analysis_html"] = factor_html
+
                 requests.post(
                     f"{self.api_url}/api/decisions",
                     json=decision_record,
