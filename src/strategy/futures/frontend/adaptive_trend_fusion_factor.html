@@ -453,8 +453,8 @@ function _updateAll(data) {
   document.getElementById('statusCards').innerHTML = `
     <div class="card"><div class="card-header"><svg width="13" height="13" fill="none" stroke="${rc}" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>市场状态</div>
       <div class="regime-badge" style="background:${rc}22;color:${rc}"><span style="width:9px;height:9px;border-radius:50%;background:${rc};display:inline-block"></span>${rl}</div>
-      <div class="sub-text" style="margin-top:7px">CHOP = <span class="mono">${fmt(CUR.chop)}</span></div>
-      <div class="sub-text">趋势 ≤ ${CFG.chop_trend_max||46} | 震荡 ≥ ${CFG.chop_range_min||60}</div></div>
+      <div class="sub-text" style="margin-top:7px">CHOP<sub style="font-size:0.7em">${CFG.regime_chop_period||280}</sub> = <span class="mono">${fmt(CUR.chop_regime??CUR.chop)}</span></div>
+      <div class="sub-text">趋势 ≤ ${CFG.regime_chop_trend_enter||45} | 震荡 ≥ ${CFG.regime_chop_range_enter||47}</div></div>
     <div class="card"><div class="card-header"><svg width="13" height="13" fill="none" stroke="${sc}" stroke-width="2" viewBox="0 0 24 24"><path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/></svg>Supertrend</div>
       <div style="font-size:1.9rem;font-weight:700;color:${sc};line-height:1">${stArrow(sd)}</div>
       <div style="font-size:0.82rem;font-weight:600;color:${sc};margin-top:3px">${stLabel(sd)}</div>
