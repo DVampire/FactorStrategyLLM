@@ -119,12 +119,19 @@ class EquityCurveDatabase(Database):
                 continue
             balance = float(b.get("wb", 0))
             cross_wallet = float(b.get("cw", 0))
+            # unrealized PnL across all positions (sum from P[] array)
+            unrealized = sum(
+                float(p.get("up", 0))
+                for p in data.get("a", {}).get("P", [])
+            )
+            equity = balance + unrealized
             record = {
                 "timestamp": ts,
                 "symbol": "",
                 "balance_usdt": balance,
-                "equity": cross_wallet,
+                "equity": equity,
+                "unrealized_pnl": unrealized,
             }
             self.insert(record)
-            logger.debug("[WS-Equity] USDT balance=%.4f crossWallet=%.4f",
-                         balance, cross_wallet)
+            logger.debug("[WS-Equity] USDT balance=%.4f equity=%.4f unrealized=%.4f",
+                         balance, equity, unrealized)

@@ -310,7 +310,7 @@ class _StrategyRunner:
                 # ── 1. 获取 OHLCV 数据 (shared, 不需要 session header) ──
                 ohlcv_resp = requests.get(
                     f"{self.api_url}/api/ohlcv/{self.symbol}",
-                    params={"limit": self.ohlcv_window, "window": self.ohlcv_window},
+                    params={"limit": self.ohlcv_window},
                     timeout=10,
                 )
                 ohlcv_resp.raise_for_status()

@@ -84,4 +84,19 @@ pip install -U firecrawl-py
 cd /your/path/FactorStrategyLLM
 export FACTOR_STRATEGY_LLM_ROOT=/your/path/FactorStrategyLLM
 bash run_langflow_autologin.sh
+
+远程访问配置:
+  ngrok 只需隧道 Dashboard 端口 (8001):
+    编辑 ~/.config/ngrok/ngrok.yml:
+添加隧道：
+tunnels:
+    langflow:
+        addr: 7860
+        proto: http
+        domain: livetrading.ngrok-free.dev
+    dashboard:
+        addr: 8001
+        proto: http
+
+启动: ngrok start --all
 ```

@@ -77,7 +77,7 @@ class BinanceFuturesOnlineClient:
     def start_websocket(self, symbols: List[str]):
         """启动 User Data Stream WebSocket（equity / positions / trades 自动采集）。"""
         if self.user_db:
-            self.user_db.start_collecting(self._api_key, self._api_secret)
+            self.user_db.start_collecting(self._api_key, self._api_secret, symbols=symbols)
 
     def stop_websocket(self):
         """停止 User Data Stream WebSocket。"""

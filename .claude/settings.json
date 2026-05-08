@@ -1,0 +1,37 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/shared.db \"SELECT symbol, MAX\\(timestamp\\) as latest, COUNT\\(*\\) as total FROM ohlcv GROUP BY symbol;\")",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/shared.db \"SELECT symbol, MAX\\(timestamp\\) as latest FROM ohlcv GROUP BY symbol;\")",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/sessions/ses_d77d435d4072.db \".tables\")",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/sessions/ses_d77d435d4072.db \"SELECT COUNT\\(*\\) as trades FROM executed_trades; SELECT COUNT\\(*\\) as decisions FROM strategy_decisions; SELECT COUNT\\(*\\) as positions FROM positions;\")",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/sessions/ses_d77d435d4072.db \"SELECT timestamp, symbol, signal, status, note FROM strategy_decisions ORDER BY timestamp DESC LIMIT 5;\")",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/sessions/ses_d77d435d4072.db \"SELECT COUNT\\(*\\) FROM equity_curve; SELECT * FROM equity_curve ORDER BY timestamp DESC LIMIT 3;\")",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/sessions/ses_d77d435d4072.db \"SELECT timestamp, symbol, size, entry_price, pnl FROM positions ORDER BY timestamp DESC LIMIT 5;\")",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/shared.db \"SELECT symbol, timestamp FROM ohlcv WHERE symbol='BTCUSDT' ORDER BY timestamp DESC LIMIT 10;\")",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/shared.db \"SELECT symbol, MAX\\(timestamp\\) FROM ohlcv GROUP BY symbol;\")",
+      "Bash(kill 32702)",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/sessions/ses_d77d435d4072.db \"SELECT COUNT\\(*\\) FROM executed_trades; SELECT * FROM executed_trades ORDER BY timestamp DESC LIMIT 5;\")",
+      "Bash(curl -s http://localhost:8000/health)",
+      "Bash(curl -s http://localhost:8000/api/sessions)",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/sessions/ses_d77d435d4072.db \"SELECT timestamp, balance_usdt, equity FROM equity_curve ORDER BY timestamp DESC LIMIT 3;\")",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/shared.db \"SELECT symbol, MAX\\(timestamp\\), close FROM ohlcv GROUP BY symbol;\")",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/shared.db \"SELECT symbol, timestamp, close FROM ohlcv WHERE symbol='BTCUSDT' ORDER BY timestamp DESC LIMIT 10;\")",
+      "Bash(awk '{print $2, $9, $10, $11, $12}')",
+      "Bash(python3 -c ' *)",
+      "Bash(curl -s \"http://localhost:8000/api/trades?limit=5\" -H \"X-Session-Id: ses_d77d435d4072\")",
+      "Bash(python3 -m json.tool)",
+      "Bash(curl -s http://localhost:8000/api/sessions/)",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/sessions/ses_d77d435d4072.db \"SELECT COUNT\\(*\\) FROM executed_trades; SELECT * FROM executed_trades ORDER BY timestamp DESC LIMIT 3;\")",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/sessions/ses_d77d435d4072.db \"SELECT * FROM executed_trades ORDER BY timestamp DESC LIMIT 5;\")",
+      "Bash(curl -s \"http://localhost:8000/api/sessions/ses_d77d435d4072\")",
+      "Bash(curl -s \"http://localhost:8000/api/sessions/ses_d77d435d4072/status\")",
+      "Bash(curl -s \"http://localhost:8000/api/sessions\")",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/shared.db \"SELECT symbol, timestamp FROM ohlcv WHERE symbol IN \\('BTCUSDT', 'ETHUSDT'\\) ORDER BY timestamp DESC LIMIT 10;\")",
+      "Bash(python3 -c \"from binance.um_futures import UMFutures; c = UMFutures\\(\\); print\\([m for m in dir\\(c\\) if 'trade' in m.lower\\(\\) or 'account' in m.lower\\(\\)]\\)\")",
+      "Bash(sqlite3 /Users/wentaozhang/workspace/RA/FactorStrategyLLM/workdir/binance_data/shared.db \"SELECT symbol, timestamp FROM ohlcv WHERE symbol IN \\('BTCUSDT','ETHUSDT'\\) ORDER BY timestamp DESC LIMIT 10;\")",
+      "Bash(python3 -c \"import socket; print\\(socket.gethostbyname\\('fstream.binance.com'\\)\\)\")",
+      "Bash(python3 -c \"import socket; print\\(socket.gethostbyname\\('fapi.binance.com'\\)\\)\")"
+    ]
+  }
+}

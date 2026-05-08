@@ -105,6 +105,8 @@ class UserDatabaseManager:
         self._ws_thread: Optional[threading.Thread] = None
         self._keepalive_thread: Optional[threading.Thread] = None
         self._poll_thread: Optional[threading.Thread] = None
+        self._trades_poll_thread: Optional[threading.Thread] = None
+        self._symbols: List[str] = []
 
         # 实盘模式：自动启动 User Data Stream WS
         if self.live and self._api_key:
@@ -130,9 +132,10 @@ class UserDatabaseManager:
     # 实时采集（User Data Stream WebSocket）
     # ==================================================================
 
-    POLL_INTERVAL = 60  # REST 轮询间隔 (秒)
+    POLL_INTERVAL = 60        # 账户/仓位 REST 轮询间隔 (秒)
+    TRADES_POLL_INTERVAL = 30  # 成交记录 REST 轮询间隔 (秒)
 
-    def start_collecting(self, api_key: str, api_secret: str = ""):
+    def start_collecting(self, api_key: str, api_secret: str = "", symbols: Optional[List[str]] = None):
         """启动用户数据采集（WS + REST 轮询）。
 
         WS (User Data Stream):
@@ -144,6 +147,8 @@ class UserDatabaseManager:
         """
         self._api_key = api_key
         self._api_secret = api_secret
+        if symbols:
+            self._symbols = [s.upper() for s in symbols]
         self._stop_event.clear()
 
         # 1. 首次轮询（获取初始状态）
@@ -181,7 +186,17 @@ class UserDatabaseManager:
             )
             self._poll_thread.start()
 
-        logger.info("[UserData] 用户数据采集已启动 (WS + REST poll %ds)", self.POLL_INTERVAL)
+        # 4. REST 轮询 — 成交记录（WS 不可用时的兜底，每30秒拉一次 userTrades）
+        if self._api_secret and self._symbols:
+            self._poll_trades_once()  # 首次立即执行
+            self._trades_poll_thread = threading.Thread(
+                target=self._trades_poll_loop, daemon=True,
+                name="user-trades-poll",
+            )
+            self._trades_poll_thread.start()
+
+        logger.info("[UserData] 用户数据采集已启动 (WS + REST poll %ds + trades poll %ds)",
+                    self.POLL_INTERVAL, self.TRADES_POLL_INTERVAL)
 
     def stop_collecting(self):
         """停止所有用户数据采集（WS + REST 轮询）。"""
@@ -196,7 +211,7 @@ class UserDatabaseManager:
                 self._close_listen_key()
             except Exception:
                 pass
-        for t in (self._ws_thread, self._keepalive_thread, self._poll_thread):
+        for t in (self._ws_thread, self._keepalive_thread, self._poll_thread, self._trades_poll_thread):
             if t:
                 t.join(timeout=5)
         logger.info("[UserData] 用户数据采集已停止")
@@ -330,6 +345,66 @@ class UserDatabaseManager:
                     break
                 self._stop_event.wait(timeout=reconnect_delay)
                 reconnect_delay = min(reconnect_delay * 2, 300)
+
+    # ------ 成交记录 REST 轮询（WS 不可用时兜底）------
+
+    def _trades_poll_loop(self):
+        """每 TRADES_POLL_INTERVAL 秒轮询一次 userTrades，补录 WS 漏掉的成交。"""
+        while not self._stop_event.is_set():
+            self._stop_event.wait(timeout=self.TRADES_POLL_INTERVAL)
+            if self._stop_event.is_set():
+                break
+            try:
+                self._poll_trades_once()
+            except Exception as e:
+                logger.error("[UserData-TradesPoll] 轮询失败: %s", e)
+
+    def _poll_trades_once(self):
+        """GET /fapi/v1/userTrades → 写入 executed_trades（跳过已存在的 order_id）。"""
+        for sym in self._symbols:
+            try:
+                data = self._signed_get(
+                    "/fapi/v1/userTrades",
+                    extra_params=f"symbol={sym.upper()}&limit=50",
+                )
+                if not data:
+                    continue
+                new_count = 0
+                for t in data:
+                    order_id = int(t.get("orderId", 0))
+                    if not order_id:
+                        continue
+                    with self._connect() as conn:
+                        exists = conn.execute(
+                            "SELECT 1 FROM executed_trades WHERE order_id=? AND symbol=?",
+                            (order_id, sym.upper()),
+                        ).fetchone()
+                    if exists:
+                        continue
+                    ts_ms = int(t.get("time", 0))
+                    ts = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    )
+                    record = {
+                        "timestamp": ts,
+                        "symbol": sym.upper(),
+                        "side": t.get("side", ""),
+                        "order_type": "MARKET",
+                        "quantity": float(t.get("qty", 0)),
+                        "price": float(t.get("price", 0)),
+                        "leverage": 1,
+                        "fee": float(t.get("commission", 0)),
+                        "realized_pnl": float(t.get("realizedPnl", 0)),
+                        "order_id": order_id,
+                        "status": "FILLED",
+                        "note": "rest_poll",
+                    }
+                    self.trades.insert(record)
+                    new_count += 1
+                if new_count:
+                    logger.info("[UserData-TradesPoll] %s 新增 %d 条成交记录", sym, new_count)
+            except Exception as e:
+                logger.error("[UserData-TradesPoll] %s 拉取失败: %s", sym, e)
 
     # ------ REST 轮询 (补全 WS 拿不到的字段) ------
 

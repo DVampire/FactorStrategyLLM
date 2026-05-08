@@ -236,7 +236,10 @@ class OHLCVDatabase(Database):
         db_latest = datetime.strptime(latest_ts, "%Y-%m-%d %H:%M:%S").replace(
             tzinfo=timezone.utc
         )
-        gap_ms = (now - db_latest).total_seconds() * 1000
+        # db_latest 是 K 线开盘时间，真正的"数据截止时间"是开盘 + 1个interval
+        # 用这个时间算缺口，避免把"当前 K 线还没收盘"误判为缺口
+        bar_end = db_latest + timedelta(milliseconds=self._interval_ms)
+        gap_ms = (now - bar_end).total_seconds() * 1000
         if gap_ms <= self._interval_ms * 2:
             return
 

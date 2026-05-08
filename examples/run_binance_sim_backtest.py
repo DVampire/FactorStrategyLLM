@@ -229,19 +229,19 @@ def parse_args():
     parser.add_argument(
         "--start",
         type=str,
-        default="2026-03-01T00:00:00",
+        default="2026-02-23T00:00:00",
         help="回测开始时间 (UTC), e.g. 2026-02-10T00:00",
     )
     parser.add_argument(
         "--end",
         type=str,
-        default="2026-03-04T00:00:00",
+        default="2026-02-28T00:00:00",
         help="回测结束时间 (UTC), e.g. 2026-02-17T00:00",
     )
     parser.add_argument(
         "--symbols",
         nargs="+",
-        default=["BTCUSDT", "ETHUSDT"],
+        default=["BTCUSDT"],
         help="交易对列表 (default: BTCUSDT ETHUSDT)",
     )
     parser.add_argument(

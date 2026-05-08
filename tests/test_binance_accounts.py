@@ -21,19 +21,14 @@ sys.path.insert(0, str(ROOT))
 from binance.um_futures import UMFutures
 
 SYMBOL = "BTCUSDT"
-LONG_QTY = 0.002
+LONG_QTY = 0.02
 
 ACCOUNTS = [
     {
-        "name": "龚老师1 (user_g1)",
-        "api_key": os.getenv("GONG_G1_BINANCE_API_KEY"),
-        "api_secret": os.getenv("GONG_G1_BINANCE_API_SECRET"),
-    },
-    {
-        "name": "龚老师2 (user_g2)",
-        "api_key": os.getenv("GONG_G2_BINANCE_API_KEY"),
-        "api_secret": os.getenv("GONG_G2_BINANCE_API_SECRET"),
-    },
+        "name": "安老师",
+        "api_key": os.getenv("AN_BINANCE_API_KEY"),
+        "api_secret": os.getenv("AN_BINANCE_API_SECRET"),
+    }
 ]
 
 

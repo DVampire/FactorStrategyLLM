@@ -138,6 +138,54 @@ def create_app(
         if bars:
             session.client.set_current_bar(symbol, bars[-1])
 
+    def _backfill_recent_trades(session: TradingSession, syms: List[str]):
+        """session 注册时用 REST 回填最近 200 条成交，补齐 WS 连接前的历史。
+
+        Binance GET /fapi/v1/userTrades 返回指定 symbol 的历史成交。
+        只写入 executed_trades 里还不存在的 order_id，避免重复。
+        """
+        fc = session.client
+        sdb = session.user_db
+        if not hasattr(fc, "client") or fc.client is None:
+            return
+        for sym in (syms or []):
+            try:
+                trades = fc.client.get_account_trades(symbol=sym.upper(), limit=200)
+                for t in trades:
+                    order_id = int(t.get("orderId", 0))
+                    if not order_id:
+                        continue
+                    # skip if already recorded
+                    with sdb._connect() as conn:
+                        exists = conn.execute(
+                            "SELECT 1 FROM executed_trades WHERE order_id=? AND symbol=?",
+                            (order_id, sym.upper()),
+                        ).fetchone()
+                    if exists:
+                        continue
+                    fill_price = float(t.get("price", 0))
+                    qty = float(t.get("qty", 0))
+                    ts_ms = int(t.get("time", 0))
+                    ts = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                    record = {
+                        "timestamp": ts,
+                        "symbol": sym.upper(),
+                        "side": t.get("side", ""),
+                        "order_type": "MARKET",
+                        "quantity": qty,
+                        "price": fill_price,
+                        "leverage": 1,
+                        "fee": float(t.get("commission", 0)),
+                        "realized_pnl": float(t.get("realizedPnl", 0)),
+                        "order_id": order_id,
+                        "status": "FILLED",
+                        "note": "backfill",
+                    }
+                    sdb.insert_trade(record)
+                logger.info("[App] Backfilled trades for %s session=%s", sym, session.session_id)
+            except Exception as e:
+                logger.warning("[App] Backfill trades %s failed: %s", sym, e)
+
     def _get_mark_price(client, symbol: str) -> float:
         """获取 mark_price，兼容 online 和 sim。"""
         if hasattr(client, "client") and client.client is not None:
@@ -171,11 +219,17 @@ def create_app(
         shared_db.stop_collecting()
         for info in session_manager.list_sessions():
             sess = session_manager.get_session(info["session_id"])
-            if sess and sess.mode == "online" and hasattr(sess.client, "stop_websocket"):
+            if sess is None:
+                continue
+            if sess.mode == "online" and hasattr(sess.client, "stop_websocket"):
                 try:
                     sess.client.stop_websocket()
                 except Exception:
                     pass
+            try:
+                sess.user_db.stop_collecting()
+            except Exception:
+                pass
         logger.info("[App] All background services stopped")
 
     # =======================================================================
@@ -204,6 +258,12 @@ def create_app(
                         session.client.start_websocket(session.symbols or symbols)
                     except Exception as e:
                         logger.warning(f"[App] WebSocket start failed for {req.session_id}: {e}")
+
+                # Backfill recent trades via REST (catches orders placed before WS connected)
+                try:
+                    _backfill_recent_trades(session, req.symbols or symbols)
+                except Exception as e:
+                    logger.warning(f"[App] Trade backfill failed for {req.session_id}: {e}")
             else:
                 session = session_manager.register_sim(
                     session_id=req.session_id,

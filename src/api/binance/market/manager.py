@@ -411,13 +411,13 @@ class MarketDatabaseManager:
 
     def _health_loop(self, symbols: List[str], interval: int):
         while not self._stop_event.is_set():
-            self._stop_event.wait(timeout=interval)
-            if self._stop_event.is_set():
-                break
             try:
                 self.ohlcv.backfill(symbols)
             except Exception as e:
                 logger.error("[HealthCheck] K 线回填失败: %s", e)
+            self._stop_event.wait(timeout=interval)
+            if self._stop_event.is_set():
+                break
 
     # ------ 内部：enriched bar 日志 ------
 

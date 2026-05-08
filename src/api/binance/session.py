@@ -72,7 +72,11 @@ class SessionManager:
             if session_id in self._sessions:
                 raise ValueError(f"Session '{session_id}' already registered")
 
-            user_db = UserDatabaseManager(self._session_db_path(session_id))
+            user_db = UserDatabaseManager(
+                self._session_db_path(session_id),
+                api_key=api_key,
+                api_secret=api_secret,
+            )
             client = BinanceFuturesOnlineClient(
                 api_key=api_key, api_secret=api_secret,
                 market_db=self._shared_db,

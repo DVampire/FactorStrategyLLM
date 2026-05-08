@@ -168,8 +168,6 @@ class LiveDataComponent(Component):
 
     # Class-level: {port: {"thread": t, "app": app, "server": srv}}
     _running_servers: dict = {}
-    # Track which (port, session_id) pairs have been registered
-    _registered_sessions: dict = {}
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -197,6 +195,7 @@ class LiveDataComponent(Component):
             return
 
         import uvicorn
+        import socket
 
         port = self.port
 
@@ -204,11 +203,16 @@ class LiveDataComponent(Component):
         if port in LiveDataComponent._running_servers:
             info = LiveDataComponent._running_servers[port]
             if info["thread"].is_alive():
-                self._app = info["app"]
-                self._server_thread = info["thread"]
-                return
-            else:
-                del LiveDataComponent._running_servers[port]
+                # Also verify the port is actually bound (guards against stale state
+                # after a previous process died without clearing _running_servers)
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=1):
+                        self._app = info["app"]
+                        self._server_thread = info["thread"]
+                        return
+                except OSError:
+                    pass  # port not reachable — fall through and restart
+            del LiveDataComponent._running_servers[port]
 
         # Parse symbols
         symbols = [s.strip().upper() for s in self.symbols.split(",") if s.strip()]
@@ -223,6 +227,7 @@ class LiveDataComponent(Component):
             symbols=symbols,
             data_dir=data_dir,
             poll_interval=self.poll_interval,
+            ohlcv_market="spot",
         )
 
         self._app = app
@@ -265,10 +270,12 @@ class LiveDataComponent(Component):
         return api_key.strip(), api_secret.strip()
 
     def _register_session(self, base_url: str, session_id: str):
-        """向 API 注册当前 session（若已注册则先移除旧 session 再重新注册）。"""
+        """向 API 注册当前 session（每次都重新注册，确保 key/symbols 最新）。
+
+        若 session 已存在则先删除再重新注册，保证 WS 和 key 是最新的。
+        """
         import requests as req_lib
 
-        port = self.port
         mode = getattr(self, "mode", "online")
         api_key, api_secret = "", ""
         if mode == "online":
@@ -288,27 +295,24 @@ class LiveDataComponent(Component):
         symbols = [s.strip().upper() for s in self.symbols.split(",") if s.strip()]
         payload["symbols"] = symbols
 
-        key = (port, session_id)
         try:
             resp = req_lib.post(f"{base_url}/api/sessions/register", json=payload, timeout=10)
             if resp.ok:
-                LiveDataComponent._registered_sessions[key] = True
+                return
+            body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+            detail = str(body.get("detail", "")).lower()
+            if "already" in detail or "exists" in detail:
+                req_lib.delete(f"{base_url}/api/sessions/{session_id}", timeout=5)
+                resp2 = req_lib.post(f"{base_url}/api/sessions/register", json=payload, timeout=10)
+                if not resp2.ok:
+                    import sys
+                    print(f"[LiveData] 重新注册 session 失败: {resp2.status_code} {resp2.text}", file=sys.stderr)
             else:
-                body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                detail = str(body.get("detail", "")).lower()
-                if "already" in detail or "exists" in detail:
-                    req_lib.delete(
-                        f"{base_url}/api/sessions/{session_id}",
-                        timeout=5,
-                    )
-                    resp2 = req_lib.post(
-                        f"{base_url}/api/sessions/register",
-                        json=payload, timeout=10,
-                    )
-                    if resp2.ok:
-                        LiveDataComponent._registered_sessions[key] = True
-        except Exception:
-            pass
+                import sys
+                print(f"[LiveData] 注册 session 失败: {resp.status_code} {body}", file=sys.stderr)
+        except Exception as e:
+            import sys
+            print(f"[LiveData] 注册 session 异常: {e}", file=sys.stderr)
 
     def _get_base_url(self) -> str:
         """获取 API 基础 URL。"""

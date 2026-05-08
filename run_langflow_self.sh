@@ -46,6 +46,15 @@ echo ""
 
 # Step 3: Start Langflow ──────────────────────────────
 echo -e "${YELLOW}[3/3] Starting Langflow...${NC}"
+
+# Kill any existing langflow processes to prevent multi-process conflicts
+EXISTING=$(pgrep -f "langflow run" 2>/dev/null)
+if [ -n "$EXISTING" ]; then
+    echo -e "${YELLOW}  Found existing Langflow process(es): ${EXISTING}, stopping...${NC}"
+    pkill -f "langflow run" 2>/dev/null
+    sleep 2
+    echo -e "${GREEN}  Old processes stopped.${NC}"
+fi
 echo ""
 echo "Components path: ${SCRIPT_DIR}/langflow_components"
 echo ""
